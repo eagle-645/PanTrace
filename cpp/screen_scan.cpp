@@ -73,12 +73,33 @@ void drawScan(App& a) {
         a.hit("scan-collapse", rx, 13, 64, 26, Act::CollapseScan);
     }
 
-    // ── 主区。基准实测：圆心 x=635、y=426，外径 350（偏左 85，不是居屏）
-    const float cx = 720;     // 灰环实测 x 468..971 → 圆心 719.5
-    const float cy = 390;     // 压缩到 900 高内全部可见
-    const float colC = 720;   // 标题/说明/路径/统计/步骤条的共同中心线
+    // ── 主区：整体按窗口高度自适应
+    //
+    // 以前这一屏全是写死的 900 高坐标（环心 390、标题 702、统计 808…），
+    // 窗口拉高只是上下多出留白、拉矮就把底部步骤条裁掉。现在底部区块
+    // 锚定窗口下沿，环与标题占中间剩余空间，圆环半径随可用高度收缩。
+    const float colC = layout::W * 0.5f;   // 标题/说明/路径/统计/步骤条的共同中心线
 
-    const float ringR = 218, ringW = 17;
+    // 底部区块（从下往上排）
+    const float stepsY = layout::H - 28;
+    const float statsY = layout::H - 92;
+    const float hashY = layout::H - 108;
+    const float pathY = layout::H - 130;
+    const float desc2Y = layout::H - 154;
+    const float desc1Y = layout::H - 174;
+    const float titleY = layout::H - 198;
+
+    // 圆环：取中间可用高度，半径据此收缩（下限 120 保证百分比数字还放得下）
+    const float ringTop = 78;                         // 顶栏下方
+    const float ringBottom = titleY - 34;             // 标题上方
+    const float availH = std::max(200.0f, ringBottom - ringTop);
+    const float ringR = std::clamp(availH * 0.5f - 8.0f, 110.0f, 218.0f);
+    const float ringW = std::max(10.0f, ringR * 0.078f);
+    const float cx = colC;
+    const float cy = ringTop + availH * 0.5f;
+    // 大号数字按圆环同比例缩（原来固定 92，窗口小的时候会顶出圆环）
+    const float numSize = std::max(40.0f, ringR * 0.42f);
+
     r.ring(cx, cy, ringR, t.Card3, ringW);
     {
         // 只画真实进度。pct=0 时 arc() 直接返回，环是空的 —— 这是正确的
@@ -96,21 +117,22 @@ void drawScan(App& a) {
         char num[8];
         int shown = a.summary.pct;
         snprintf(num, sizeof num, "%d", shown);
-        float nw = r.textWidth(num, 92, FW::Medium);
-        float pctW = 30;
+        float nw = r.textWidth(num, numSize, FW::Medium);
+        float pctW = numSize * 0.33f;
         float total = nw + pctW;
         float nx = cx - total * 0.5f;
-        r.text(num, nx, cy + 26, 92, t.Ink, FW::Medium);
-        r.text("%", nx + nw + 4, cy + 26, 26, t.LimeInk, FW::Medium);
-        r.text(done ? "C O M P L E T E   C : \\" : "S C A N N I N G   C : \\", cx, cy + 62,
+        // 基线上移：数字垂直居中于环心
+        r.text(num, nx, cy + numSize * 0.28f, numSize, t.Ink, FW::Medium);
+        r.text("%", nx + nw + 4, cy + numSize * 0.28f, numSize * 0.28f, t.LimeInk, FW::Medium);
+        r.text(done ? "C O M P L E T E" : "S C A N N I N G", cx, cy + numSize * 0.68f,
                9.5f, t.Faint, FW::Regular, Align::Center, 0.3f * 9.5f);
     }
 
     // 标题 / 说明（居中）
     {
         const bool done = (a.summary.pct >= 100);
-        const char* title = done ? "C 盘基线已建立" : "第一次要把 C 盘看一遍";
-        r.text(title, colC, 702, 19, t.Ink, FW::Bold, Align::Center);
+        const char* title = done ? "基线已建立" : "第一次要把它看一遍";
+        r.text(title, colC, titleY, 19, t.Ink, FW::Bold, Align::Center);
         // 文案里的文件数用真实基线条目数；还没扫过（0）时给一句不承诺具体数字的说法
         std::string d1;
         if (done) {
@@ -122,20 +144,20 @@ void drawScan(App& a) {
         } else {
             d1 = "正在建立基线快照。这一遍只读不写，不会改动任何文件。";
         }
-        r.text(d1.c_str(), colC, 726, 11.5f, t.Muted, FW::Regular, Align::Center);
+        r.text(d1.c_str(), colC, desc1Y, 11.5f, t.Muted, FW::Regular, Align::Center);
         const char* d2 = done ? "点右上角「收起」回到概览，或直接关掉这个页面。"
                               : "往后每轮只需比对差异，通常 11 秒完成。";
-        r.text(d2, colC, 746, 11.5f, done ? t.Faint : t.Muted, FW::Regular, Align::Center);
+        r.text(d2, colC, desc2Y, 11.5f, done ? t.Faint : t.Muted, FW::Regular, Align::Center);
     }
 
-    // 当前路径框（居中，宽 560）
+    // 当前路径框（居中，宽度跟随窗口，最多 560）
     {
         const char* path = a.summary.currentPath.empty()
                                ? "正在枚举根目录…"
                                : a.summary.currentPath.c_str();
-        const float pw = 560;
+        const float pw = std::min(560.0f, layout::W - 120.0f);
         float px = colC - pw * 0.5f;
-        float py2 = 770;
+        float py2 = pathY;
         r.fill(px, py2, pw, 28, t.Sunken, 6);
         r.stroke(px, py2, pw, 28, t.Line2, 6, 1);
         r.circle(px + 15, py2 + 14, 5.0f, t.Lime);
@@ -150,7 +172,7 @@ void drawScan(App& a) {
     //
     // 只在真的算过哈希时显示（0 个就不占位，避免干扰）。
     if (a.summary.stHashed > 0) {
-        const float hy = 792;
+        const float hy = hashY;
         char hbuf[64];
         snprintf(hbuf, sizeof hbuf, "正在计算文件哈希… 已算 %lld 个",
                  (long long)a.summary.stHashed);
@@ -164,7 +186,7 @@ void drawScan(App& a) {
     {
         const float cellW = 102, gw = cellW * 4 + 4;
         float gx = colC - gw * 0.5f;
-        float gy = 808;
+        float gy = statsY;
         r.fill(gx, gy, gw, 52, t.Card, 8);
         r.stroke(gx, gy, gw, 52, t.Line, 8, 1);
         const char* keys[] = {"已扫描文件", "已用时长", "预计剩余", "已跳过"};
@@ -191,7 +213,7 @@ void drawScan(App& a) {
 
     // 步骤条（居中，三段）
     {
-        const float sy = 872;
+        const float sy = stepsY;
         struct Step {
             const char* label;
             int state;   // 0 未开始 1 当前 2 已完成

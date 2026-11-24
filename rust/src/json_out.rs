@@ -514,9 +514,9 @@ pub fn kind_name(k: SettingKind) -> &'static str {
     }
 }
 
-/// 导出用：**全部 55 项**（含不进 UI 的高级项）的 key/value/默认值/类型/生效方式。
+/// 导出用：**全部 56 项**（含不进 UI 的高级项）的 key/value/默认值/类型/生效方式。
 ///
-/// 为什么单独一个函数：`settings_json` 只输出进 UI 的 27 项，
+/// 为什么单独一个函数：`settings_json` 只输出进 UI 的 28 项，
 /// 而「导出设置」必须覆盖全部配置，否则导入到另一台机器会丢高级项。
 pub fn all_settings_json(values: &Values) -> String {
     let items: Vec<String> = crate::settings::catalog()
@@ -628,12 +628,12 @@ mod tests {
     use super::*;
     use crate::settings::{with_defaults, Values};
 
-    /// 导出必须是**全量 55 项**（含不进 UI 的高级项），否则跨机器导入会丢配置。
+    /// 导出必须是**全量 56 项**（含不进 UI 的高级项），否则跨机器导入会丢配置。
     #[test]
     fn all_settings_export_covers_whole_catalog() {
         let v = with_defaults(&Values::new());
         let js = all_settings_json(&v);
-        assert!(js.starts_with("{\"count\":55,"), "导出条数应为 55: {}", &js[..40.min(js.len())]);
+        assert!(js.starts_with("{\"count\":56,"), "导出条数应为 56: {}", &js[..40.min(js.len())]);
         // 抽查：UI 不暴露的高级项也必须出现
         for k in [
             "\"scan.root\"",

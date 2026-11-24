@@ -30,6 +30,9 @@ cmake_install.cmake
 config.json.bak
 *.bak
 
+# 界面布局记忆（窗口侧栏宽度 / 主题），每台机器不同，属运行态
+/ui-state.json
+
 # ── 第三方（Skia 太大，用脚本拉，不进仓库）
 /third_party/
 

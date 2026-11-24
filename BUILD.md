@@ -1,16 +1,17 @@
 # 编译命令（Windows / PowerShell）
 
-> 全部命令都在 **软件根** 下执行：
-> `D:\新建文件夹\临时文件存放点\AI\PanTrace`
-> 路径含空格和中文，**引号不能省**。
+> 全部命令都在 **软件根**（下文记作 `<ROOT>`，即你克隆下来的仓库目录）下执行：
+> `cd "<ROOT>"`
+> 你的路径若含空格或中文，**引号不能省**。
 
 ---
 
 ## 0. 环境自检（先跑这一段）
 
-> **本机实测**：git / cmake / python 都没装，python 还是 Microsoft Store 的占位符（运行返回 9009）。
-> VS 是「生成工具 2026」（不是 VS 2022），ninja 随 VS 自带，不用单独装。
-> 所以第 3 步用 **Ninja 生成器**，不用 `Visual Studio 17 2022`。
+> **常见情况**：git / cmake / python 可能都没装，python 若是 Microsoft Store 的占位符，
+> 运行会返回 9009（看起来装了其实没装）。
+> VS 若是「生成工具」（非 IDE），ninja 随它自带，不用单独装，
+> 第 3 步就用 **Ninja 生成器**，不用 `Visual Studio 17 2022`。
 
 ### 0.1 装缺失的三个工具
 
@@ -25,7 +26,7 @@ winget install --id Python.Python.3.12 -e --accept-package-agreements --accept-s
 ### 0.2 复查
 
 ```powershell
-cd "D:\新建文件夹\临时文件存放点\AI\PanTrace"
+cd "<ROOT>"
 
 git --version
 cmake --version
@@ -51,7 +52,7 @@ Test-Path "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
 ## 1. 编 Rust 后端（先做这个，最快验证环境）
 
 ```powershell
-cd "D:\新建文件夹\临时文件存放点\AI\PanTrace\rust"
+cd "<ROOT>\rust"
 cargo build --release
 ```
 
@@ -69,7 +70,7 @@ cargo test --lib --release
 ## 2. 编 Skia（首次 40–90 分钟，只需一次）
 
 ```powershell
-cd "D:\新建文件夹\临时文件存放点\AI\PanTrace"
+cd "<ROOT>"
 .\scripts\build-skia.ps1
 ```
 
@@ -115,7 +116,7 @@ gn 在 `gn/BUILDCONFIG.gn` 里用 `exec_script("//gn/find_msvc.py")` 探测 MSVC
 2. 在 `args.gn` 里直接钉死 `win_vc` / `win_toolchain_version` / `win_sdk_version`，
    连 `find_msvc.py` 和 `highest_version_dir.py` 都不需要执行
 
-本机实测通过：`Done. Made 75 targets from 36 files in 243ms`，`ninja -n` 共 **522** 步。
+实测通过：`Done. Made 75 targets from 36 files in 243ms`，`ninja -n` 共 **522** 步。
 
 **已有 Skia 的情况**（跳过编译）：
 ```powershell
@@ -126,7 +127,7 @@ $env:SKIA_ROOT = "D:\path\to\skia"     # 指向含 include/ 与 out/Release/skia
 
 ## 3. 编 C++ UI
 
-> 因为本机是 **VS 生成工具 2026**（非 IDE），用 `Ninja` 生成器最稳。
+> 如果装的是 **VS 生成工具**（非 IDE），用 `Ninja` 生成器最稳。
 > 需要先加载 MSVC 环境，否则 `cl.exe` 不在 PATH。
 
 ### 3.1 加载 MSVC 环境（每次新开终端都要做）
@@ -146,7 +147,7 @@ cl
 ### 3.2 配置 + 编译
 
 ```powershell
-cd "D:\新建文件夹\临时文件存放点\AI\PanTrace"
+cd "<ROOT>"
 
 $ninja = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
 
@@ -154,7 +155,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_MAKE_PROGRAM=$ninja"
 cmake --build build
 ```
 
-**预期产物**：`D:\新建文件夹\临时文件存放点\AI\PanTrace\PanTrace.exe`
+**预期产物**：`<ROOT>\PanTrace.exe`
 
 **配置阶段要看到这两行**：
 ```
@@ -171,7 +172,7 @@ cmake --build build
 ## 4. 运行
 
 ```powershell
-cd "D:\新建文件夹\临时文件存放点\AI\PanTrace"
+cd "<ROOT>"
 .\PanTrace.exe
 ```
 
@@ -188,7 +189,7 @@ Test-Path "$env:APPDATA\PanTrace"         # 期望 False
 ## 5. 一键（脚本版）
 
 ```powershell
-cd "D:\新建文件夹\临时文件存放点\AI\PanTrace"
+cd "<ROOT>"
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
 ```
 `-SkipSkia` 表示假设 skia.lib 已存在；去掉则会在缺失时先编 Skia。
@@ -199,7 +200,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
 
 **只改 Rust**：
 ```powershell
-cd "D:\新建文件夹\临时文件存放点\AI\PanTrace\rust"
+cd "<ROOT>\rust"
 cargo build --release
 cd ..
 cmake --build build
@@ -208,7 +209,7 @@ cmake --build build
 
 **只改 C++**（Ninja 生成器不用 `--config`）：
 ```powershell
-cd "D:\新建文件夹\临时文件存放点\AI\PanTrace"
+cd "<ROOT>"
 cmake --build build
 ```
 
@@ -226,7 +227,7 @@ cmake --build build
 ## 7. 从零重来
 
 ```powershell
-cd "D:\新建文件夹\临时文件存放点\AI\PanTrace"
+cd "<ROOT>"
 
 # 只清 C++
 Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
@@ -321,7 +322,23 @@ Remove-Item third_party -Recurse -Force -ErrorAction SilentlyContinue
 .\PanTrace.exe --screen 3 --volmenu --shot docs\volmenu.jpg
 .\PanTrace.exe --toast "示例：操作已完成" --shot docs\toast.jpg
 
-# 配置导出 / 导入（全 55 项；跨版本、跨系统兼容）
+# 模拟点击（验收"点一下画面该变"的交互，--shot 单独截不出来）
+# 坐标是逻辑坐标（1440×900 那套）；可重复传多次，按顺序连点。
+# 下面这条先点第一组的折叠按钮(253,218)，再点一次展开。
+.\PanTrace.exe --click 253,218 --shot docs\collapsed.jpg
+.\PanTrace.exe --click 253,218 --click 253,218 --shot docs\reexpanded.jpg
+
+# 高 DPI 渲染验收（--dpi 接受 DPI 数值或缩放比例两种写法）
+.\PanTrace.exe --dpi 96  --shot docs\dpi100.jpg    # 100%
+.\PanTrace.exe --dpi 1.25 --shot docs\dpi125.jpg   # 125%
+.\PanTrace.exe --dpi 144 --shot docs\dpi150.jpg    # 150%
+.\PanTrace.exe --dpi 2   --shot docs\dpi200.jpg    # 200%
+# 截图尺寸会按比例放大：--dpi 144 出的是 2160×1350 的图。
+# 界面的**逻辑**布局始终按 1440×900 那套写，高 DPI 只是把逻辑单位
+# 换算成更多设备像素 —— 所以 100% 与 200% 下看到的信息量是一样的，
+# 只有物理尺寸不同。这也是判断"高 DPI 适配是否做对"的方法。
+
+# 配置导出 / 导入（全 56 项；跨版本、跨系统兼容）
 .\PanTrace.exe --export-settings D:\Temp\pt\settings.json
 .\PanTrace.exe --import-settings D:\Temp\pt\settings.json   # 跳过明细见 log\settings-import.log
 ```
@@ -658,7 +675,7 @@ diag.log: 停在 "create:begin"
 不装 Skia、不编 C++，5 分钟确认后端没问题：
 
 ```powershell
-cd "D:\新建文件夹\临时文件存放点\AI\PanTrace\rust"
+cd "<ROOT>\rust"
 cargo build --release
 cargo test --lib --release
 ```

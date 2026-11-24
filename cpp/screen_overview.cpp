@@ -128,12 +128,48 @@ void drawSidebar(App& a) {
     r.circle(vx + 12, vy + 17, 3, t.Lime);
     r.circle(vx + 12, vy + 17, 6, t.OnLimeTint);
     r.circle(vx + 12, vy + 17, 3, t.Lime);
-    r.text("C:\\ 系统盘", vx + 24, vy + 21, 12, t.Ink2, FW::Regular);
+    // 显示真实扫描范围。以前这里写死 `C:\ 系统盘`：默认范围改成 5 个用户目录、
+    // 或者用户把扫描根设到 D 盘之后，这行字就一直和实际范围对不上。
+    // 单目录显示路径；多目录显示「首项 等 N 个目录」。
+    std::string rootLabel = "扫描范围未设置";
+    for (const auto& g : a.settings.groups) {
+        for (const auto& s : g.items) {
+            if (s.key != "scan.root") continue;
+            int lines = 0;
+            std::string first;
+            size_t pos = 0;
+            while (pos <= s.value.size()) {
+                size_t nl = s.value.find('\n', pos);
+                std::string ln = s.value.substr(
+                    pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                while (!ln.empty() && (ln.back() == '\r' || ln.back() == ' ')) ln.pop_back();
+                if (!ln.empty()) {
+                    if (lines == 0) first = ln;
+                    lines++;
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            if (lines == 1) {
+                rootLabel = first;
+            } else if (lines > 1) {
+                // 多目录时完整路径塞不进 216px 侧栏，只显示盘符 + 目录数
+                std::string drive = "多个盘";
+                if (first.size() >= 3 && first[1] == ':' && (first[2] == '\\' || first[2] == '/'))
+                    drive = first.substr(0, 3);
+                rootLabel = drive + " · " + std::to_string(lines) + " 个目录";
+            }
+        }
+    }
+    r.textEllipsis(rootLabel.c_str(), vx + 24, vy + 21, vw - 24 - 44, 12, t.Ink2, FW::Regular);
     {
         char dur[24];
         snprintf(dur, sizeof dur, "%.1fs", (double)a.summary.lastScanMs / 1000.0);
         r.text(dur, vx + vw - 10, vy + 21, 10.5f, t.Faint, FW::Regular, Align::Right);
     }
+    // 这一块显示的是真实扫描范围（用户自定义），点它直接跳到设置里的「扫描根」，
+    // 免得用户想换监控目录时找不到入口。
+    a.hit("side-root", vx, vy, vw, vh, Act::OpenSettings, 0, "scan");
 
     // ── 导航
     float y = 122;
@@ -401,6 +437,12 @@ void drawTopbar(App& a) {
 
     // ── 屏 02 待复核：橙点 + "4 项待处理 · 其中 3 项高危"，右侧是搜索 + 批量忽略 + 全部确认
     if (a.st.screen == Screen::Review) {
+        // 先算右侧按钮组宽度，标题文字只能画到它左边（窗口窄时不重叠）
+        const float kApproveBw = r.textWidth("全部确认", 13, FW::Medium) + 44.0f;
+        const float kIgnoreBw = r.textWidth("批量忽略", 13, FW::Regular) + 28.0f;
+        const float kRevSearchW = std::clamp(layout::MainW * 0.26f, 150.0f, 214.0f);
+        const float kRevReserved = kApproveBw + 10.0f + kIgnoreBw + 10.0f + kRevSearchW + 16.0f;
+
         float x2 = layout::MainX + 16;
         r.text("待复核", x2, 32, 15, t.Ink, FW::Bold);
         x2 += r.textWidth("待复核", 15, FW::Bold) + 11;
@@ -410,13 +452,15 @@ void drawTopbar(App& a) {
             char buf[64];
             snprintf(buf, sizeof buf, "%d 项待处理 · 其中 %d 项高危", a.board.quotaUsed,
                      a.board.high);
-            r.text(buf, x2, 32, 12.5f, t.Muted, FW::Regular);
+            const float titleMax =
+                std::max(0.0f, (layout::MainX + layout::MainW - kRevReserved) - x2);
+            r.textEllipsis(buf, x2, 32, titleMax, 12.5f, t.Muted, FW::Regular);
         }
 
         // 右侧：搜索框（窄）+ 批量忽略 + 全部确认
         float rx2 = layout::InspX - 16;
         {
-            float bw = r.textWidth("全部确认", 13, FW::Medium) + 44;
+            float bw = kApproveBw;
             rx2 -= bw;
             bool hov = (a.st.mouseX >= rx2 && a.st.mouseX < rx2 + bw && a.st.mouseY >= 13 &&
                         a.st.mouseY < 45);
@@ -431,14 +475,14 @@ void drawTopbar(App& a) {
             rx2 -= 10;
         }
         {
-            float bw = r.textWidth("批量忽略", 13, FW::Regular) + 28;
+            float bw = kIgnoreBw;
             rx2 -= bw;
             drawBtnSecondary(r, rx2, 15, bw, 32, "批量忽略", false);
             a.hit("rev-ignore-all", rx2, 15, bw, 32, Act::BatchIgnore);
             rx2 -= 10;
         }
         {
-            float sw2 = 214;
+            float sw2 = kRevSearchW;
             rx2 -= sw2;
             drawSearchBox(a, rx2, 15, sw2, 32, "review", "在待复核中检索");
         }
@@ -448,17 +492,26 @@ void drawTopbar(App& a) {
     // ── 屏 03 设置：绿点 + "改动即时生效，无需重启"，右侧 搜索 + 恢复默认 + 导出配置
     if (a.st.screen == Screen::Settings) {
         diag::stage("tb:set-enter");
+        const float kExpBw = r.textWidth("导出配置", 13, FW::Medium) + 42.0f;
+        const float kImpBw = r.textWidth("导入配置", 13, FW::Regular) + 28.0f;
+        const float kRstBw = r.textWidth("恢复默认", 13, FW::Regular) + 28.0f;
+        const float kSetSearchW = std::clamp(layout::W * 0.15f, 140.0f, 208.0f);
+        const float kSetReserved =
+            kExpBw + 10.0f + kImpBw + 10.0f + kRstBw + 10.0f + kSetSearchW + 16.0f;
+
         float x3 = layout::MainX + 16;
         r.text("设置", x3, 32, 15, t.Ink, FW::Bold);
         x3 += r.textWidth("设置", 15, FW::Bold) + 11;
         r.circle(x3 + 2.5f, 27.5f, 3.0f, t.Lime2);
         x3 += 12;
-        r.text("改动即时生效，无需重启", x3, 32, 12.5f, t.Muted, FW::Regular);
+        r.textEllipsis("改动即时生效，无需重启", x3, 32,
+                       std::max(0.0f, (layout::W - kSetReserved) - x3), 12.5f, t.Muted,
+                       FW::Regular);
 
         diag::stage("tb:set-crumb-ok");
         float rx3 = layout::W - 16;
         {
-            float bw = r.textWidth("导出配置", 13, FW::Medium) + 42;
+            float bw = kExpBw;
             rx3 -= bw;
             drawBtnPrimary(r, rx3, 13, bw, 32, "", false);
             // 导出图标：向下箭头 + 底板
@@ -491,7 +544,7 @@ void drawTopbar(App& a) {
             rx3 -= 10;
         }
         {
-            float sw3 = 208;
+            float sw3 = kSetSearchW;
             rx3 -= sw3;
             drawSearchBox(a, rx3, 15, sw3, 32, "settings", "搜索设置项，如「间隔」「哈希」");
             diag::stage("tb:set-search-ok");
@@ -499,35 +552,71 @@ void drawTopbar(App& a) {
         return;
     }
 
+    // ── 先算右侧按钮组要占多宽，面包屑只能在左边剩余空间里画
+    //
+    // 【历史问题】面包屑是从左往右一直画的，右侧按钮组是从右往左排的，
+    // 两边都没考虑对方。窗口一窄（或侧栏一拖宽），"上次扫描 2分钟前 · 11.2秒"
+    // 就压到搜索框和「立即扫描」上，糊成一团。
+    //
+    // 【高 DPI】高缩放下主区逻辑宽度会变得很窄（200% 时约 480）。这里按
+    // 「页面名 > 按钮组 > 搜索框」的优先级分配：搜索框先让位（最低 110，
+    // 再不够就不画，Ctrl+K 仍可用），保证页面名和主操作按钮永远可见。
+    const float kScanBw = r.textWidth("立即扫描", 13.5f, FW::Medium) + 26.0f;
+    const float kExportW = 13.0f + 7.0f + r.textWidth("导出", 13.5f, FW::Regular) + 30.0f;
+    // 除搜索框外的固定占用
+    const float kFixedRight =
+        28.0f + 10.0f + kScanBw + 10.0f + kExportW + 10.0f + 32.0f + 10.0f + 19.0f;
+    const float kPageNeed = r.textWidth("变更概览", 15, FW::Bold) + 16.0f + 24.0f;
+    // 给搜索框分剩下的空间
+    const float kSearchAvail = layout::MainW - kFixedRight - kPageNeed;
+    const bool showSearch = (kSearchAvail >= 110.0f);
+    const float kSearchW = showSearch ? std::clamp(kSearchAvail, 110.0f, 244.0f) : 0.0f;
+    const float kRightReserved =
+        kFixedRight + (showSearch ? kSearchW + 10.0f : 0.0f);
+    const float kCrumbMaxX = layout::MainX + layout::MainW - kRightReserved - 12.0f;
+
+    // 页面名放不下就退化成「…」（内部调试用的极小窗口），正常尺寸不会走到。
+    const float kPageRoom = kCrumbMaxX - (layout::MainX + 16.0f);
+    const bool pageFits = (kPageRoom >= r.textWidth("变更概览", 15, FW::Bold) + 8.0f);
+
     // ── 面包屑：当前页 · ●上次扫描 N分钟前 · 11.2秒（严格照基准图）
     const char* page = "变更概览";
     if (a.st.viewMode == ViewMode::Timeline) page = "时间轴";
     else if (a.st.navSel == 1) page = "变更流";
 
     float x = layout::MainX + 16;
-    r.text(page, x, 32, 15, t.Ink, FW::Bold);
-    x += r.textWidth(page, 15, FW::Bold) + 11;
+    // 页面名按剩余宽度截断；连最小宽度都放不下就画「…」
+    if (pageFits) {
+        r.text(page, x, 32, 15, t.Ink, FW::Bold);
+        x += r.textWidth(page, 15, FW::Bold) + 11;
+    } else {
+        r.text("…", x, 32, 15, t.Ink, FW::Bold);
+        x += r.textWidth("…", 15, FW::Bold) + 11;
+    }
 
     // 分隔点：画 2px 实心圆，比 "·" 字符更稳定（Noto 里该字符很小且偏上）
     auto midDot = [&](float at) { r.circle(at + 1.0f, 27.5f, 1.2f, t.Line3); };
 
-    midDot(x);
-    x += 12;
+    // 剩余空间只够放页面名时，后面的时间信息整体省略
+    const bool roomForTime = (kCrumbMaxX - x) > 90.0f;
 
-    if (a.st.screen == Screen::Settings) {
-        r.text("改动即时生效，无需重启", x, 32, 13, t.Muted, FW::Regular);
-    } else {
+    if (roomForTime) {
+        midDot(x);
+        x += 12;
         r.circle(x + 3.0f, 27.5f, 3.0f, t.Lime2);
         x += 13;
         std::string when = "尚未扫描";
         if (a.summary.lastScanTs > 0) when = "上次扫描 " + fmtAgo(a.summary.lastScanTs * 1000);
         r.text(when.c_str(), x, 32, 12.5f, t.Muted, FW::Regular);
         x += r.textWidth(when.c_str(), 12.5f, FW::Regular) + 8;
-        midDot(x);
-        x += 12;
-        char sec[32];
-        snprintf(sec, sizeof sec, "%.1f秒", (double)a.summary.lastScanMs / 1000.0);
-        r.text(sec, x, 32, 12.5f, t.Muted, FW::Regular);
+        // 秒数只在还剩够地方时才画
+        if (kCrumbMaxX - x > 60.0f) {
+            midDot(x);
+            x += 12;
+            char sec[32];
+            snprintf(sec, sizeof sec, "%.1f秒", (double)a.summary.lastScanMs / 1000.0);
+            r.text(sec, x, 32, 12.5f, t.Muted, FW::Regular);
+        }
     }
 
     // ── 右侧按钮组（右 → 左）：展开 / 立即扫描·球 / 导出 / 铃铛 / 搜索
@@ -607,11 +696,12 @@ void drawTopbar(App& a) {
         r.circle(rx + 24, 19, 3.5f, t.Coral);
     }
 
-    // 搜索（内含放大镜 + 右侧键帽）—— 真实可输入，Ctrl+K 聚焦
     rx -= 10;
-    float sw = 244;
-    rx -= sw;
-    drawSearchBox(a, rx, 15, sw, 32, "top", "路径、文件名或关键词…");
+    float sw = showSearch ? kSearchW : 0.0f;
+    if (showSearch) {
+        rx -= sw;
+        drawSearchBox(a, rx, 15, sw, 32, "top", "路径、文件名或关键词…");
+    }
 
     // ── 球菜单（浮层）
     if (a.st.ballMenuOpen) {
@@ -769,12 +859,32 @@ static void drawTools(App& a) {
     }
     x = segX + segTotal + 12;
 
+    // 右侧「白名单折叠」提示的文案与宽度：工具条上两个下拉要靠它来算右边界，
+    // 下面绘制那块也要用同一份文案 —— 抽出来算一次，避免两处口径不一致。
+    std::string foldHint;
+    if (a.st.foldedCount > 0) {
+        foldHint = "白名单折叠 " + fmtInt(a.st.foldedCount) + " 项";
+        // 逐条放行：有单独展开的条目时标出来，避免用户困惑
+        // "为什么折叠着却有白名单行显示在列表里"
+        if (!a.st.whitePeek.empty())
+            foldHint += "（已单独显示 " + fmtInt((int64_t)a.st.whitePeek.size()) + " 项）";
+    } else if (!a.st.hideWhite) {
+        foldHint = "白名单已展开";
+    } else {
+        foldHint = "白名单 " + fmtInt(a.nav.whitelist) + " 项";
+    }
+    const float hintW = r.textWidth(foldHint.c_str(), 10.5f, FW::Regular);
+
     // 判定 / 时间范围下拉：真实可选（原先两个命中区都是 Act::None 的装饰）
     {
         static const char* kVd[] = {"全部", "高危", "提醒", "轻微", "白名单"};
         static const char* kRg[] = {"全部时间", "今天", "近 7 天"};
         const int vi = (a.st.filterVerdict >= 0 && a.st.filterVerdict < 5) ? a.st.filterVerdict : 0;
         const int ri = (a.st.filterRange >= 0 && a.st.filterRange < 3) ? a.st.filterRange : 0;
+
+        // 两个下拉只能排在「折叠提示 + 视图切换」左边。以前写死预留 180，
+        // 但提示文字是动态的，高 DPI 下逻辑宽度变小就压到一起了。
+        const float kToolsRight = layout::InspX - 18 - 52 - 14 - hintW - 12;
 
         auto pill = [&](const char* label, float dw, const char* id, Act act, bool open) {
             r.fill(x, y, dw, 28, open ? t.Card2 : t.Card, 6);
@@ -791,45 +901,43 @@ static void drawTools(App& a) {
         char lbuf[48];
         snprintf(lbuf, sizeof lbuf, "判定:%s", kVd[vi]);
         float dw = r.textWidth(lbuf, 12, FW::Regular) + 34;
-        pill(lbuf, dw, "vd-btn", Act::VerdictMenu, a.st.verdictMenuOpen);
-        a.st.vdMenuX = x;
-        a.st.vdMenuY = y + 32;
-        x += dw + 10;
+        if (x + dw < kToolsRight) {
+            pill(lbuf, dw, "vd-btn", Act::VerdictMenu, a.st.verdictMenuOpen);
+            a.st.vdMenuX = x;
+            a.st.vdMenuY = y + 32;
+            x += dw + 10;
+        }
 
         float dw2 = r.textWidth(kRg[ri], 12, FW::Regular) + 30;
-        pill(kRg[ri], dw2, "rg-btn", Act::RangeMenu, a.st.rangeMenuOpen);
-        a.st.rgMenuX = x;
-        a.st.rgMenuY = y + 32;
-        x += dw2 + 10;
+        if (x + dw2 < kToolsRight) {
+            pill(kRg[ri], dw2, "rg-btn", Act::RangeMenu, a.st.rangeMenuOpen);
+            a.st.rgMenuX = x;
+            a.st.rgMenuY = y + 32;
+            x += dw2 + 10;
+        }
     }
 
     // 右侧：白名单折叠提示 + 视图切换
     {
         const float vw2 = 52;   // 视图切换总宽
         float vx = layout::InspX - 18 - vw2;
-        // 白名单折叠提示：折叠开启时显示真实被折叠的行数（后端 SQL 排除的结果），
-        // 关闭时显示「已展开」。整段是命中区，点一下切换（Act::ToggleFold）。
-        std::string hint;
-        if (a.st.foldedCount > 0) {
-            hint = "白名单折叠 " + fmtInt(a.st.foldedCount) + " 项";
-            // 逐条放行：有单独展开的条目时标出来，避免用户困惑
-            // "为什么折叠着却有白名单行显示在列表里"
-            if (!a.st.whitePeek.empty()) {
-                hint += "（已单独显示 " + fmtInt((int64_t)a.st.whitePeek.size()) + " 项）";
-            }
-        } else if (!a.st.hideWhite) {
-            hint = "白名单已展开";
-        } else {
-            hint = "白名单 " + fmtInt(a.nav.whitelist) + " 项";
-        }
-        float hw3 = r.textWidth(hint.c_str(), 10.5f, FW::Regular);
+        // 文案与宽度用上面算好的 foldHint / hintW（与工具条下拉的边界同源）。
+        // 整段是命中区，点一下切换（Act::ToggleFold）。
+        float hw3 = hintW;
         float hx = vx - 14 - hw3;
-        r.text(hint.c_str(), hx, y + 18, 10.5f, a.st.hideWhite ? t.LimeMuted : t.Faint,
-               FW::Regular);
-        if (a.st.foldedCount > 0 || !a.st.hideWhite) {
-            r.line(hx, y + 23, hx + hw3, y + 23, a.st.hideWhite ? t.LimeLine : t.Line3, 1);
+        // 高 DPI 下逻辑宽度可能小到放不下这段提示 —— 那就**不画**，
+        // 否则它会压到左边的筛选分段上（"白名单 0 项" 叠在 "改名 12" 上）。
+        // 视图切换按钮是必须留的，优先保它。
+        const bool fitFoldHint = (hx > x + 8.0f);
+        if (fitFoldHint) {
+            r.text(foldHint.c_str(), hx, y + 18, 10.5f,
+                   a.st.hideWhite ? t.LimeMuted : t.Faint, FW::Regular);
+            if (a.st.foldedCount > 0 || !a.st.hideWhite) {
+                r.line(hx, y + 23, hx + hw3, y + 23,
+                       a.st.hideWhite ? t.LimeLine : t.Line3, 1);
+            }
+            a.hit("flt-fold", hx - 6, y + 2, hw3 + 12, 26, Act::ToggleFold);
         }
-        a.hit("flt-fold", hx - 6, y + 2, hw3 + 12, 26, Act::ToggleFold);
 
         bool listView = (a.st.viewMode == ViewMode::List);
         r.fill(vx, y + 2, vw2, 24, t.Sunken, 6);
@@ -879,6 +987,33 @@ static const char* kindLabel(const std::string& k) {
     return "修改";
 }
 
+// ── 行尾「判定」小标
+//
+// 【历史问题】这里直接拿 `row.verdict` 的**原始英文值**往一个固定 21px 宽的
+// 小胶囊里塞。后端对首轮建基线产生的条目给的是 `verdict = "baseline"`，
+// 8 个字符根本塞不进 21px，于是文字溢出胶囊、压到旁边的「时间 / 大小」列上，
+// 列表右侧看起来就是一团糊（"08:5Xbaseline"）。
+// 现在统一映射成 1 个汉字，并按文字宽度算胶囊宽度，未知值也不溢出。
+struct VerdictBadge {
+    const char* label;   // 极短标记（1 个汉字或 —）
+    SkColor bg;
+    SkColor fg;
+};
+
+static VerdictBadge verdictBadge(const Theme& t, const std::string& v) {
+    if (v == "high") return {"高", t.CoralBg, t.CoralText};
+    if (v == "mid") return {"中", t.AmberBg, t.AmberText};
+    if (v == "low") return {"轻", t.BlueBg, t.BlueText};
+    if (v == "whitelist" || v == "白" || v == "white") return {"白", t.Card, t.Muted};
+    if (v == "blacklist" || v == "黑" || v == "black") return {"黑", t.LimeBg, t.LimeInk};
+    if (v == "baseline" || v == "基") return {"基", t.Card3, t.Muted};
+    if (v == "ignored" || v == "略") return {"略", t.Card3, t.Muted};
+    if (v == "confirmed" || v == "确") return {"确", t.LimeBg, t.LimeInk};
+    if (v == "noise") return {"噪", t.Card3, t.Muted};
+    if (v.empty()) return {"", 0, 0};
+    return {"—", t.Card3, t.Line3};
+}
+
 // ── 列表底部状态栏（列表/时间轴共用）
 static void drawStatusBar(App& a) {
     Renderer& r = a.r;
@@ -899,12 +1034,13 @@ static void drawStatusBar(App& a) {
              fmtInt(a.summary.baseline).c_str(), a.summary.lastScanMs / 1000.0,
              (long long)a.summary.skippedRounds, (long long)a.summary.reviewTotal,
              hashText.c_str(), (long long)a.nav.indexMb);
-    r.text(sb, layout::MainX + 16, layout::StatusY + 18, 10.5f, t.Muted, FW::Regular);
+    // 状态栏左侧长文本：宽度不够时按可用空间截断（以前会一直画到右栏里去）
+    const float sbMaxW = std::max(0.0f, (layout::MainX + layout::MainW) - (layout::MainX + 16) -
+                                             170.0f);
+    r.textEllipsis(sb, layout::MainX + 16, layout::StatusY + 18, sbMaxW, 10.5f, t.Muted,
+                   FW::Regular);
 
-    // 「下次扫描」此前是写死的 "下次扫描 02:41"，与后端毫无关系。
-    // 现在改为读调度器的真实倒计时（summary.nextScanSec）：
-    //   < 0  → 定时扫描已关闭
-    //   >= 0 → mm:ss 形式，到期时显示「即将扫描」
+    // 状态栏右侧的「下次扫描」提示：宽度不够时它是最先要省略的
     char hintBuf[64];
     int64_t secLeft = a.summary.nextScanSec;
     if (secLeft < 0) {
@@ -1103,23 +1239,46 @@ static void drawList(App& a) {
             r.fill(padX + 1, y + 1, w - 2, gh - 1, t.Card2, 9);
             if (!g.collapsed) r.fill(padX + 1, y + gh - 9, w - 2, 9, t.Card2, 0);
 
-            // 折叠箭头 + 文件夹图标
+            // 折叠按钮：圆形底 + 箭头，24×24 可点热区
+            //
+            // 【历史问题】以前这里只是两笔细线拼的三角（12×6 像素），
+            // 既看不出是按钮、也没有圆角/背景，热区还只有旁边那行小字的位置，
+            // 用户根本点不准。现在做成圆角按钮：常态浅底、悬停加深并变绿，
+            // 展开/收起时箭头旋转 90°，整个 24px 圆都是可点区域。
             {
-                const float ax = padX + 12.0f, ay = y + 16.0f;
-                std::vector<SkPoint> trip;
+                const float btnCx = padX + 21.0f;
+                const float btnCy = y + gh * 0.5f;
+                const float btnR = 11.0f;
+                const bool hov = (a.st.mouseX >= btnCx - btnR &&
+                                  a.st.mouseX < btnCx + btnR &&
+                                  a.st.mouseY >= btnCy - btnR &&
+                                  a.st.mouseY < btnCy + btnR);
+                r.circle(btnCx, btnCy, btnR, hov ? t.Hover : t.Card3);
+                r.ring(btnCx, btnCy, btnR, hov ? t.LimeLine : t.Line2, 1.0f);
+                // 箭头：展开时朝下、收起时朝右；用两条短线画 V，2px 圆头
+                const float ar = 3.6f;
                 if (g.collapsed) {
-                    trip = {SkPoint::Make(ax - 3.0f, ay - 3.0f), SkPoint::Make(ax + 2.0f, ay),
-                            SkPoint::Make(ax - 3.0f, ay + 3.0f)};
+                    // ▸
+                    std::vector<SkPoint> t2 = {
+                        SkPoint::Make(btnCx - ar * 0.4f, btnCy - ar),
+                        SkPoint::Make(btnCx - ar * 0.4f + ar * 0.85f, btnCy),
+                        SkPoint::Make(btnCx - ar * 0.4f, btnCy + ar)};
+                    r.polyline(t2, hov ? t.LimeInk : t.Ink2, 1.7f);
                 } else {
-                    trip = {SkPoint::Make(ax - 3.5f, ay - 2.0f), SkPoint::Make(ax + 1.5f, ay + 2.5f),
-                            SkPoint::Make(ax + 4.5f, ay - 1.5f)};
+                    // ▾
+                    std::vector<SkPoint> t2 = {
+                        SkPoint::Make(btnCx - ar, btnCy - ar * 0.45f),
+                        SkPoint::Make(btnCx, btnCy - ar * 0.45f + ar * 0.85f),
+                        SkPoint::Make(btnCx + ar, btnCy - ar * 0.45f)};
+                    r.polyline(t2, hov ? t.LimeInk : t.Ink2, 1.7f);
                 }
-                r.polyline(trip, t.Muted, 1.2f);
+                a.hit("grp-arrow", btnCx - btnR - 2, btnCy - btnR - 2, (btnR + 2) * 2,
+                      (btnR + 2) * 2, Act::ToggleGroup, g.dirKey);
             }
-            r.icon(0xE8B7, padX + 27, y + 16, 12, t.Muted);
+            r.icon(0xE8B7, padX + 40, y + 16, 12, t.Muted);
 
             // 路径：给右侧"最近/定位"和三个汇总徽标留出固定空间
-            const float hx = padX + 42;
+            const float hx = padX + 54;
             const float rightW = 128;
             const float statW = 146;
             const float pathMax = std::max(80.0f, (padX + w - rightW - statW) - hx);
@@ -1209,6 +1368,11 @@ static void drawList(App& a) {
             auto& row = g.rows[ri];
             if (y + rowH > layout::ListY && y < layout::StatusY) {
                 bool sel = (a.st.selFileId == row.fileId);
+                // 悬停态：整行是命中区，但以前完全没有鼠标反馈，看起来像
+                // "贴上去的静态图"。现在悬停给一层浅底 + 左侧指示条，
+                // 和选中态（更深的 Active + 绿色条）区分开。
+                const bool rowHov = (a.st.mouseX >= padX && a.st.mouseX < padX + w &&
+                                     a.st.mouseY >= y && a.st.mouseY < y + rowH);
                 // 行底：纯白（卡片内容区）；最后一行的下边留白给卡片圆角
                 r.fill(padX + 1, y, w - 2, rowH, t.Card, 0);
                 if (&row != &g.rows.back())
@@ -1216,6 +1380,9 @@ static void drawList(App& a) {
                 if (sel) {
                     r.fill(padX + 1, y, w - 2, rowH, t.Active, 0);
                     r.fill(padX + 1, y + 4, 3, rowH - 8, t.Lime, 2);
+                } else if (rowHov) {
+                    r.fill(padX + 1, y, w - 2, rowH, t.Hover, 0);
+                    r.fill(padX + 1, y + 6, 2.5f, rowH - 12, t.LimeLine, 1.5f);
                 } else if (g.alert) {
                     r.fill(padX + 1, y, 3, rowH, t.Coral, 0);
                 }
@@ -1257,23 +1424,24 @@ static void drawList(App& a) {
                 // 原来写死 753/980/1036/1042，一旦拖动侧栏/检查器就会整体错位。
                 const float cardR = padX + w;
                 {
-                    // 判定小标（21×16）
-                    const std::string& v = row.verdict;
-                    if (!v.empty()) {
-                        SkColor vbg = t.Card3, vfg = t.Muted;
-                        if (v == "黑") { vbg = t.LimeBg; vfg = t.LimeInk; }
-                        else if (v == "白") { vbg = t.Card; vfg = t.Muted; }
-                        const float vx2 = cardR - 30;
-                        r.fill(vx2, y + 8, 21, 16, vbg, 3);
-                        r.text(v == "—" ? "—" : v.c_str(), vx2 + 10.5f, y + 20, 10,
-                               v == "—" ? t.Line3 : vfg, FW::Regular, Align::Center);
+                    // 判定小标：宽度按文字算（以前固定 21px，baseline 这种长值会溢出）
+                    const VerdictBadge vb = verdictBadge(t, row.verdict);
+                    float vdW = 0.0f;
+                    if (vb.label && *vb.label) {
+                        vdW = std::max(21.0f,
+                                       r.textWidth(vb.label, 10, FW::Regular) + 12.0f);
+                        const float vx2 = cardR - 30 - (vdW - 21.0f);
+                        r.fill(vx2, y + 8, vdW, 16, vb.bg, 3);
+                        r.text(vb.label, vx2 + vdW * 0.5f, y + 20, 10, vb.fg, FW::Regular,
+                               Align::Center);
                     }
 
-                    // 时间（右对齐）
+                    // 时间（右对齐）。判定标变宽时整体左移，避免叠字
+                    const float timeRight = cardR - 36 - (vdW > 21.0f ? (vdW - 21.0f) : 0.0f);
                     {
                         const std::string tt = row.timeText.empty() ? fmtTime(row.mtime)
                                                                     : row.timeText;
-                        r.text(tt.c_str(), cardR - 36, y + 22, 11, t.Faint, FW::Regular,
+                        r.text(tt.c_str(), timeRight, y + 22, 11, t.Faint, FW::Regular,
                                Align::Right);
                     }
 

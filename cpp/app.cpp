@@ -163,8 +163,13 @@ bool App::create(HINSTANCE inst, const std::wstring& root) {
     }
 
     // 按 DPI 算窗口尺寸
+    //
+    // `--dpi` 强制时用它的比例（验收高 DPI 渲染），否则跟随系统 DPI：
+    // 窗口尺寸 = 逻辑尺寸 × DPI 比例，这样 100%/150%/200% 下看到的是
+    // **同样多的信息量**，只是物理像素多少不同 —— 这是高 DPI 适配的正确做法。
     UINT dpi = GetDpiForSystem();
     float scale = (float)dpi / 96.0f;
+    if (dpiOverride > 0.05f) scale = dpiOverride;
     const float lw = winW > 0 ? (float)winW : layout::W;
     const float lh = winH > 0 ? (float)winH : layout::H;
     RECT rc{0, 0, (LONG)std::lround(lw * scale), (LONG)std::lround(lh * scale)};
@@ -181,6 +186,15 @@ bool App::create(HINSTANCE inst, const std::wstring& root) {
 
     if (!r.init(hwnd_, (int)layout::W, (int)layout::H, rootDir + L"\\")) return false;
     diag::stage("create:renderer-ok");
+    // --dpi 在 init 之后应用：init 会按真实 DPI 建画布，这里再按强制比例重算一次
+    if (dpiOverride > 0.05f) r.forceDpiScale(dpiOverride);
+    // 用真实客户区尺寸做第一次布局（init 里的 1440×900 只是设计基准）
+    {
+        RECT crc{};
+        GetClientRect(hwnd_, &crc);
+        if (crc.right > 0 && crc.bottom > 0)
+            r.resize((int)crc.right, (int)crc.bottom);
+    }
 
     // 初始化后端（配置路径交给 Rust，由它自己解析软件根）
     std::wstring cfg = rootDir + L"\\config.json";
@@ -269,20 +283,43 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 1;
         case WM_SIZE: {
             if (w != SIZE_MINIMIZED) {
+                // 客户区像素 → 逻辑尺寸（÷ DPI 比例）由 Renderer::resize 负责，
+                // 它会顺带重算 layout（侧栏/检查器/列表高度全部跟随）。
+                self->r.resize((int)LOWORD(l), (int)HIWORD(l));
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            // 低于这个尺寸界面就没法排了（主区 + 侧栏 + 检查器挤不开）。
+            // 以前没有这条，用户可以拖到 200×100，整个界面被裁掉一半。
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(l);
+            if (mmi) {
                 UINT dpi = GetDpiForWindow(h);
                 float s = (float)(dpi ? dpi : 96) / 96.0f;
-                self->r.resize((int)std::lround(LOWORD(l) * 1.0), (int)std::lround(HIWORD(l) * 1.0));
-                self->r.resize((int)LOWORD(l), (int)HIWORD(l));
-                (void)s;
-                InvalidateRect(h, nullptr, FALSE);
+                mmi->ptMinTrackSize.x =
+                    (LONG)std::lround(layout::MinW * s);
+                mmi->ptMinTrackSize.y =
+                    (LONG)std::lround(layout::MinH * s);
             }
             return 0;
         }
         case WM_DPICHANGED: {
             RECT* pr = (RECT*)l;
+            // ⚠ WM_DPICHANGED 的 wParam 是「新 DPI」，lParam 是系统建议的新窗口矩形。
+            //
+            // 以前这里用 GetDpiForWindow(h) 取比例 —— 但这条消息到达时窗口还没
+            // 挪到新显示器/还没应用新 DPI，GetDpiForWindow 返回的仍是**旧值**，
+            // 等于把旧比例又设了一遍，跨屏拖窗口时界面永远不跟着缩放。
+            // 现在直接用 wParam 的高 16 位（Y DPI）。
+            UINT newDpi = HIWORD(w);
+            if (newDpi == 0) newDpi = GetDpiForWindow(h);
             SetWindowPos(h, nullptr, pr->left, pr->top, pr->right - pr->left, pr->bottom - pr->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
+            // 先更新 DPI 比例再重排，否则逻辑尺寸会按旧比例算错一档
+            self->r.setDpiScale((float)newDpi / 96.0f);
             self->applyTheme(self->st.dark);
+            InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
         case WM_MOUSEMOVE: {
@@ -460,13 +497,13 @@ void App::loadDemo() {
            "C:\\Windows\\System32\\drivers\\rtkaudmav.sys", "1.2 MB", "sys 类型", "无签名",
            "重扫比对", ts1, 1258291);
         mk("r2", "high", "重点文件在非工作时间被改写",
-           "C:\\Users\\沈屿舟\\Documents\\云栖智造\\供应商_华东区.xlsx", "512 KB +48 KB",
+           "C:\\Users\\demo\\Documents\\示例科技\\供应商_华东区.xlsx", "512 KB +48 KB",
            "xlsx 类型", "哈希一致", "写进程 EXCEL.EXE", ts2, 524288);
         mk("r3", "high", "可执行文件新增 · 名称与已知安装包相似",
            "C:\\Program Files\\Blender\\blender_agent.exe", "126 MB", "exe 类型",
            "Blender Foundation", "首次出现", ts3, 132120576);
         mk("r4", "mid", "配置目录出现新的 .ini 文件",
-           "C:\\Users\\沈屿舟\\AppData\\Roaming\\CloudWorkshop\\session.ini", "4.1 KB",
+           "C:\\Users\\demo\\AppData\\Roaming\\SampleApp\\session.ini", "4.1 KB",
            "ini 类型", "无签名", "首次出现", ts4, 4198);
     }
     {
@@ -539,6 +576,12 @@ void App::loadDemo() {
             "12");
         mkI("trigger.boot", "开机后自动扫描一次", "登录后延迟 90 秒启动，避开开机时的磁盘高峰。", "bool",
             "true");
+        // 侧栏的「扫描范围」读的是 settings 里的 scan.root；demo 模式不拉后端，
+        // 不给一条演示值的话侧栏会显示「扫描范围未设置」。
+        mkI("scan.root", "扫描根", "默认只扫常用目录（可多行）；填 C:\\ 可整盘扫描。", "dir",
+            "C:\\Users\\demo\\Desktop\nC:\\Users\\demo\\Documents\n"
+            "C:\\Users\\demo\\Downloads\nC:\\Users\\demo\\Pictures\n"
+            "C:\\Users\\demo\\AppData\\Local\\Temp");
 
         mkG("名单管理");
         mkI("list.watch", "监控名单", "命中即进入复核队列。", "int", "5,058");
@@ -561,6 +604,9 @@ void App::loadDemo() {
         mkG("主题与界面");
         mkI("ui.theme", "配色", "明亮 / 暗黑 / 跟随系统。", "enum", "明亮",
             {"明亮", "暗黑", "系统"});
+        mkI("ui.font_scale", "字体缩放", "百分比，100 为原始大小。", "int", "100");
+        mkI("ui.hidpi", "高 DPI 支持",
+            "跟随系统缩放；关闭则强制 100%（界面变小、显示更多内容）。", "bool", "true");
 
         mkG("通知");
         mkI("notify.desktop", "桌面通知", "高危变更弹系统通知。", "bool", "true");
@@ -608,7 +654,7 @@ void App::loadDemo() {
         groups[gi].rows.push_back(r);
     };
 
-    size_t g1 = mkGroup("C:\\Users\\沈屿舟\\Documents\\云栖智造", 342, 0, false, false);
+    size_t g1 = mkGroup("C:\\Users\\demo\\Documents\\示例科技", 342, 0, false, false);
     addRow(g1, 101, "2026Q4_物料备货清单.xlsx", "added", "", "24.6 KB", "09:32", "灰");
     addRow(g1, 102, "门店SI定稿.ai", "added", "", "18.2 MB", "09:28", "灰");
     addRow(g1, 103, "供应商_华东区.xlsx", "modified", "", "512 KB", "09:21", "黑");
@@ -630,10 +676,10 @@ void App::loadDemo() {
     size_t g3 = mkGroup("C:\\Windows\\System32\\drivers", 1, 0, true, false);
     addRow(g3, 301, "rtkaudmav.sys", "added", "新", "1.2 MB", "08:44", "黑");
 
-    size_t g4 = mkGroup("C:\\Users\\沈屿舟\\AppData\\Local\\Temp", 1344, 0, false, true);
-    size_t g5 = mkGroup("C:\\Users\\沈屿舟\\Downloads", 57, 0, false, false);
+    size_t g4 = mkGroup("C:\\Users\\demo\\AppData\\Local\\Temp", 1344, 0, false, true);
+    size_t g5 = mkGroup("C:\\Users\\demo\\Downloads", 57, 0, false, false);
     addRow(g5, 501, "receipt_2026.pdf", "added", "扩展名不符", "842 KB", "08:36", "灰");
-    addRow(g5, 502, "云栖智造_季度复盘.pptx", "modified", "", "4.8 MB", "08:31", "灰");
+    addRow(g5, 502, "示例科技_季度复盘.pptx", "modified", "", "4.8 MB", "08:31", "灰");
     addRow(g5, 503, "setup_x64.tmp", "added", "", "—", "08:29", "白");
     addRow(g5, 504, "合同_终版_v3.pdf → 合同_终版_v4.pdf", "renamed", "", "1.1 MB", "08:22", "灰");
 
@@ -642,7 +688,7 @@ void App::loadDemo() {
     detail.valid = true;
     detail.fileId = 0x8BA852B69EULL;
     detail.name = "供应商_华东区.xlsx";
-    detail.path = "C:\\Users\\沈屿舟\\Documents\\云栖智造\\供应商_华东区.xlsx";
+    detail.path = "C:\\Users\\demo\\Documents\\示例科技\\供应商_华东区.xlsx";
     detail.entryType = "XLSX";
     detail.verdict = "blacklist";
     detail.size = 524288;
@@ -679,6 +725,17 @@ void App::draw() {
         wsprintfA(tag, "draw:%d:begin screen=%d backend=%d", frameNo, (int)st.screen,
                   backendReady ? 1 : 0);
         diag::stage(tag);
+        char geo[160];
+        // 注意：wsprintfA 不支持 %f（浮点），必须用 snprintf。
+        // 只在第一帧记一次，出布局问题时能直接从 log 里看到当时的逻辑尺寸。
+        if (frameNo == 0) {
+            snprintf(geo, sizeof geo,
+                     "draw:geo W=%.0f H=%.0f side=%.0f insp=%.0f main=%.0f scale=%.2f hidpi=%d",
+                     (double)layout::W, (double)layout::H, (double)layout::SideW,
+                     (double)layout::InspW, (double)layout::MainW, (double)r.dpiScale(),
+                     r.hiDpiEnabled() ? 1 : 0);
+            diag::stage(geo);
+        }
     }
 
     r.beginFrame();
@@ -1039,7 +1096,11 @@ void App::onMouseWheel(float x, float y, int delta) {
 
     if (st.screen == Screen::Overview) {
         if (x >= layout::InspX) {
-            float maxInsp = std::max(0.0f, st.inspContentH - 660.0f);
+            // 检查器可视高度 = drawInspector 里的 bodyBottom - bodyTop
+            // （bodyTop = 123，bodyBottom = H - 118）。以前写死 660，
+            // 高 DPI / 小窗口下可视区比 660 矮，滚到底还有内容露不出来。
+            const float visH = std::max(120.0f, (layout::H - 118.0f) - 123.0f);
+            float maxInsp = std::max(0.0f, st.inspContentH - visH);
             st.inspScroll = std::clamp(st.inspScroll + d, 0.0f, maxInsp);
         } else {
             float maxScroll = std::max(0.0f, st.listContentH - layout::ListH);
@@ -1450,6 +1511,20 @@ bool App::setEditHandleKey(int vk, bool ctrl) {
     };
 
     if (vk == VK_RETURN) {
+        // Ctrl+Enter = 插换行。`scan.root` 这类 dir 字段是多行（一行一个目录），
+        // 而普通回车是「保存」。以前 WM_CHAR 里 ch<32 一律被挡掉，多目录只能
+        // 靠从别处粘贴进来，键盘根本加不了第二行。
+        if (ctrl) {
+            int at = st.setEditCaret;
+            if (at < 0) at = 0;
+            if (at > (int)st.setEditBuf.size()) at = (int)st.setEditBuf.size();
+            if (st.setEditBuf.size() + 1 <= 512) {
+                st.setEditBuf.insert((size_t)at, "\n");
+                st.setEditCaret = at + 1;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return true;
+        }
         commitSetEdit();
         return true;
     }
@@ -1776,6 +1851,11 @@ void App::onClick(float x, float y) {
             case Act::OpenSettings:
                 st.screen = Screen::Settings;
                 refreshSettings();
+                // 从侧栏「扫描范围」块点进来的：直接定位到扫描根所在分组
+                if (it->sarg == "scan") {
+                    st.setGroup = "扫描与频率";
+                    st.setScroll = 0;
+                }
                 break;
             case Act::CollapseScan:
                 st.screen = Screen::Overview;
@@ -1805,7 +1885,17 @@ void App::onClick(float x, float y) {
                 break;
             case Act::ToggleGroup:
                 for (auto& g : groups)
-                    if (g.dirKey == it->arg) g.collapsed = !g.collapsed;
+                    if (g.dirKey == it->arg) {
+                        g.collapsed = !g.collapsed;
+                        // 记住这次显式选择，否则下一次 refreshChanges() 会按
+                        // 默认值覆盖掉，用户看到的就是"点了一点反应都没有"。
+                        st.rememberGroupCollapse(g.dirKey, g.collapsed);
+                        // 收起后内容变矮，滚动偏移可能超出新的最大行程，
+                        // 这里退回顶部，避免列表"停在半空"。
+                        if (g.collapsed) st.listScroll = 0;
+                        needRedraw = true;
+                        break;
+                    }
                 break;
             case Act::MetricCard:
                 if (it->arg == 99) {
@@ -2050,15 +2140,37 @@ void App::onClick(float x, float y) {
                 st.volMenuOpen = !st.volMenuOpen;
                 break;
             }
-            case Act::VolPick:
-                setSetting("scan.root", st.volumes.empty() ? "C:\\" : st.volumes[(size_t)it->arg],
-                           nullptr);
+            case Act::VolPick: {
+                const std::string vol =
+                    st.volumes.empty() ? std::string("C:\\") : st.volumes[(size_t)it->arg];
+                std::string cur;
+                for (auto& g : settings.groups)
+                    for (auto& s : g.items)
+                        if (s.key == "scan.root") cur = s.value;
+                // 当前是多目录时，选盘符不能整段覆盖 —— 那会把用户配好的其它
+                // 目录静默丢掉，且没有撤销。改成追加（已含该盘符就不重复加）。
+                std::string next = vol;
+                bool appended = false;
+                if (cur.find('\n') != std::string::npos) {
+                    bool has = (cur.find(vol) != std::string::npos);
+                    if (!has) {
+                        next = cur + "\n" + vol;
+                        appended = true;
+                    } else {
+                        next = cur;
+                    }
+                }
+                setSetting("scan.root", next, nullptr);
                 st.volMenuOpen = false;
                 refreshSettings();
-                setToast("扫描根已切换到 " +
-                         (st.volumes.empty() ? std::string("C:\\") : st.volumes[(size_t)it->arg]) +
-                         "，下一轮扫描生效");
+                if (appended)
+                    setToast("已追加 " + vol + "，原有 " +
+                             std::to_string((int)std::count(cur.begin(), cur.end(), '\n') + 1) +
+                             " 个目录保留");
+                else
+                    setToast("扫描根已切换到 " + vol + "，下一轮扫描生效");
                 break;
+            }
             case Act::VerdictMenu:
                 st.verdictMenuOpen = !st.verdictMenuOpen;
                 st.rangeMenuOpen = false;
@@ -2174,7 +2286,15 @@ void App::onClick(float x, float y) {
                         if (!u8.empty() && u8.back() == '\0') u8.pop_back();
                         for (auto& g : settings.groups)
                             for (auto& s : g.items)
-                                if (s.key == it->sarg) setSetting(s.key, u8, &s);
+                                if (s.key == it->sarg) {
+                                    // 多行 dir 字段（scan.root）：选目录 = 追加，
+                                    // 否则点一次「浏览…」就把其它目录整段覆盖掉。
+                                    std::string next = u8;
+                                    if (s.value.find('\n') != std::string::npos &&
+                                        s.value.find(u8) == std::string::npos)
+                                        next = s.value + "\n" + u8;
+                                    setSetting(s.key, next, &s);
+                                }
                     }
                     CoTaskMemFree(pidl);
                 }
@@ -2385,9 +2505,16 @@ void App::refreshChanges() {
         }
         // 整组都被折叠掉时不保留这个空分组（否则列表里会出现只有组头的空卡）
         if (g.rows.empty()) continue;
-        // 默认收起：先看目录汇总，再决定展开哪个。
-        // `ui.group_expanded=true` 时改为默认展开（大批量浏览更顺手）。
+        // 默认状态：整组默认展开（ui.group_expanded），但**用户手动切换过的
+        // 分组要保留**。以前这里无条件重置成默认值，用户点一次折叠、随便
+        // 触发一次刷新（改筛选/搜索/扫描结束）就又全展开了。
         g.collapsed = !st.uiGroupExpanded;
+        for (auto& kv : st.groupCollapseOverride) {
+            if (kv.first == g.dirKey) {
+                g.collapsed = kv.second;
+                break;
+            }
+        }
         groups.push_back(std::move(g));
     }
 
@@ -2535,7 +2662,7 @@ void App::refreshSettings() {
 // 导入导出也能带走，但界面纹丝不动。这里统一从 pt_get_all_settings()
 // （55 项全量）读出来，应用到 AppState，渲染层按这些值画。
 //
-// 为什么不用 refreshSettings 那份（pt_get_settings 只含 27 项 UI 可见项）：
+// 为什么不用 refreshSettings 那份（pt_get_settings 只含 28 项 UI 可见项）：
 // ui.font_scale 等 6 项里只有 ui.theme 进了 UI，其余靠 all_settings 才能拿到。
 void App::applyUiSettings() {
     std::string js;
@@ -2569,15 +2696,25 @@ void App::applyUiSettings() {
         } else if (key == "ui.group_expanded") {
             st.uiGroupExpanded = (val == "true");
         } else if (key == "ui.group_preview_count") {
-            st.uiGroupPreview = std::clamp(atoi(val.c_str()), 1, 20);
+            // 0 = 折叠即完全收起；1..20 = 预览几行
+            st.uiGroupPreview = std::clamp(atoi(val.c_str()), 0, 20);
         } else if (key == "ui.language") {
             st.uiLanguage = val;
+        } else if (key == "ui.hidpi") {
+            st.uiHiDpi = (val != "false");
         }
     }
 
     // 字体缩放必须落到 Renderer 上：所有文字都在设备空间按 fontScale_ 绘制，
     // 只改 AppState 不会让任何文字变大变小。
     r.setFontScale((float)st.uiFontScale / 100.0f);
+
+    // 高 DPI 开关同样必须落到 Renderer：关掉就强制 1.0（100%），
+    // 打开则回到当前窗口所在显示器的真实比例。
+    //
+    // `--dpi` 只影响"模拟的显示器 DPI"，不覆盖开关本身 —— 验收时要能
+    // 同时测「200% 显示器 + 开关关闭」这种组合。
+    r.setHiDpiEnabled(st.uiHiDpi);
 }
 
 void App::refreshLogs() {

@@ -1,4 +1,4 @@
-//! 配置体系（55 项 / 7 逻辑组 / 27 项进 UI）
+//! 配置体系（56 项 / 7 逻辑组 / 28 项进 UI）
 //!
 //! `SettingCatalog` 是**唯一定义源**。
 //! 逻辑组（`group`）用于校验与生效链；展示组（`ui_group`）用于屏 03 渲染。
@@ -155,7 +155,7 @@ pub fn catalog() -> &'static [SettingDefinition] {
     &CATALOG
 }
 
-static CATALOG: [SettingDefinition; 55] = [
+static CATALOG: [SettingDefinition; 56] = [
     // ══════════ 扫描（11 项，UI 暴露 7）══════════
     dr!("scan.interval_sec", G_SCAN, Some(UI_SCAN), 1, "扫描间隔", "两次全量扫描之间的等待时间（秒）", "300", 60, 3600),
     d!("scan.tiered", G_SCAN, Some(UI_SCAN), 2, "分级扫描", "常用目录高频扫描，其余低频", SettingKind::Bool, "false", Immediate),
@@ -232,8 +232,24 @@ static CATALOG: [SettingDefinition; 55] = [
     dr!("data.max_db_mb", G_STORE, Some(UI_STORE), 2, "索引库上限", "超过后自动清理最旧记录（MB）", "2048", 64, 65536),
     de!("ui.theme", G_STORE, Some(UI_UI), 1, "主题", "跟随系统 / 明亮 / 深色", "system", &["system", "light", "dark"], Immediate),
     dr!("ui.font_scale", G_STORE, Some(UI_UI), 2, "字体缩放", "百分比，100 为原始大小", "100", 80, 150),
-    d!("ui.group_expanded", G_STORE, None, 0, "默认展开分组", "列表分组是否默认展开", SettingKind::Bool, "false", Immediate),
-    dr!("ui.group_preview_count", G_STORE, None, 0, "折叠预览条数", "折叠状态下显示几行", "6", 1, 20),
+    // 高 DPI 开关（默认开启）。
+    //
+    // 开启：跟随显示器缩放（125%/150%/200% 下界面等比放大，字迹清晰不模糊）。
+    // 关闭：强制按 100% 绘制 —— 在高缩放显示器上界面会变小、但一屏能看到
+    //       更多行。这是给"高分屏但嫌字太大"的用户留的退路，也是排查
+    //       "某些显卡驱动下 DPI 缩放异常"的开关。
+    d!("ui.hidpi", G_STORE, Some(UI_UI), 3, "高 DPI 支持", "跟随系统缩放；关闭则强制 100%（界面变小、显示更多内容）", SettingKind::Bool, "true", Immediate),
+    // 折叠状态的两个默认值（2026-11-24 修正）：
+    //
+    //   group_expanded = true  → 默认**展开**，一进来就看到有哪些文件
+    //   group_preview_count = 0 → 「折叠」就真的把行藏掉，不留预览
+    //
+    // 以前是 false + 6：默认收起，但收起时仍会预览前 6 行。绝大多数组只有
+    // 1–2 行，于是"收起"和"展开"长得一模一样，只有组头小字在 展开/折叠
+    // 之间翻，用户反馈就是"这些栏点了不能收起、也不能展开"。
+    d!("ui.group_expanded", G_STORE, None, 0, "默认展开分组", "列表分组是否默认展开", SettingKind::Bool, "true", Immediate),
+    // 0 = 折叠即完全收起；1..20 = 折叠时仍预览几行
+    dr!("ui.group_preview_count", G_STORE, None, 0, "折叠预览条数", "折叠状态下显示几行（0 = 全部收起）", "0", 0, 20),
     dr!("ui.scrollbar_width", G_STORE, None, 0, "滚动条宽度", "像素", "8", 4, 16),
     d!("ui.animations", G_STORE, None, 0, "界面动效", "关闭可降低 CPU 占用", SettingKind::Bool, "true", Immediate),
     d!("ui.language", G_STORE, None, 0, "界面语言", "目前仅 zh-CN", SettingKind::Str, "zh-CN", Restart),
@@ -455,8 +471,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn total_is_55() {
-        assert_eq!(CATALOG.len(), 55, "配置项总数必须是 55");
+    fn total_is_56() {
+        assert_eq!(CATALOG.len(), 56, "配置项总数必须是 56");
     }
 
     /// 锁定项必须真的被 validate() 拒绝，而不是"能改但没效果"。
@@ -498,37 +514,37 @@ mod tests {
     }
 
     #[test]
-    fn logical_groups_sum_to_55() {
+    fn logical_groups_sum_to_56() {
         let mut m: HashMap<&str, i32> = HashMap::new();
         for d in CATALOG.iter() {
             *m.entry(d.group).or_insert(0) += 1;
         }
         let total: i32 = m.values().sum();
-        assert_eq!(total, 55);
+        assert_eq!(total, 56);
         assert_eq!(m[G_SCAN], 11);
         assert_eq!(m[G_HASH], 12);
         assert_eq!(m[G_BL], 7);
         assert_eq!(m[G_RULE], 8);
-        assert_eq!(m[G_STORE], 11);
+        assert_eq!(m[G_STORE], 12);
         assert_eq!(m[G_LOG], 4);
         assert_eq!(m[G_SYNC], 2);
     }
 
     #[test]
-    fn ui_groups_sum_to_27() {
+    fn ui_groups_sum_to_28() {
         let mut m: HashMap<&str, i32> = HashMap::new();
         for d in CATALOG.iter() {
             if let Some(u) = d.ui_group {
                 *m.entry(u).or_insert(0) += 1;
             }
         }
-        assert_eq!(m.values().sum::<i32>(), 27, "屏 03 只渲染 27 项");
+        assert_eq!(m.values().sum::<i32>(), 28, "屏 03 只渲染 28 项");
         assert_eq!(m[UI_SCAN], 7);
         assert_eq!(m[UI_WATCH], 3);
         assert_eq!(m[UI_RULE], 5);
         assert_eq!(m[UI_HASH], 4);
         assert_eq!(m[UI_STORE], 2);
-        assert_eq!(m[UI_UI], 2);
+        assert_eq!(m[UI_UI], 3);
         assert_eq!(m[UI_LOG], 4);
     }
 

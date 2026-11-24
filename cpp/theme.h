@@ -1,5 +1,6 @@
 // 主题令牌（《原生实现规格》§4）
 #pragma once
+#include <algorithm>
 #include <cstdint>
 
 // 注意：这里**不能**写 `struct SkColor;`。
@@ -283,10 +284,21 @@ constexpr float Mark = 9.0f;
 constexpr float Card = 12.0f;
 } // namespace radius
 
-// ── 布局常量（1440×900）
+// ── 布局（设计基准 1440×900，运行期随窗口尺寸变化）
+//
+// 【为什么 W/H 不是 constexpr】
+// 以前整份 UI 画在固定的 1440×900 逻辑坐标里，窗口变了只是
+// `fit_ = min(pxW/1440, pxH/900)` 整体等比缩放 + 居中。于是把窗口拉宽
+// 只会让两边多出黑边、拉高只是上下留白，控件尺寸一点没变 —— 用户点名的
+// 「横向/纵向拉伸界面没跟随」。现在 W/H 是运行期真实逻辑尺寸（客户区像素
+// ÷ DPI 缩放），各分区宽度/高度由 recalc() 推导，窗口一变就重新排布。
 namespace layout {
-constexpr float W = 1440.0f;
-constexpr float H = 900.0f;
+constexpr float DW = 1440.0f;   // 设计基准宽（仅用于注释/夹取下限参考）
+constexpr float DH = 900.0f;
+
+// 运行期真实逻辑尺寸（由 Renderer::applyClientSize → setSize 更新）
+inline float W = DW;
+inline float H = DH;
 
 // ── 可拖动宽度（C++17 inline 变量：仍是头文件单例，但运行期可改）
 inline float SideW = 216.0f;      // 侧栏宽，拖动范围 180..320
@@ -300,24 +312,15 @@ inline float InspX = 1068.0f;
 constexpr float SideMin = 180.0f, SideMax = 340.0f;
 constexpr float InspMin = 300.0f, InspMax = 560.0f;
 
-inline void recalc() {
-    MainX = SideW;
-    InspX = W - InspW;
-    MainW = InspX - MainX;
-    if (MainW < 360.0f) {          // 主区保底，避免拖到 0
-        MainW = 360.0f;
-        InspX = MainX + MainW;
-        InspW = W - InspX;
-    }
-}
-
 constexpr float TopH = 58.0f;
 constexpr float MetricH = 93.0f;
 constexpr float ToolsH = 42.0f;
 constexpr float ListY = 193.0f;   // ★ 已修正：原规格误写 286
-constexpr float ListH = 679.0f;
-constexpr float StatusY = 872.0f;
 constexpr float StatusH = 28.0f;
+
+// 以下三个随窗口高度变化
+inline float ListH = 679.0f;
+inline float StatusY = 872.0f;
 
 // 屏 02
 constexpr float AheadH = 38.0f;
@@ -327,10 +330,60 @@ inline float PanelW = 372.0f;   // 与检查器同宽（屏 02 右栏）
 
 // 屏 03
 constexpr float SetNavW = 196.0f;
-// 屏 03 主区。基准实测：控件在 x≈1050..1250、灰色 key 在 x≈1290，
-// 所以内容右边界约 1320，主区宽 ≈ 908（不是撑满到 1440）
-inline float SetMainW = 908.0f;
+inline float SetMainW = 908.0f;   // 运行期 = W - MainX - SetNavW - 16
 constexpr float SRowH = 57.0f;
+
+// 窗口下限。
+//
+// 这个界面是「侧栏 216 + 主区 + 检查器 372」三栏结构，主区里还要放
+// 4 张指标卡、5 段筛选条、2 个下拉。实测主区低于 ~560 逻辑像素时
+// 筛选条和下拉就会互相压字，所以下限取 1180×700：
+//   1180 - 216 - 372 = 592 主区，刚好够排。
+// 以前没有下限（也没有 WM_GETMINMAXINFO），能拖到 200×100 整个界面崩掉。
+constexpr float MinW = 1180.0f;
+constexpr float MinH = 700.0f;
+
+/// 按当前逻辑尺寸重算所有派生量。窗口尺寸变化、拖动分隔条后都必须调用。
+inline void recalc() {
+    // 1) 宽度：侧栏 + 主区 + 检查器
+    //
+    // 主区保底 520 逻辑像素 —— 小于这个宽度时，工具条的筛选分段（5 段）
+    // 加上"判定/全部时间"两个下拉就已经排不下了（实测 452px 时开始重叠）。
+    const float mainFloor = (W < 1200.0f) ? 520.0f : 420.0f;
+    SideW = std::clamp(SideW, SideMin, std::min(SideMax, std::max(SideMin, W * 0.34f)));
+    InspW = std::clamp(InspW, InspMin, std::min(InspMax, std::max(InspMin, W * 0.34f)));
+    if (SideW + InspW + mainFloor > W) {
+        // 窗口太窄：先压检查器到下限，再压侧栏
+        InspW = std::max(InspMin, W - SideW - mainFloor);
+        if (SideW + InspW + mainFloor > W)
+            SideW = std::max(SideMin, W - InspW - mainFloor);
+    }
+    MainX = SideW;
+    InspX = W - InspW;
+    MainW = InspX - MainX;
+    if (MainW < 360.0f) {          // 主区保底，避免拖到 0
+        MainW = 360.0f;
+        InspX = MainX + MainW;
+        InspW = std::max(0.0f, W - InspX);
+    }
+    PanelW = InspW;
+
+    // 2) 高度：状态栏钉在底部，列表吃掉剩余空间
+    StatusY = H - StatusH;
+    ListH = std::max(160.0f, StatusY - ListY);
+
+    // 3) 屏 03 主区：从设置导航右边一直撑到窗口右缘
+    SetMainW = std::max(520.0f, W - MainX - SetNavW - 16.0f);
+}
+
+/// 设置逻辑尺寸（客户区像素 ÷ DPI 缩放后）。会同时触发 recalc()。
+inline void setSize(float w, float h) {
+    // 这里不做「最小尺寸」夹取：窗口最小尺寸由 WM_GETMINMAXINFO（MinW/MinH）
+    // 保证，渲染层如果偷偷放大，画布反而装不下。只防 0 和负数。
+    W = std::max(320.0f, w);
+    H = std::max(240.0f, h);
+    recalc();
+}
 } // namespace layout
 
 } // namespace pt

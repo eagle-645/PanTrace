@@ -1,7 +1,10 @@
 // 入口
 #include <windows.h>
 #include <shellapi.h>
+#include <cstdlib>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "app.h"
 #include "diag.h"
@@ -57,6 +60,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     std::wstring resetGroup;
     int expandGroups = 0;       // --expand N：截图时展开前 N 组（验收卡片样式）
     int sizeW = 0, sizeH = 0;   // --size WxH：强制客户区尺寸，验收缩放布局
+    float dpiRatio = 0;         // --dpi：强制 DPI 比例（0 = 跟随系统），验收高 DPI 渲染
     std::wstring exportPath;    // --export <out.csv>：全量导出后退出（验收用）
     int exportKind = 0;         // 0 = CSV，1 = JSON（--exportjson）
     int listKindArg = 0;        // --listkind N：列表页类型 0名单 1规则 2归档 3索引
@@ -67,6 +71,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     int caretArg = -1;          // --caret N：把光标放到第 N 个字节（验收光标位置）
     bool showVolMenu = false;   // --volmenu：展开设置页「盘符▾」下拉（验收卷枚举）
     std::string toastArg;       // --toast <文本>：截图时显示一条轻提示（验收 Toast 渲染）
+    /// --click X,Y：模拟点击（可多次）。先画一帧登记命中区，再点，再重画。
+    std::vector<std::pair<float, float>> clickPts;
     std::string exportSettingsPath; // --export-settings <path>：导出全部设置后退出
     std::string importSettingsPath; // --import-settings <path>：导入设置后退出
     std::string batchArg;           // --batch confirm|ignore：批量处理待复核后退出
@@ -125,6 +131,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                     sizeW = _wtoi(v.substr(0, x).c_str());
                     sizeH = _wtoi(v.substr(x + 1).c_str());
                 }
+            } else if (a == L"--dpi" && i + 1 < argc) {
+                // --dpi 120 / --dpi 1.25  → 125%
+                // --dpi 96  / --dpi 1     → 100%
+                // --dpi 192 / --dpi 2     → 200%
+                //
+                // 统一换算成**比例**存（1.0 = 100%），因为渲染层和窗口尺寸
+                // 用的都是比例。值 > 5 一律当 DPI 数值除以 96。
+                float v = (float)_wtof(argv[++i]);
+                if (v > 0.0f && v <= 5.0f) dpiRatio = v;          // 已经是比例
+                else if (v > 5.0f) dpiRatio = v / 96.0f;          // 是 DPI 数值
+                if (dpiRatio < 0.5f || dpiRatio > 5.0f) dpiRatio = 1.0f;   // 越界兜底
             } else if (a == L"--export" && i + 1 < argc) {
                 exportPath = argv[++i];
                 exportKind = 0;
@@ -149,6 +166,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                 showVolMenu = true;
             } else if (a == L"--toast" && i + 1 < argc) {
                 toastArg = narrow(argv[++i]);
+            } else if (a == L"--click" && i + 1 < argc) {
+                // --click 123,456 ：逻辑坐标，可重复传多次
+                std::string v = narrow(argv[++i]);
+                size_t comma = v.find(',');
+                if (comma != std::string::npos) {
+                    clickPts.emplace_back((float)atof(v.substr(0, comma).c_str()),
+                                          (float)atof(v.substr(comma + 1).c_str()));
+                }
             } else if (a == L"--export-settings" && i + 1 < argc) {
                 exportSettingsPath = narrow(argv[++i]);
             } else if (a == L"--import-settings" && i + 1 < argc) {
@@ -166,6 +191,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     app.dbOverride = dbOverride;
     app.winW = sizeW;
     app.winH = sizeH;
+    app.dpiOverride = dpiRatio;
 
     // 崩溃诊断：先装过滤器，再进 UI
     pt::diag::init(root);
@@ -293,6 +319,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     }
     // --toast：直接显示一条轻提示（验收 Toast 渲染/超时）
     if (!toastArg.empty()) app.setToast(toastArg);
+
+    // --click X,Y：先画一帧登记命中区，再模拟一次左键点击，然后重画。
+    //
+    // 没有这个口子的话，"点某个按钮有没有反应"只能靠人肉试 —— 折叠/展开
+    // 这类"点完画面应该有变化"的交互，用 --shot 截图根本验不出来。
+    // 传入的是逻辑坐标（与设计稿同一套坐标），可多次传入做连点。
+    if (!clickPts.empty()) {
+        app.draw();                       // ① 先跑一帧，把 hits 填好
+        for (const auto& pt : clickPts) {
+            app.onMouseDown(pt.first, pt.second);
+            app.onMouseUp(pt.first, pt.second);
+            app.draw();                   // 每点一次重画，让下一次命中最新布局
+        }
+        pt::diag::stage("main:click-seq-ok");
+    }
 
     // --export-settings / --import-settings：无对话框的配置导出/导入（验收 & 迁移脚本用）
     if (!exportSettingsPath.empty()) {

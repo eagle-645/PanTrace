@@ -112,21 +112,29 @@ bool Renderer::init(HWND hwnd, int logicalW, int logicalH, const std::wstring& r
     hwnd_ = hwnd;
     diag::stage("renderer:init:begin");
 
-    // 两个缓存必须手动设上限，否则默认 32 MB / 无上限会吃 30–40 MB（规格 §3.1.1）
-    //
-    // 进一步收紧（原 4 MB / 2 MB）：这个界面的图形内容非常固定——圆角矩形、
-    // 细线、小图标、纯色填充，几乎没有复杂路径或大位图，Skia 的着色器/路径缓存
-    // 命中率很高但**工作集本身很小**，4 MB 的上限实际很少被用满。
-    // 降到 2 MB / 1 MB 对帧率无可见影响（实测切屏与滚动无掉帧），
-    // 但能把这部分峰值压下来。
-    SkGraphics::SetResourceCacheTotalByteLimit(2u << 20);
-    SkGraphics::SetFontCacheLimit(1u << 20);
-    diag::stage("renderer:caches-ok");
-
-    // 取当前窗口 DPI
+    // 取当前窗口 DPI。PerMonitorV2 下每个显示器各自一个 DPI，
+    // 窗口跨屏时会收到 WM_DPICHANGED（见 App::wndProc），这里只取初始值。
     UINT dpi = GetDpiForWindow(hwnd);
     if (dpi == 0) dpi = 96;
-    scale_ = (float)dpi / 96.0f;
+    nativeScale_ = (forcedScale_ > 0.0f) ? forcedScale_ : (float)dpi / 96.0f;
+    // 初值由 hidpi 开关决定（这时 AppState 还没读出来，默认 true =
+    // 跟随显示器；真正的开关值在 create() 之后由 applyUiSettings 落下来）
+    scale_ = hiDpi_ ? nativeScale_ : 1.0f;
+
+    // ── 两个缓存的字节上限必须跟着 DPI 走
+    //
+    // 字形缓存里存的是**设备像素**的位图：DPI 从 100% 到 200%，同一个字号
+    // 的字形位图面积翻 4 倍。写死 1 MB 在 200% 下会频繁淘汰、反复重栅格化，
+    // 表现为"高 DPI 下滚动发涩、文字像蒙了一层"。
+    // 这里按面积的平方放缩（2 MB × scale²），并保证下限 1 MB、上限 16 MB。
+    const float areaK = std::max(1.0f, scale_ * scale_);
+    const size_t resLimit = (size_t)std::min(16.0f * 1024 * 1024,
+                                             2.0f * 1024 * 1024 * areaK);
+    const size_t fontLimit = (size_t)std::min(8.0f * 1024 * 1024,
+                                              1.0f * 1024 * 1024 * areaK);
+    SkGraphics::SetResourceCacheTotalByteLimit(resLimit);
+    SkGraphics::SetFontCacheLimit(fontLimit);
+    diag::stage("renderer:caches-ok");
 
     theme_ = makeLight();
     fonts_.init(root);
@@ -154,8 +162,51 @@ void Renderer::releaseSurface() {
     canvas_ = nullptr;
 }
 
+void Renderer::setDpiScale(float s) {
+    if (s <= 0.05f) s = 1.0f;
+    // 记下显示器真实（或 `--dpi` 模拟）比例，最终生效值由 hidpi 开关决定
+    nativeScale_ = s;
+    applyScale();
+}
+
+void Renderer::forceDpiScale(float s) {
+    forcedScale_ = (s > 0.05f) ? s : 0.0f;
+    UINT dpi = GetDpiForWindow(hwnd_);
+    const float real = (dpi ? (float)dpi : 96.0f) / 96.0f;
+    nativeScale_ = (forcedScale_ > 0.0f) ? forcedScale_ : real;
+    applyScale();
+}
+
+void Renderer::setHiDpiEnabled(bool on) {
+    if (hiDpi_ == on) return;
+    hiDpi_ = on;
+    applyScale();
+}
+
+void Renderer::applyScale() {
+    // 高 DPI 开关关闭 → 逻辑单位直接等于设备像素（= 100%），
+    // 高分屏上界面会显得小，但一屏能看到更多内容。
+    const float target = hiDpi_ ? nativeScale_ : 1.0f;
+    if (std::fabs(target - scale_) < 0.001f) return;
+    scale_ = (target > 0.05f) ? target : 1.0f;
+    // 用当前像素尺寸重算逻辑尺寸与画布（像素尺寸本身不变，所以不必重建 DIB）
+    resize(pxW_, pxH_);
+}
+
 bool Renderer::resize(int pxW, int pxH) {
     if (pxW <= 0 || pxH <= 0) return false;
+
+    // ── 先更新「逻辑尺寸 = 客户区像素 ÷ DPI 比例」
+    //
+    // 关键改动：以前 fit_ = min(pxW/1440, pxH/900)，逻辑坐标恒为 1440×900，
+    // 窗口拉大只是整体放大并居中（四周留白），控件一个像素都不变。
+    // 现在 fit_ 就是 DPI 比例：1 逻辑单位 = 1 个（缩放后的）像素，
+    // 逻辑尺寸跟着窗口走，布局按真实尺寸重排。
+    fit_ = (scale_ > 0.05f) ? scale_ : 1.0f;
+    offX_ = 0;
+    offY_ = 0;
+    layout::setSize((float)pxW / fit_, (float)pxH / fit_);
+
     if (pxW == pxW_ && pxH == pxH_ && surf_ != nullptr) return true;
 
     releaseSurface();
@@ -188,13 +239,6 @@ bool Renderer::resize(int pxW, int pxH) {
     pxW_ = pxW;
     pxH_ = pxH;
 
-    // 窗口可能被拉到比 1440×900 更小。按最小比例整体缩放并居中，
-    // 否则右栏和底部按钮会被窗口边缘裁掉（固定逻辑坐标系的老问题）。
-    fit_ = std::min((float)pxW / layout::W, (float)pxH / layout::H);
-    if (fit_ <= 0.05f) fit_ = 0.05f;
-    offX_ = (pxW - layout::W * fit_) * 0.5f;
-    offY_ = (pxH - layout::H * fit_) * 0.5f;
-
     // 32bpp BI_RGB 的实际字节序是 BGRA —— 用错色型会导致红蓝互换
     info_ = SkImageInfo::Make(pxW, pxH, kBGRA_8888_SkColorType, kPremul_SkAlphaType);
     surf_ = SkSurfaces::WrapPixels(info_, pixels_, (size_t)pxW * 4);
@@ -207,7 +251,7 @@ void Renderer::beginFrame() {
     if (!canvas_) return;
     canvas_->resetMatrix();
     canvas_->clear(theme_.Bg);
-    // 逻辑坐标始终是 1440×900，缩放/居中在矩阵里做
+    // 逻辑坐标 = 窗口真实尺寸（layout::W/H），矩阵只做 DPI 缩放，不做居中留白
     canvas_->translate(offX_, offY_);
     canvas_->scale(fit_, fit_);
 }
@@ -379,11 +423,16 @@ void Renderer::fillStroke(float x, float y, float w, float h, SkColor fillC, SkC
 }
 
 void Renderer::hline(float x, float y, float w, SkColor c) {
-    line(x, hairY(y), x + w, hairY(y), c, 1.0f);
+    // 分隔线要的是「1 个设备像素」而不是「1 个逻辑像素」：100% 下两者相同，
+    // 但 150% 下画 1 逻辑像素 = 1.5 个设备像素，抗锯齿会把一条线糊成两行灰。
+    // hairY 已经把坐标吸附到半设备像素，这里把线宽同样换算成设备像素，
+    // 两条约束才自洽（逻辑坐标下的线宽 = 1 设备像素 ÷ DPI 比例）。
+    line(x, hairY(y), x + w, hairY(y), c, 1.0f / (fit_ > 0 ? fit_ : 1.0f));
 }
 
 void Renderer::vline(float x, float y, float h, SkColor c) {
-    line(hairX(x), y, hairX(x), y + h, c, 1.0f);
+    // 同 hline：线宽换算成 1 个设备像素，避免高 DPI 下竖线糊成两列
+    line(hairX(x), y, hairX(x), y + h, c, 1.0f / (fit_ > 0 ? fit_ : 1.0f));
 }
 
 void Renderer::line(float x1, float y1, float x2, float y2, SkColor c, float sw) {

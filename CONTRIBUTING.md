@@ -9,7 +9,7 @@
 - **提 Pull Request**：修 bug、补测试、做打磨项
 - **接管维护**：如果你愿意深度参与，非常欢迎
 
-可以从 `开发进度与完成度总结.md` 的「未完成 / 待办」清单里挑选感兴趣的事项。
+可以从 `开发进度与完成度总结.md` 的「未完成 / 待办」清单里挑选感兴趣的事项，也可以在 Issue 区提想法。
 
 ## 开发环境
 
@@ -55,5 +55,6 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
 - `BUILD.md` — 编译、错误对照、线程与锁、踩坑记录
 - `云端开发交接手册.md` — 完整架构与开发指南
 - `开发进度与完成度总结.md` — 完成度与待办索引
+- 各模块源码顶部注释 — 设计意图与历史坑（`rust/src/*.rs`、`cpp/*.cpp`）
 
 本项目以 MIT 协议开源，详见 [LICENSE](LICENSE)。

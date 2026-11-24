@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ui.h"
@@ -271,12 +272,34 @@ struct AppState {
     int uiScrollbarWidth = 8;
     // ui.animations：界面动效开关（关闭后 Toast/环进度不做渐入）
     bool uiAnimations = true;
-    // ui.group_expanded：列表分组是否默认展开
-    bool uiGroupExpanded = false;
-    // ui.group_preview_count：折叠状态下预览的行数
-    int uiGroupPreview = 6;
+    // ui.group_expanded：列表分组是否默认展开。默认**展开**（一进来就能看到
+    // 有哪些文件，不用先点一下），配合 uiGroupPreview=0，点「折叠」会立刻
+    // 把行收掉、再点又全部放出来 —— 状态和画面始终一致。
+    bool uiGroupExpanded = true;
+    // ui.group_preview_count：折叠状态下仍预览的行数（0 = 完全收起）
+    int uiGroupPreview = 0;
     // ui.language：界面语言（当前仅 zh-CN）
     std::string uiLanguage = "zh-CN";
+    // ui.hidpi：是否跟随系统 DPI 缩放（默认开启）。
+    // 关闭后强制按 100% 绘制：高分屏上界面变小、但一屏能看到更多行，
+    // 也是排查"某显卡驱动下 DPI 缩放异常"的开关。
+    bool uiHiDpi = true;
+    /// 用户手动切换过的分组折叠状态（dir_key → 是否折叠）。
+    ///
+    /// 以前 `refreshChanges()` 每次都把 collapsed 重置成「默认值」，用户点开
+    /// 或收起一个组之后，随便触发一次刷新（改筛选、搜索、扫描结束）就全部
+    /// 复位，表现为"点了跟没点一样"。这里记住用户的显式选择，刷新时覆盖默认。
+    std::vector<std::pair<int64_t, bool>> groupCollapseOverride;
+    /// 记住某个分组当前的折叠状态（点击折叠/展开时调用）
+    void rememberGroupCollapse(int64_t dirKey, bool collapsed) {
+        for (auto& kv : groupCollapseOverride) {
+            if (kv.first == dirKey) {
+                kv.second = collapsed;
+                return;
+            }
+        }
+        groupCollapseOverride.emplace_back(dirKey, collapsed);
+    }
     // 下拉菜单锚点（drawTools 每帧写入，菜单层在列表之后绘制，保证不被盖住）
     float vdMenuX = 0, vdMenuY = 0, rgMenuX = 0, rgMenuY = 0;
 
@@ -390,7 +413,9 @@ public:
     std::wstring rootDir;
     std::wstring exeDir;
     std::string dbOverride; // 由 main 解析 --db 后填入
-    int winW = 0, winH = 0; // --size：强制客户区逻辑尺寸（0 = 1440×900）
+    int winW = 0, winH = 0; // --size：强制客户区逻辑尺寸（0 = 默认尺寸）
+    /// `--dpi`：强制 DPI 比例（0 = 跟随窗口所在显示器）。验收高 DPI 渲染用。
+    float dpiOverride = 0.0f;
     std::string lastError;
     bool needRedraw = true;
     bool backendReady = false;

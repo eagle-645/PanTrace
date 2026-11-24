@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use crate::log_warn;
 
 /// 4：baseline 主键 file_id → path（目录联接导致 FileId 重复）
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// 稳态 / 扫描期两档页缓存（单位 KB，负值表示 KB）
 ///
@@ -142,6 +142,29 @@ impl Db {
                      DROP TABLE IF EXISTS scan_log;",
                 );
             }
+        }
+
+        // ── 版本 4 → 5：修正分组折叠的两个"默认值"
+        //
+        // 老默认是 `ui.group_expanded=false`（默认收起）+ `ui.group_preview_count=6`
+        // （折叠时仍预览前 6 行）。两者叠加的后果：列表里绝大多数组只有 1–2 行，
+        // 「折叠」和「展开」在视觉上完全一样，只有右上角的小字在 展开/折叠 之间
+        // 翻动 —— 用户看到的就是"这栏点了没反应、收不起来"。
+        //
+        // 新默认：默认展开 + 折叠即完全收起（预览 0 行）。
+        // 只重置**仍然是旧默认值**的行：用户如果自己改过这两项，保留他的选择。
+        if cur > 0 && cur < 5 {
+            let _ = self.conn.execute(
+                "UPDATE settings SET value='true'
+                   WHERE key='ui.group_expanded' AND value='false'",
+                [],
+            );
+            let _ = self.conn.execute(
+                "UPDATE settings SET value='0'
+                   WHERE key='ui.group_preview_count' AND value='6'",
+                [],
+            );
+            log_warn!("db", "分组折叠默认值升级（默认展开 + 折叠不预览）");
         }
 
         self.conn

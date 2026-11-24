@@ -124,6 +124,10 @@ void drawReview(App& a) {
     const float cardStride = layout::RevCardH + layout::RevCardGap;
     a.st.revContentH = (float)shown.size() * cardStride;
 
+    // 卡片必须裁到可视区，否则高 DPI / 矮窗口下会画到「已归档」卡片上面去
+    // （192% 缩放时逻辑高度只有 530，第 3 张卡会压在归档区上）。
+    r.saveClip(cx, 103.0f, cw, std::max(0.0f, visBottom - 103.0f));
+
     for (size_t i = 0; i < shown.size(); i++) {
         // 视口裁剪：完全在可视区外的卡片直接跳过绘制（省 CPU）
         if (cy + layout::RevCardH < 100.0f || cy > visBottom) {
@@ -229,8 +233,9 @@ void drawReview(App& a) {
         a.hit("rev-card", cx, cy, cw, layout::RevCardH, Act::RevSelect, 0, c.id);
         cy += cardStride;
     }
+    r.restoreClip();   // 结束卡片可视区裁剪
 
-    // ── 空态：没有需要复核的变更时给明确说明，别留一片空白
+    // 空态：没有需要复核的变更时给明确说明，别留一片空白
     if (shown.empty()) {
         const float ex = cx + cw * 0.5f;
         const bool noMatch = !a.board.cards.empty();
@@ -264,7 +269,10 @@ void drawReview(App& a) {
     }
 
     // ── 归档卡（h=184）
-    float ay = 579;
+    //
+    // 位置锚定到状态栏上沿，而不是写死 579：高 DPI / 小窗口下逻辑高度会变小
+    // （192% 缩放时只有 530），写死坐标会让这块跑到屏幕外面去。
+    float ay = layout::StatusY - 293;
     const float aw = cw;
     r.fill(cx, ay, aw, 184, t.Card, 12);
     r.stroke(cx, ay, aw, 184, t.Line, 12, 1);
@@ -292,8 +300,8 @@ void drawReview(App& a) {
         r.text("确认或忽略后的条目会出现在这里", cx + 14, ay + 68, 10.5f, t.Line3, FW::Regular);
     }
 
-    // ── 折叠卡（h=82）
-    float fy = 769;
+    // ── 折叠卡（h=82）—— 同样锚定状态栏上沿
+    float fy = layout::StatusY - 103;
     r.fill(cx, fy, aw, 82, t.Sunken, 12);
     r.dashes(cx, fy, aw, 82, t.Line3, 12);
     r.text("系统噪声 · 已折叠", cx + 12, fy + 18, 11, t.Muted, FW::Medium);
@@ -312,6 +320,13 @@ void drawReview(App& a) {
     // ── 右侧汇总面板（x=750, w=318）
     r.fill(kPanelX(), 58, layout::PanelW, layout::StatusY - 58, t.Side);
     r.vline(kPanelX() + 0.5f, 58, layout::StatusY - 58, t.Line2);
+
+    // 面板内容是「风险分布 + 14 天柱图 + 配额 + 为什么这 4 条 + 处理建议」，
+    // 总高固定约 700 逻辑像素。高 DPI / 矮窗口下逻辑高度会缩到 530 甚至更少，
+    // 内容会一路画到面板外面、压住底部那行"最早一条已堆积 N 小时"。
+    // 裁到「状态栏上方 44px」，给底部那行提示留出位置。
+    const float kPanelClipBottom = layout::StatusY - 44.0f;
+    r.saveClip(kPanelX(), 58, layout::PanelW, std::max(0.0f, kPanelClipBottom - 58.0f));
 
     float px = kPanelX() + 14;
     float pw = layout::PanelW - 28;
@@ -396,11 +411,17 @@ void drawReview(App& a) {
     }
 
     // ── 处理建议（基准：3 条，编号 + 文件名 + 一句建议）
-    r.hline(px, py + 2, pw, t.Line2);
-    py += 16;
-    r.text("处 理 建 议", px, py, 10, t.Faint, FW::Bold, Align::Left, 0.14f * 10);
-    py += 14;
-    {
+    //
+    // 这块内容总高约 200，矮窗口下（200% 缩放时面板只有 ~470 高）会顶着
+    // 底部那行"最早一条已堆积"画出去。这里先判断还剩多少空间：够就把 3 条
+    // 都画完，不够就**整块跳过**（比只画半个标题、被裁一半干净得多）。
+    const float kBottomHintY = layout::StatusY - 44.0f;   // 底部提示线所在位置
+    const bool roomForSuggestions = (py + 16 + 14 + 3 * 47 + 12 <= kBottomHintY);
+    if (roomForSuggestions) {
+        r.hline(px, py + 2, pw, t.Line2);
+        py += 16;
+        r.text("处 理 建 议", px, py, 10, t.Faint, FW::Bold, Align::Left, 0.14f * 10);
+        py += 14;
         struct Sug {
             const char* file;
             const char* tip;
@@ -421,7 +442,10 @@ void drawReview(App& a) {
         }
     }
 
-    // 底部提示
+    // 底部提示（锚定状态栏上沿）。注意要**先恢复裁剪**再画 —— 这一行位于
+    // 面板裁剪区之外（StatusY-34 > StatusY-58），留在裁剪里会被整个剪掉。
+    r.restoreClip();   // 结束右侧面板裁剪
+
     float by = layout::StatusY - 34;
     r.hline(px, by - 10, pw, t.Line2);
     r.circle(px + 3, by + 6, 2.5f, t.Coral);

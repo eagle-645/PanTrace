@@ -51,6 +51,18 @@ public:
     bool init(HWND hwnd, int logicalW, int logicalH, const std::wstring& root);
     void shutdown();
     bool resize(int pxW, int pxH);
+    /// DPI 变化后重新取比例并重建画布（保持当前像素尺寸）
+    void setDpiScale(float s);
+    /// 模拟显示器 DPI（`--dpi` 验收用，0 = 用窗口真实 DPI）。
+    /// 注意这只是"假装显示器是这么多 DPI"，是否真的跟随还要看 hidpi 开关。
+    void forceDpiScale(float s);
+    /// `ui.hidpi` 开关：false 时强制按 100% 绘制（逻辑单位 = 设备像素）
+    void setHiDpiEnabled(bool on);
+    bool hiDpiEnabled() const { return hiDpi_; }
+    float dpiScale() const { return scale_; }
+    /// 当前逻辑尺寸（= 客户区像素 ÷ DPI 比例），布局就按这个排
+    float logicalW() const { return layout::W; }
+    float logicalH() const { return layout::H; }
 
     void beginFrame();
     void endFrame(HDC hdc);
@@ -119,8 +131,17 @@ private:
     HBITMAP dib_ = nullptr;
     void* pixels_ = nullptr;
     int pxW_ = 0, pxH_ = 0;
-    float scale_ = 1.0f;   // DPI 比例
-    float fit_ = 1.0f;     // 实际绘制比例 = min(pxW/1440, pxH/900)
+    float scale_ = 1.0f;   // DPI 比例（最终生效值 = hidpi_ ? nativeScale_ : 1.0）
+    /// 显示器真实比例；`--dpi` 时用模拟值替代
+    float nativeScale_ = 1.0f;
+    /// `--dpi` 模拟值；0 = 跟随窗口真实 DPI
+    float forcedScale_ = 0.0f;
+    /// `ui.hidpi`：关掉后强制按 100% 绘制
+    bool hiDpi_ = true;
+    // 1 逻辑单位 = fit_ 个设备像素。以前这里是 min(pxW/1440, pxH/900)，
+    // 等于把整个界面等比缩小/放大并居中，窗口拉大只会多出留白。
+    // 现在恒等于 DPI 比例，界面按窗口真实尺寸重新排布。
+    float fit_ = 1.0f;
     float fontScale_ = 1.0f; // 字体缩放（ui.font_scale / 100）
     float offX_ = 0, offY_ = 0;
     bool dark_ = false;
@@ -133,6 +154,8 @@ private:
     SkCanvas* canvas_ = nullptr;
 
     void releaseSurface();
+    /// 按 nativeScale_ / hiDpi_ 算出最终 scale_ 并重排（内部用）
+    void applyScale();
 };
 
 // ────────────────────────────────────────────────

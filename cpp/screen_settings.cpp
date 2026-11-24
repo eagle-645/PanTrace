@@ -339,7 +339,7 @@ void drawSettings(App& a) {
                 } else if (it.type == "path" || it.type == "dir" || it.type == "string") {
                     float pw2 = 268;
                     const char* ph = (it.type == "path") ? "<软件根>\\…"
-                                     : (it.type == "dir") ? "点「浏览…」选择目录"
+                                     : (it.type == "dir") ? "点「浏览…」选择目录（多行用 Ctrl+Enter）"
                                                           : "";
                     // 扫描根额外挂一个「盘符▾」：数据来自 pt_list_volumes（P1-4 的真实消费点）
                     const bool isRoot = (it.key == "scan.root");

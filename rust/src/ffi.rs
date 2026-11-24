@@ -1957,7 +1957,7 @@ fn csv_cell(s: &str) -> String {
 
 // ───────────────────────── 设置 ─────────────────────────
 
-/// 导出用：全部 55 项（含不进 UI 的高级项）的 key/value/默认值/类型/生效方式。
+/// 导出用：全部 56 项（含不进 UI 的高级项）的 key/value/默认值/类型/生效方式。
 #[no_mangle]
 pub extern "C" fn pt_get_all_settings(buf: *mut c_char, cap: i32) -> i32 {
     guard(|| {
