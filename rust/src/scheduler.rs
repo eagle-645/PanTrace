@@ -561,8 +561,13 @@ mod tests {
         }
         assert!(!s.has_pending());
 
-        // 手动把冷却期拨到过去，模拟冷却结束
+        // 手动把冷却期拨到过去，模拟冷却结束。
+        // 同时把 last_fire_ms 拨远：高水位分支受 EVENT_MIN_GAP_MS 保护，
+        // 不拨的话测试是否通过取决于机器跑得够不够慢（CI 上会 flaky）。
         s.cooldown_until_ms.store(0, Ordering::Relaxed);
+        if let Ok(mut d) = s.ev.lock() {
+            d.last_fire_ms = Scheduler::now_ms() - EVENT_MIN_GAP_MS - 1000;
+        }
         assert!(!s.in_cooldown());
 
         // 冷却结束后，高水位事件应能正常触发
@@ -637,8 +642,17 @@ mod tests {
         s.on_monitor_event(false);
         assert!(!s.has_pending());
 
-        // 拨过冷却期
+        // 拨过冷却期，并把上次触发时间也拨到过去。
+        //
+        // 两个字段都要显式设置：只拨 cooldown 的话，`last_fire_ms`
+        // 仍是刚才 mark_scan_finished 时写下的当前时间，而高水位分支
+        // 受 `EVENT_MIN_GAP_MS=5s` 保护 —— 250 次循环在快机器上可能
+        // 5 秒内跑完，事件就一直不触发，断言随机失败（CI 上就踩到了）。
+        // 这是测试依赖墙钟时间的典型 flaky，必须把时间显式拨过去。
         s.cooldown_until_ms.store(0, Ordering::Relaxed);
+        if let Ok(mut d) = s.ev.lock() {
+            d.last_fire_ms = Scheduler::now_ms() - EVENT_MIN_GAP_MS - 1000;
+        }
         // 灌满高水位，应能触发
         for _ in 0..250 {
             s.on_monitor_event(false);
