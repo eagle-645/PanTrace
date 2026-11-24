@@ -1,0 +1,448 @@
+// 屏 03 设置
+#include "app.h"
+#include "diag.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+
+namespace pt {
+
+// 局部调暗（与 ui.cpp 里的同名静态函数各自独立）
+static SkColor dim(SkColor c, float k) {
+    uint32_t a = (c >> 24) & 0xFF;
+    uint32_t rr = (uint32_t)(((c >> 16) & 0xFF) * k);
+    uint32_t gg = (uint32_t)(((c >> 8) & 0xFF) * k);
+    uint32_t bb = (uint32_t)((c & 0xFF) * k);
+    return (a << 24) | (rr << 16) | (gg << 8) | bb;
+}
+
+static const char* kGroups[] = {"扫描与频率", "名单管理", "判定与复核", "哈希与索引",
+                                "占用与清理", "主题与界面", "通知"};
+
+/// 画一个"可内联编辑"的字段，并处理编辑态的光标与错误提示。
+///
+/// 抽出来是因为 int 和 path/string 两个分支的这段逻辑几乎完全一样
+/// （编辑态判定、值来源、光标闪烁、错误文案），重复写两遍容易改一处漏一处。
+///
+/// `align`：int 右对齐（数字好看），path/string 左对齐。
+/// `drawErrX/drawErrW`：错误提示的横向范围（两类字段宽度不同）。
+static void drawEditableField(App& a, const SettingItem& it, float x, float y, float w,
+                              float h, const char* placeholder, Align align, const char* typeId,
+                              float errX, float errW) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+    const bool editing = (a.st.setEditKey == it.key);
+    const std::string shown = editing ? a.st.setEditBuf : it.value;
+
+    // 多行值（`scan.root` 默认是 5 个目录）在单行框里只显示第一行，
+    // 后面跟上省略标记与条数，否则用户看不出"这里其实有好几条路径"。
+    std::string display = shown;
+    int extraLines = 0;
+    if (shown.find('\n') != std::string::npos) {
+        const size_t nl = shown.find('\n');
+        // 统计非空行数
+        for (char ch : shown) {
+            if (ch == '\n') extraLines++;
+        }
+        std::string first = shown.substr(0, nl);
+        char sfx[32];
+        snprintf(sfx, sizeof sfx, "  … +%d 条", extraLines);
+        display = first + sfx;
+    }
+
+    drawField(r, x, y, w, h, display.c_str(), placeholder, editing, it.error, align);
+    a.hit(typeId, x, y, w, h, Act::SetEditBegin, 0, it.key);
+
+    if (editing) {
+        // 光标位置：右对齐时从右边往回数，左对齐时从左边往里数
+        const float textY = y + h * 0.5f;
+        const float pad = 8.0f;
+        const std::string pre =
+            shown.substr(0, (size_t)std::max(0, a.st.setEditCaret));
+        const float preW = r.textWidth(pre.c_str(), 11, FW::Regular);
+        float cx;
+        if (align == Align::Right) {
+            const float totalW = r.textWidth(shown.c_str(), 11, FW::Regular);
+            cx = x + w - pad - totalW + preW;
+        } else {
+            cx = x + pad + preW;
+        }
+        // 闪烁（500 ms 一个周期）
+        if (((GetTickCount() / 500) & 1) == 0) {
+            r.fill(cx, textY - 7.5f, 1.5f, 15, t.Lime, 1);
+        }
+        // 校验失败原因（保留在字段下方，直到用户重新编辑）
+        if (!a.st.setEditError.empty() && errW > 0) {
+            r.textEllipsis(a.st.setEditError.c_str(), errX, y + h + 3, errW, 9.5f,
+                           t.CoralText, FW::Regular);
+        }
+    }
+}
+
+// 设置导航图标（16×16 线稿自绘，不依赖图标字体码位）
+static void drawSetGlyph(Renderer& r, int idx, float bx, float by, SkColor c) {
+    switch (idx) {
+        case 0: {  // 扫描与频率：圆环 + 扫线
+            r.ring(bx + 8, by + 8, 5.5f, c, 1.2f);
+            r.line(bx + 8, by + 8, bx + 11.5f, by + 4.5f, c, 1.3f);
+            break;
+        }
+        case 1: {  // 名单管理：三横线
+            for (int i = 0; i < 3; i++) r.line(bx + 2, by + 4.5f + i * 4.0f, bx + 14, by + 4.5f + i * 4.0f, c, 1.2f);
+            break;
+        }
+        case 2: {  // 判定与复核：盾牌 + 勾
+            std::vector<SkPoint> p = {SkPoint::Make(bx + 8, by + 1.5f),
+                                      SkPoint::Make(bx + 13.5f, by + 3.8f),
+                                      SkPoint::Make(bx + 13.5f, by + 7.5f),
+                                      SkPoint::Make(bx + 8, by + 14.5f),
+                                      SkPoint::Make(bx + 2.5f, by + 7.5f),
+                                      SkPoint::Make(bx + 2.5f, by + 3.8f),
+                                      SkPoint::Make(bx + 8, by + 1.5f)};
+            r.polyline(p, c, 1.2f);
+            break;
+        }
+        case 3: {  // 哈希与索引：井号
+            r.line(bx + 5.5f, by + 2.5f, bx + 4.0f, by + 13.5f, c, 1.2f);
+            r.line(bx + 11.0f, by + 2.5f, bx + 9.5f, by + 13.5f, c, 1.2f);
+            r.line(bx + 2.5f, by + 6.0f, bx + 13.5f, by + 6.0f, c, 1.2f);
+            r.line(bx + 2.0f, by + 10.0f, bx + 13.0f, by + 10.0f, c, 1.2f);
+            break;
+        }
+        case 4: {  // 占用与清理：条形图
+            r.fill(bx + 2.5f, by + 8.0f, 2.6f, 5.5f, c, 0.6f);
+            r.fill(bx + 6.7f, by + 4.5f, 2.6f, 9.0f, c, 0.6f);
+            r.fill(bx + 10.9f, by + 6.5f, 2.6f, 7.0f, c, 0.6f);
+            break;
+        }
+        case 5: {  // 主题与界面：半明半暗圆
+            r.ring(bx + 8, by + 8, 5.5f, c, 1.2f);
+            r.line(bx + 8, by + 2.5f, bx + 8, by + 13.5f, c, 1.2f);
+            break;
+        }
+        default: {  // 通知：铃铛
+            std::vector<SkPoint> b = {SkPoint::Make(bx + 4.0f, by + 11.0f),
+                                      SkPoint::Make(bx + 4.5f, by + 5.5f),
+                                      SkPoint::Make(bx + 8.0f, by + 2.5f),
+                                      SkPoint::Make(bx + 11.5f, by + 5.5f),
+                                      SkPoint::Make(bx + 12.0f, by + 11.0f)};
+            r.polyline(b, c, 1.2f);
+            r.line(bx + 3.0f, by + 11.0f, bx + 13.0f, by + 11.0f, c, 1.2f);
+            r.circle(bx + 8, by + 13.0f, 1.2f, c);
+            break;
+        }
+    }
+}
+
+
+void drawSettings(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    // ── 设置导航（x=216, w=196）
+    float nx = layout::MainX;
+    float nw = layout::SetNavW;
+    r.fill(nx, 58, nw, layout::StatusY - 58, t.Side);
+    r.vline(nx + nw - 0.5f, 58, layout::StatusY - 58, t.Line2);
+
+    r.text("设 置", nx + 12, 78, 11.5f, t.Faint, FW::Bold, Align::Left, 0.15f * 11.5f);
+
+    float ny = 92;
+    for (int i = 0; i < 7; i++) {
+        bool on = (a.st.setGroup == kGroups[i]);
+        // 该组项数
+        int cnt = 0;
+        for (auto& g : a.settings.groups)
+            if (g.uiGroup == kGroups[i]) cnt = (int)g.items.size();
+
+        if (on) {
+            r.fill(nx + 8, ny, nw - 16, 29, t.Card, 6);
+            r.stroke(nx + 8, ny, nw - 16, 29, t.Line, 6, 1);
+        }
+        drawSetGlyph(r, i, nx + 12, ny + 7, on ? t.LimeInk : t.Muted);
+        r.text(kGroups[i], nx + 34, ny + 19, 11.5f, on ? t.Ink : t.Ink3,
+               on ? FW::Medium : FW::Regular);
+        char c[8];
+        snprintf(c, sizeof c, "%d", cnt);
+        r.text(c, nx + nw - 22, ny + 19, 10, on ? t.LimeInk : t.Faint, FW::Regular, Align::Right);
+
+        a.hit("set-group", nx + 8, ny, nw - 16, 29, Act::SetGroup, i, kGroups[i]);
+        ny += 31;
+    }
+
+    // 配置摘要（底部）
+    float ay = layout::StatusY - 176;
+    r.hline(nx + 8, ay, nw - 16, t.Line2);
+    r.text("当 前 配 置", nx + 14, ay + 16, 9.5f, t.Faint, FW::Bold, Align::Left, 0.15f * 9.5f);
+    float ry = ay + 28;
+    for (size_t i = 0; i < a.settings.navsum.size() && i < 6; i++) {
+        r.text(a.settings.navsum[i].k.c_str(), nx + 14, ry + 12, 10, t.Faint, FW::Regular);
+        r.textEllipsis(a.settings.navsum[i].v.c_str(), nx + nw - 14, ry + 12, 90, 9.5f, t.Ink3,
+                       FW::Medium, Align::Right);
+        ry += 17;
+    }
+    r.fill(nx + 14, ry + 6, nw - 28, 3, t.Card3, 2);
+    r.fill(nx + 14, ry + 6, (nw - 28) * (float)a.settings.progressPct / 100.0f, 3, t.Lime2, 2);
+
+    // ── 主区（x=412, w=656）
+    float mx = layout::MainX + layout::SetNavW;
+    float mw = layout::SetMainW;
+    r.fill(mx, 58, mw, layout::StatusY - 58, t.Bg);
+
+    // 分区标题
+    r.fill(mx, 58, mw, 44, t.Bg);
+    r.hline(mx, 101.5f, mw, t.Line2);
+    r.text(a.st.setGroup.c_str(), mx + 18, 78, 13, t.Ink, FW::Medium);
+    r.text("修改后立即生效，无需重启", mx + 18 + r.textWidth(a.st.setGroup.c_str(), 13, FW::Medium) + 10,
+           78, 10.5f, t.Faint, FW::Regular);
+
+    // 导出 / 重置
+    float bx = mx + mw - 18;
+    bx -= 64;
+    drawBtnSecondary(r, bx, 67, 64, 26, "导出", false);
+    a.hit("set-head-export", bx, 67, 64, 26, Act::Export);
+    bx -= 70;
+    drawBtnSecondary(r, bx, 67, 64, 26, "重置", false);
+    a.hit("set-head-reset", bx, 67, 64, 26, Act::SetHeadReset, 0, a.st.setGroup);
+
+    // ── 设置行
+    float cy = 102 - a.st.setScroll;
+    const float rowH = layout::SRowH;
+    const float innerX = mx + 18;
+    const float innerW = mw - 36;
+
+    for (auto& g : a.settings.groups) {
+        if (g.uiGroup != a.st.setGroup) continue;
+
+        // 搜索过滤（顶栏「搜索设置项」）：标题/说明/配置键包含关键词才显示
+        auto lower = [](std::string s) {
+            for (auto& ch : s) ch = (char)tolower((unsigned char)ch);
+            return s;
+        };
+        const std::string q = lower(a.st.searchText);
+        std::vector<SettingItem*> shown;
+        for (auto& item : g.items) {
+            if (item.key == "log.size_unit") continue;
+            if (q.empty() || lower(item.title).find(q) != std::string::npos ||
+                lower(item.desc).find(q) != std::string::npos ||
+                lower(item.key).find(q) != std::string::npos) {
+                shown.push_back(&item);
+            }
+        }
+        if (shown.empty()) continue;   // 整组都不匹配就整组隐藏
+
+        // 分组头（36）
+        if (cy + 36 > 102 && cy < layout::StatusY) {
+            r.fill(mx, cy, mw, 36, t.Sunken);
+            r.hline(mx, cy + 35.5f, mw, t.Line2);
+            r.text(g.uiGroup.c_str(), innerX, cy + 23, 11, t.Ink2, FW::Medium);
+            char c[8];
+            snprintf(c, sizeof c, "%d", (int)shown.size());
+            float cwid = r.textWidth(c, 10, FW::Regular) + 10;
+            r.fill(mx + mw - 18 - cwid, cy + 11, cwid, 15, t.Card, 3);
+            r.stroke(mx + mw - 18 - cwid, cy + 11, cwid, 15, t.Line, 3, 1);
+            r.text(c, mx + mw - 18 - cwid * 0.5f, cy + 22, 10, t.Muted, FW::Regular, Align::Center);
+        }
+        cy += 36;
+
+        for (size_t k = 0; k < shown.size(); k++) {
+            SettingItem& it = *shown[k];
+
+            bool visible = (cy + rowH > 102) && (cy < layout::StatusY);
+            if (visible) {
+                bool disabled = false;
+                // log.enabled = false 时，目录与上限两行降透明度
+                if (g.uiGroup == "通知" && it.key != "log.enabled") {
+                    for (auto& s : g.items)
+                        if (s.key == "log.enabled" && s.value == "false") disabled = true;
+                }
+
+                r.hline(mx, cy + rowH - 0.5f, mw, t.Divider45);
+
+                // 左侧信息
+                //
+                // 【字体缩放适配】`ui.font_scale` 放大后字号变大，但这里的基线
+                // （24 / 41 / 55）原本是写死的 —— 结果是文字超出行的下边界、
+                // 与下一行重叠。这里按缩放比例把基线拉开，并同步收紧
+                // 描述文字的最大宽度，避免右侧控件区被挤掉。
+                const float fsK = r.fontScale();          // 1.0 = 100%
+                const float yTitle = cy + 24.0f * fsK;
+                const float yDesc = cy + 41.0f * fsK;
+                const float yErr = cy + 55.0f * fsK;
+                // 字号变大要少留一点给描述（它本来就是 ellipsis 会自己截断）
+                const float descMaxW = innerW - 260.0f - (fsK - 1.0f) * 120.0f;
+
+                r.text(it.title.c_str(), innerX, yTitle, 12, disabled ? dim(t.Ink, 0.4f) : t.Ink,
+                       FW::Medium);
+                r.textEllipsis(it.desc.c_str(), innerX, yDesc, descMaxW,
+                               10.5f, disabled ? dim(t.Faint, 0.5f) : t.Faint, FW::Regular);
+                if (it.error) {
+                    r.textEllipsis(it.errorMsg.c_str(), innerX, yErr, descMaxW, 10.5f,
+                                   t.CoralText, FW::Regular);
+                }
+
+                // 右侧控件
+                float cxRight = mx + mw - 18;
+                if (it.type == "bool") {
+                    bool on = (it.value == "true");
+                    drawSwitch(r, cxRight - 34, cy + 19, on, disabled);
+                    a.hit("sw", cxRight - 34, cy + 16, 34, 25, Act::SetBool, 0, it.key);
+                    r.text(it.key.c_str(), cxRight - 44, cy + 44, 9.5f, t.Line3, FW::Regular,
+                           Align::Right);
+                } else if (it.type == "enum") {
+                    int n = (int)it.options.size();
+                    if (n <= 3 && n > 0) {
+                        float sw = 132, sh = 25;
+                        const char* labels[4] = {"", "", "", ""};
+                        for (int i = 0; i < n && i < 4; i++) labels[i] = it.options[(size_t)i].c_str();
+                        int sel = 0;
+                        for (int i = 0; i < n; i++)
+                            if (it.options[(size_t)i] == it.value) sel = i;
+                        drawSeg3(r, cxRight - sw, cy + 16, sw, sh, labels, n, sel, disabled);
+                        // 每段单独登记命中，arg = 目标选项索引
+                        float segW = sw / (float)n;
+                        for (int i = 0; i < n; i++) {
+                            a.hit("seg", cxRight - sw + segW * i, cy + 16, segW, sh, Act::SetEnum, i,
+                                  it.key);
+                        }
+                        r.text(it.key.c_str(), cxRight, cy + 44, 9.5f, t.Line3, FW::Regular,
+                               Align::Right);
+                    } else {
+                        r.text(it.value.c_str(), cxRight, cy + 24, 12, t.Ink2, FW::Medium,
+                               Align::Right);
+                    }
+                } else if (it.type == "int") {
+                    // 内联编辑：点字段即可改（以前这里没有任何 hit 区，
+                    // 导致扫描间隔 / 深度上限 / CPU 上限等数字配置改不了）
+                    drawEditableField(a, it, cxRight - 64, cy + 16, 64, 25, "0",
+                                      Align::Right, "set-int", cxRight - 260, 250);
+                    // 日志组的数值框旁挂单位三段
+                    if (it.key == "log.max_size") {
+                        const char* units[] = {"K", "M", "G"};
+                        std::string unit = "MB";
+                        for (auto& s : g.items)
+                            if (s.key == "log.size_unit") unit = s.value;
+                        int sel = (unit == "KB") ? 0 : (unit == "MB" ? 1 : 2);
+                        drawSeg3(r, cxRight - 64 - 6 - 96, cy + 16, 96, 25, units, 3, sel,
+                                 disabled);
+                        a.hit("seg-log-size-unit-KB", cxRight - 64 - 6 - 96, cy + 16, 32, 25,
+                              Act::SetEnum, 0, "log.size_unit");
+                        a.hit("seg-log-size-unit-MB", cxRight - 64 - 6 - 64, cy + 16, 32, 25,
+                              Act::SetEnum, 1, "log.size_unit");
+                        a.hit("seg-log-size-unit-GB", cxRight - 64 - 6 - 32, cy + 16, 32, 25,
+                              Act::SetEnum, 2, "log.size_unit");
+                    }
+                    r.text(it.key.c_str(), cxRight, cy + 44, 9.5f, t.Line3, FW::Regular,
+                           Align::Right);
+                } else if (it.type == "path" || it.type == "dir" || it.type == "string") {
+                    float pw2 = 268;
+                    const char* ph = (it.type == "path") ? "<软件根>\\…"
+                                     : (it.type == "dir") ? "点「浏览…」选择目录"
+                                                          : "";
+                    // 扫描根额外挂一个「盘符▾」：数据来自 pt_list_volumes（P1-4 的真实消费点）
+                    const bool isRoot = (it.key == "scan.root");
+                    float fieldW = pw2 - (isRoot ? 62 : 0);
+
+                    // 内联编辑（与 int 共用同一个渲染函数）。`dir` 类型保留
+                    // 「浏览…」按钮，但**字段本身也可以直接打字** —— 以前
+                    // dir/path/string 只能通过「浏览…」选，黑名单路径这类
+                    // 本来就没法选的直接改不了。
+                    drawEditableField(a, it, cxRight - pw2, cy + 16, fieldW, 25, ph,
+                                      Align::Left, "set-edit", cxRight - 300, 290);
+                    if (it.type == "path" || it.type == "dir") {
+                        // 浏览按钮叠在右侧（dir 用于扫描根，可直接选到 D:\ 等固定盘）
+                        a.hit("path-browse", cxRight - 52, cy + 16, 52, 25, Act::Browse, 0, it.key);
+                        r.fill(cxRight - 52, cy + 16, 52, 25, t.Card, 5);
+                        r.stroke(cxRight - 52, cy + 16, 52, 25, t.Line, 5, 1);
+                        r.text("浏览…", cxRight - 26, cy + 33, 10, t.Ink3, FW::Regular,
+                               Align::Center);
+                    }
+                    if (isRoot) {
+                        float bxv = cxRight - pw2 - 64;
+                        r.fill(bxv, cy + 16, 58, 25, t.Card, 5);
+                        r.stroke(bxv, cy + 16, 58, 25, t.Line, 5, 1);
+                        r.text("盘符…", bxv + 29, cy + 33, 10, t.Ink3, FW::Regular,
+                               Align::Center);
+                        a.hit("vol-btn", bxv, cy + 16, 58, 25, Act::VolMenu);
+                        a.st.volMenuX = bxv;
+                        a.st.volMenuY = cy + 44;
+                    }
+                    r.text(it.key.c_str(), cxRight, cy + 44, 9.5f, t.Line3, FW::Regular,
+                           Align::Right);
+                }
+
+                // 危险项警示
+                if (it.dangerous) {
+                    r.fill(innerX - 8, cy + 4, 3, rowH - 12, t.Coral, 2);
+                }
+            }
+            cy += rowH;
+        }
+    }
+
+    // 搜索无匹配：给明确提示，别让右边一整片空白
+    if (!a.st.searchText.empty()) {
+        bool any = false;
+        for (auto& g : a.settings.groups) {
+            if (g.uiGroup != a.st.setGroup) continue;
+            for (auto& item : g.items) {
+                if (item.key == "log.size_unit") continue;
+                std::string t2 = item.title + item.desc + item.key;
+                if (t2.find(a.st.searchText) != std::string::npos) {
+                    any = true;
+                    break;
+                }
+            }
+        }
+        if (!any) {
+            float ex = mx + mw * 0.5f;
+            r.circle(ex, 200, 18, t.Card3);
+            r.text("没有匹配的设置项", ex, 244, 13, t.Ink2, FW::Medium, Align::Center);
+            std::string m = "当前分组里没有包含「" + a.st.searchText + "」的设置。";
+            r.text(m.c_str(), ex, 266, 11, t.Muted, FW::Regular, Align::Center);
+            r.text("清空搜索框（×）可恢复全部条目。", ex, 286, 11, t.Faint, FW::Regular,
+                   Align::Center);
+        }
+    }
+
+    // ── 盘符下拉（浮层）：数据来自 pt_list_volumes，选中即改 scan.root
+    if (a.st.volMenuOpen) {
+        const int n = a.st.volumes.empty() ? 1 : (int)a.st.volumes.size();
+        // 宽度加宽：要放下 "C:\  剩余 42.3 GB / 共 238 GB"
+        const float rowH = 32, vmw = 300;
+        const float vmh = 8.0f + (float)n * rowH;
+        const float vmx = a.st.volMenuX;
+        const float vmy = a.st.volMenuY;
+        r.fill(vmx, vmy, vmw, vmh, t.Card, 9);
+        r.stroke(vmx, vmy, vmw, vmh, t.Line3, 9, 1);
+        for (int i = 0; i < n; i++) {
+            const char* label = a.st.volumes.empty() ? "C:\\"
+                                                     : a.st.volumes[(size_t)i].c_str();
+            const float iy = vmy + 4.0f + (float)i * rowH;
+            const bool hov = (a.st.mouseX >= vmx && a.st.mouseX < vmx + vmw &&
+                              a.st.mouseY >= iy && a.st.mouseY < iy + rowH - 4);
+            if (hov) r.fill(vmx + 4, iy, vmw - 8, rowH - 4, t.Hover, 5);
+
+            r.text(label, vmx + 14, iy + 16, 11.5f, t.Ink2, FW::Medium);
+
+            // 剩余空间（`pt_list_volumes` 的 volumes 字段）
+            // 以前只列盘符，选扫描范围时完全看不出哪个盘有位置。
+            if (i < (int)a.st.volumeFreeText.size() &&
+                !a.st.volumeFreeText[(size_t)i].empty()) {
+                const std::string& ft = a.st.volumeFreeText[(size_t)i];
+                // 剩余 < 10% 标红，提醒快满了
+                bool tight = false;
+                if (i < (int)a.st.volumeFreeRatio.size()) {
+                    tight = a.st.volumeFreeRatio[(size_t)i] < 0.10f;
+                }
+                r.text(ft.c_str(), vmx + 14, iy + 29, 9.5f,
+                       tight ? hex(0xD9534F) : t.Faint, FW::Regular);
+            }
+            a.hit("vol-menu", vmx + 4, iy, vmw - 8, rowH - 4, Act::VolPick, (int64_t)i);
+        }
+    }
+}
+
+} // namespace pt

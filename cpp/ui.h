@@ -1,0 +1,172 @@
+// 渲染与字体层
+#pragma once
+#include <windows.h>
+#include <string>
+#include <vector>
+
+#include "include/core/SkCanvas.h"
+#include "include/core/SkColor.h"
+#include "include/core/SkFont.h"
+#include "include/core/SkFontMgr.h"
+#include "include/core/SkFontStyle.h"
+#include "include/core/SkGraphics.h"
+#include "include/core/SkImageInfo.h"
+#include "include/core/SkPaint.h"
+#include "include/core/SkPath.h"
+#include "include/core/SkRRect.h"
+#include "include/core/SkRect.h"
+#include "include/core/SkSurface.h"
+#include "include/core/SkTypeface.h"
+
+#include "theme.h"
+
+namespace pt {
+
+enum class FW { Regular = 400, Medium = 500, Bold = 700 };
+enum class Align { Left, Center, Right };
+
+// ────────────────────────────────────────────────
+// 字体
+// ────────────────────────────────────────────────
+class FontBank {
+public:
+    // 尝试加载 <root>/fonts/*.otf，失败则回退系统字体
+    void init(const std::wstring& root);
+    sk_sp<SkTypeface> face(FW w) const;
+    // 图标字体：Segoe Fluent Icons（Win11）/ Segoe MDL2 Assets（Win10）
+    sk_sp<SkTypeface> iconFace() const { return icon_ ? icon_ : reg_; }
+    bool hasIconFont() const { return icon_ != nullptr; }
+    bool usingEmbedded() const { return embedded_; }
+
+private:
+    sk_sp<SkTypeface> reg_, med_, bold_, icon_;
+    bool embedded_ = false;
+};
+
+// ────────────────────────────────────────────────
+// 渲染器
+// ────────────────────────────────────────────────
+class Renderer {
+public:
+    bool init(HWND hwnd, int logicalW, int logicalH, const std::wstring& root);
+    void shutdown();
+    bool resize(int pxW, int pxH);
+
+    void beginFrame();
+    void endFrame(HDC hdc);
+
+    void setDark(bool dark);
+    void setSkin(Skin s);
+    Skin skin() const { return skin_; }
+    bool dark() const { return theme_.dark; }
+    const Theme& t() const { return theme_; }
+    FontBank& fonts() { return fonts_; }
+
+    /// 字体缩放（`ui.font_scale`，0.8–1.5）。所有文字在设备空间绘制，
+    /// 字号必须在这里统一乘一次，否则改了设置只有部分文字变化。
+    void setFontScale(float scale) { fontScale_ = std::clamp(scale, 0.8f, 1.5f); }
+    float fontScale() const { return fontScale_; }
+
+    float scale() const { return fit_; }
+    // 设备像素 → 逻辑坐标（窗口小于 1440×900 时会整体缩放并居中）
+    void toLogical(float px, float py, float* lx, float* ly) const;
+    // 裁剪（成对使用，必须 save/restore，避免逐段判断影响性能）
+    void saveClip(float x, float y, float w, float h);
+    void restoreClip();
+    // 发丝线半像素对齐（§3.2.1）
+    float hairX(float x) const;
+    float hairY(float y) const;
+
+    void purgeCaches();
+
+    // 把当前帧存成 BMP / JPEG（自检/对比基准图用，--shot 参数调用）
+    bool saveBmp(const std::wstring& path) const;
+    bool saveJpg(const std::wstring& path, int quality = 88) const;
+
+    // ── 基础几何（逻辑坐标）
+    void fill(float x, float y, float w, float h, SkColor c, float r = 0);
+    void stroke(float x, float y, float w, float h, SkColor c, float r = 0, float sw = 1);
+    void fillStroke(float x, float y, float w, float h, SkColor fill, SkColor line, float r = 0,
+                    float sw = 1);
+    void hline(float x, float y, float w, SkColor c);
+    void vline(float x, float y, float h, SkColor c);
+    void circle(float cx, float cy, float r, SkColor c);
+    void ring(float cx, float cy, float r, SkColor c, float sw);
+    void dashes(float x, float y, float w, float h, SkColor c, float r = 0);
+    // 圆弧（进度环），pct 0..1，从 12 点方向顺时针
+    void arc(float cx, float cy, float r, float sw, float pct, SkColor c, bool roundCap = true);
+    // 折线，pts 为逻辑坐标
+    void polyline(const std::vector<SkPoint>& pts, SkColor c, float sw);
+    void line(float x1, float y1, float x2, float y2, SkColor c, float sw);
+
+    // ── 文字
+    float textWidth(const char* s, float size, FW w, float tracking = 0) const;
+    // 绘制（y 为基线）
+    void text(const char* s, float x, float y, float size, SkColor c, FW w = FW::Regular,
+              Align a = Align::Left, float tracking = 0);
+    // 图标字形（Segoe Fluent Icons / MDL2），cx,cy 是图标中心
+    void icon(unsigned int codepoint, float cx, float cy, float size, SkColor c);
+    // 单行，超宽截断加省略号
+    void textEllipsis(const char* s, float x, float y, float maxW, float size, SkColor c, FW w,
+                      Align a = Align::Left, float tracking = 0);
+    // 多行（按 \n 或按宽度折行），返回占用高度
+    float textBlock(const char* s, float x, float y, float maxW, float lineH, float size, SkColor c,
+                    FW w = FW::Regular);
+
+private:
+    HWND hwnd_ = nullptr;
+    HDC memDC_ = nullptr;
+    HBITMAP dib_ = nullptr;
+    void* pixels_ = nullptr;
+    int pxW_ = 0, pxH_ = 0;
+    float scale_ = 1.0f;   // DPI 比例
+    float fit_ = 1.0f;     // 实际绘制比例 = min(pxW/1440, pxH/900)
+    float fontScale_ = 1.0f; // 字体缩放（ui.font_scale / 100）
+    float offX_ = 0, offY_ = 0;
+    bool dark_ = false;
+    Theme theme_{};
+    Skin skin_ = Skin::Light;
+    FontBank fonts_;
+
+    SkImageInfo info_{};
+    sk_sp<SkSurface> surf_;
+    SkCanvas* canvas_ = nullptr;
+
+    void releaseSurface();
+};
+
+// ────────────────────────────────────────────────
+// 常用控件（全部按《原生实现规格》尺寸）
+// ────────────────────────────────────────────────
+
+struct Hit {
+    float x = 0, y = 0, w = 0, h = 0;
+    bool contains(float px, float py) const {
+        return px >= x && px < x + w && py >= y && py < y + h;
+    }
+};
+
+// 开关 34×19
+void drawSwitch(Renderer& r, float x, float y, bool on, bool disabled = false);
+// 三段控件（每段宽 w/3）
+void drawSeg3(Renderer& r, float x, float y, float w, float h, const char* const* labels, int n,
+              int sel, bool disabled = false);
+// 主按钮 / 次按钮 / 文字按钮
+void drawBtnPrimary(Renderer& r, float x, float y, float w, float h, const char* label,
+                    bool hover);
+void drawBtnSecondary(Renderer& r, float x, float y, float w, float h, const char* label,
+                      bool hover);
+void drawBtnQuiet(Renderer& r, float x, float y, float w, float h, const char* label,
+                  bool hover);
+// 输入框
+void drawField(Renderer& r, float x, float y, float w, float h, const char* text,
+               const char* placeholder, bool focused, bool error, Align a = Align::Left);
+// 小标签（变化类型 / 判定）
+void drawTag(Renderer& r, float x, float y, const char* text, SkColor bg, SkColor fg,
+             float minW = 38);
+
+// 图标码位自检（--iconcheck）
+bool renderIconSheet(Renderer& r, const std::wstring& out);
+bool renderIconRange(Renderer& r, const std::wstring& out, unsigned int start, unsigned int count);
+
+} // namespace pt

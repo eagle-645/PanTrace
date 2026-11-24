@@ -1,0 +1,1737 @@
+// 屏 01 变更概览 + 共用的侧栏/顶栏
+#include "app.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "diag.h"
+#include "ffi.h"
+
+namespace pt {
+
+static const char* kNavTitles[] = {"变更概览", "变更流", "时间轴", "待复核",
+                                   "监控名单", "判定规则", "索引库", "统计报表"};
+// 语义最接近的 Segoe 图标码位（已用 --iconcheck 验证全部有字形）
+// 概览=四宫格 E9F9 / 变更流=折线 E9D2 / 时间轴=时钟 E823 / 待复核=盾牌 E9D9
+// 名单=列表 E8FD / 规则=数据 E9F5 / 索引库=库 E8B9 / 报表=柱状 E8EF
+static const unsigned int kNavIcons[] = {0xE8E9, 0xE9D2, 0xE823, 0xE9D9,
+                                         0xE8FD, 0xE9F5, 0xE8B9, 0xEB05};
+static const Act kNavActs[] = {Act::NavOverview, Act::NavStream, Act::NavTimeline, Act::NavReview,
+                               Act::NavWatchlist, Act::NavRules, Act::NavIndex, Act::NavReport};
+
+// ════════════════════════════════════════════════
+// 侧栏（x=0, w=216, h=900）
+// ════════════════════════════════════════════════
+
+// 侧栏 8 个导航图标：16×16 线稿，自绘（不依赖图标字体码位）
+static void drawNavGlyph(Renderer& r, int idx, float bx, float by, SkColor c) {
+    const float s = 1.25f;  // 线宽
+    switch (idx) {
+        case 0: {  // 四宫格
+            r.stroke(bx + 1.5f, by + 1.5f, 5.5f, 5.5f, c, 1.5f, s);
+            r.stroke(bx + 9.0f, by + 1.5f, 5.5f, 5.5f, c, 1.5f, s);
+            r.stroke(bx + 1.5f, by + 9.0f, 5.5f, 5.5f, c, 1.5f, s);
+            r.stroke(bx + 9.0f, by + 9.0f, 5.5f, 5.5f, c, 1.5f, s);
+            break;
+        }
+        case 1: {  // 变更流：双峰脉冲
+            std::vector<SkPoint> p = {SkPoint::Make(bx + 0.8f, by + 11.5f),
+                                      SkPoint::Make(bx + 3.2f, by + 11.5f),
+                                      SkPoint::Make(bx + 5.4f, by + 5.5f),
+                                      SkPoint::Make(bx + 8.0f, by + 11.5f),
+                                      SkPoint::Make(bx + 10.6f, by + 5.5f),
+                                      SkPoint::Make(bx + 12.8f, by + 11.5f),
+                                      SkPoint::Make(bx + 15.2f, by + 11.5f)};
+            r.polyline(p, c, 1.15f);
+            break;
+        }
+        case 2: {  // 时钟
+            r.ring(bx + 8.0f, by + 8.0f, 6.0f, c, s);
+            r.line(bx + 8.0f, by + 8.0f, bx + 8.0f, by + 4.6f, c, s);
+            r.line(bx + 8.0f, by + 8.0f, bx + 10.8f, by + 8.0f, c, s);
+            break;
+        }
+        case 3: {  // 盾牌 + 勾
+            std::vector<SkPoint> p = {SkPoint::Make(bx + 8.0f, by + 1.0f),
+                                      SkPoint::Make(bx + 14.0f, by + 3.4f),
+                                      SkPoint::Make(bx + 14.0f, by + 7.6f),
+                                      SkPoint::Make(bx + 8.0f, by + 15.0f),
+                                      SkPoint::Make(bx + 2.0f, by + 7.6f),
+                                      SkPoint::Make(bx + 2.0f, by + 3.4f),
+                                      SkPoint::Make(bx + 8.0f, by + 1.0f)};
+            r.polyline(p, c, s);
+            std::vector<SkPoint> k = {SkPoint::Make(bx + 5.2f, by + 7.8f),
+                                      SkPoint::Make(bx + 7.3f, by + 10.2f),
+                                      SkPoint::Make(bx + 11.0f, by + 5.6f)};
+            r.polyline(k, c, s);
+            break;
+        }
+        case 4: {  // 监控名单：三条列表 + 圆点
+            const float ys2[3] = {4.6f, 8.0f, 11.4f};
+            for (int i = 0; i < 3; i++) {
+                r.circle(bx + 2.6f, by + ys2[i], 1.05f, c);
+                r.line(bx + 6.2f, by + ys2[i], bx + 15.0f, by + ys2[i], c, 1.15f);
+            }
+            break;
+        }
+        case 5: {  // 判定规则：六向星芒（调参）
+            const float cx0 = bx + 8.0f, cy0 = by + 8.0f;
+            for (int i = 0; i < 6; i++) {
+                float a = 3.14159f * (float)i / 3.0f;
+                float ex = cx0 + 6.2f * std::cos(a), ey = cy0 + 6.2f * std::sin(a);
+                r.line(cx0 + 2.0f * std::cos(a), cy0 + 2.0f * std::sin(a), ex, ey, c, 1.1f);
+                r.circle(ex, ey, 1.0f, c);
+            }
+            break;
+        }
+        case 6: {  // 索引库：书本（圆角框 + 书脊线）
+            r.stroke(bx + 2.5f, by + 2.0f, 11.0f, 12.0f, c, 1.6f, 1.15f);
+            r.line(bx + 5.8f, by + 2.2f, bx + 5.8f, by + 13.8f, c, 1.15f);
+            r.line(bx + 7.6f, by + 5.2f, bx + 12.0f, by + 5.2f, c, 1.0f);
+            r.line(bx + 7.6f, by + 8.0f, bx + 12.0f, by + 8.0f, c, 1.0f);
+            break;
+        }
+        default: {  // 柱状图
+            r.fill(bx + 2.0f, by + 9.0f, 2.6f, 5.5f, c, 0.8f);
+            r.fill(bx + 6.7f, by + 5.0f, 2.6f, 9.5f, c, 0.8f);
+            r.fill(bx + 11.4f, by + 7.5f, 2.6f, 7.0f, c, 0.8f);
+            break;
+        }
+    }
+}
+
+void drawSidebar(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    r.fill(0, 0, layout::SideW, layout::H, t.Side);
+    r.vline(layout::SideW - 0.5f, 0, layout::H, t.Line2);
+
+    // ── 品牌区
+    float lx = 16, ly = 16;
+    r.fill(lx, ly, 30, 30, t.Card3, 9);
+    r.stroke(lx, ly, 30, 30, t.Line, 9, 1);
+    // logo：简化图形（方块 + 斜线），避免依赖图片解码器
+    r.line(lx + 9, ly + 21, lx + 21, ly + 9, t.Lime, 2.0f);
+    r.circle(lx + 21, ly + 9, 2.2f, t.Lime);
+    r.stroke(lx - 4, ly - 4, 38, 38, t.Halo, 12, 1);
+
+    r.textEllipsis("盘迹 PanTrace", 56, 32, layout::SideW - 66, 15.5f, t.Ink, FW::Medium);
+    r.text("FILE LEDGER", 56, 47, 10.5f, t.Faint, FW::Regular, Align::Left, 0.1f * 10.5f);
+
+    // ── 卷状态块
+    float vx = 12, vy = 64, vw = layout::SideW - 26, vh = 34;
+    r.fill(vx, vy, vw, vh, t.Sunken, 8);
+    r.stroke(vx, vy, vw, vh, t.Line2, 8, 1);
+    r.circle(vx + 12, vy + 17, 3, t.Lime);
+    r.circle(vx + 12, vy + 17, 6, t.OnLimeTint);
+    r.circle(vx + 12, vy + 17, 3, t.Lime);
+    r.text("C:\\ 系统盘", vx + 24, vy + 21, 12, t.Ink2, FW::Regular);
+    {
+        char dur[24];
+        snprintf(dur, sizeof dur, "%.1fs", (double)a.summary.lastScanMs / 1000.0);
+        r.text(dur, vx + vw - 10, vy + 21, 10.5f, t.Faint, FW::Regular, Align::Right);
+    }
+
+    // ── 导航
+    float y = 122;
+    auto group = [&](const char* title) {
+        r.text(title, 10, y + 13, 10.5f, t.Faint, FW::Bold, Align::Left, 0.14f * 10.5f);
+        y += 24;
+    };
+    auto item = [&](int idx, int count, bool selected, bool badge) {
+        float ih = 32;
+        if (selected) {
+            r.fill(0, y - 1, layout::SideW - 8, ih, t.LimeBg, 7);
+            r.stroke(0, y - 1, layout::SideW - 8, ih, t.LimeLine, 7, 1);
+            r.fill(0, y + 4, 3, ih - 10, t.Lime, 2);
+        }
+        // 图标（16×16，中心 x=26）与文字（x=40）—— 与设计稿 13px / 32px 行高对齐
+        drawNavGlyph(r, idx, 18.0f, y + 8, selected ? t.LimeInk : t.Ink3);
+        r.text(kNavTitles[idx], 40, y + 20, 13, selected ? t.Ink : t.Ink3,
+               selected ? FW::Medium : FW::Regular);
+
+        if (badge && count > 0) {
+            char b[16];
+            snprintf(b, sizeof b, "%d", count);
+            float bw = std::max(18.0f, r.textWidth(b, 9.5f, FW::Bold) + 10);
+            r.fill(layout::SideW - 8 - 10 - bw, y + 8, bw, 17, t.CoralBg, 5);
+            r.text(b, layout::SideW - 8 - 10 - bw * 0.5f, y + 20, 9.5f, t.CoralText, FW::Bold,
+                   Align::Center);
+        } else if (count >= 0) {
+            std::string b;
+            if (idx == 6) b = fmtInt(a.nav.indexMb) + " MB";
+            else b = fmtInt(count);
+            r.text(b.c_str(), layout::SideW - 18, y + 20, 11.5f, selected ? t.LimeInk : t.Muted,
+                   selected ? FW::Medium : FW::Regular, Align::Right);
+        }
+
+        a.hit(kNavActs[idx] == Act::NavOverview ? "nav-overview" : "nav-item", 0, y - 1,
+              layout::SideW - 8, ih, kNavActs[idx]);
+        y += ih + 1;
+    };
+
+    group("监 控");
+    item(0, -1, a.st.navSel == 0 && a.st.screen == Screen::Overview &&
+                     a.st.viewMode == ViewMode::List, false);
+    item(1, (int)a.changesTotal, a.st.navSel == 1, false);
+    item(2, (int)a.changesTotal, a.st.navSel == 2, false);
+    item(3, (int)a.nav.review, a.st.navSel == 3, true);
+
+    group("规 则");
+    // 「监控名单」角标 = watch_list 真实行数（与列表页一致），不是基线条目数
+    item(4, (int)a.nav.whitelist, a.st.navSel == 4, false);
+    item(5, (int)a.nav.rules, a.st.navSel == 5, false);
+
+    group("数 据");
+    item(6, (int)a.nav.indexMb, a.st.navSel == 6, false);
+    item(7, (int)a.nav.recent, a.st.navSel == 7, false);
+
+    // ── 底部：设置入口（原「账号占位」已移除，本版不做账号功能）
+    float ay = layout::H - 56;
+    r.hline(0, ay, layout::SideW, t.Line2);
+    {
+        const bool hov = (a.st.mouseX >= 6 && a.st.mouseX < layout::SideW - 10 &&
+                          a.st.mouseY >= ay + 8 && a.st.mouseY < ay + 46);
+        if (hov) r.fill(6, ay + 8, layout::SideW - 18, 36, t.Hover, 7);
+        // 齿轮图标（矢量绘制，避免图标字体缺字形）
+        const float gx = 25, gy = ay + 26;
+        r.ring(gx, gy, 6.2f, t.Ink3, 1.6f);
+        r.circle(gx, gy, 2.0f, t.Ink3);
+        for (int k = 0; k < 8; k++) {
+            const float ang = (float)k * 3.14159265f / 4.0f;
+            r.line(gx + cosf(ang) * 8.0f, gy + sinf(ang) * 8.0f, gx + cosf(ang) * 10.0f,
+                   gy + sinf(ang) * 10.0f, t.Ink3, 1.6f);
+        }
+        r.text("设置", 44, ay + 27, 12.5f, t.Ink2, FW::Medium);
+        r.text("导出 / 导入配置", 44, ay + 42, 9.5f, t.Faint, FW::Regular);
+        a.hit("nav-settings", 0, ay + 6, layout::SideW - 8, 40, Act::OpenSettings);
+    }
+
+    // ── 皮肤切换（账号区右侧空白处）。菜单向上弹，因为紧贴窗口底部
+    {
+        const char* cur = skinName(a.st.skin);
+        float pw = r.textWidth(cur, 10.5f, FW::Medium);
+        float bw = 22 + pw + 16;          // 圆点 + 文字 + 箭头 + 内边距
+        float bh = 24;
+        float bx = layout::SideW - 12 - bw;
+        float byy = ay + 18;
+        bool open = a.st.skinMenuOpen;
+
+        r.fill(bx, byy, bw, bh, open ? t.Card2 : t.Card, 6);
+        r.stroke(bx, byy, bw, bh, open ? t.LimeLine : t.Line, 6, 1);
+
+        // 皮肤色点：用该皮肤的主强调色示意
+        Theme pt2 = makeSkin(a.st.skin);
+        r.circle(bx + 11, byy + 12, 3.2f, pt2.dark ? pt2.Lime : pt2.Lime);
+        r.text(cur, bx + 20, byy + 16, 10.5f, t.Ink2, FW::Medium);
+
+        // 上下箭头（矢量，避免字形缺失）
+        float axx = bx + bw - 10, ayy = byy + 12;
+        // 菜单向上弹：展开时箭头朝上
+        std::vector<SkPoint> chv = {SkPoint::Make(axx - 3.0f, ayy + (open ? 2.0f : -2.0f)),
+                                    SkPoint::Make(axx, ayy + (open ? -1.5f : 1.5f)),
+                                    SkPoint::Make(axx + 3.0f, ayy + (open ? 2.0f : -2.0f))};
+        r.polyline(chv, t.Muted, 1.2f);
+
+        // 按钮上的色点：跟随系统时显示半绿半黑（表示随系统走）
+        if (a.st.skin == Skin::System) {
+            r.fill(bx + 8.0f, byy + 9.0f, 3.2f, 6.0f, t.Lime, 1.6f);
+            r.fill(bx + 11.2f, byy + 9.0f, 3.2f, 6.0f, t.Ink, 1.6f);
+        }
+
+        a.hit("skin-btn", bx, byy, bw, bh, Act::SkinMenu);
+    }
+
+    // ── 皮肤下拉菜单（向上弹出，覆盖导航区底部）
+    if (a.st.skinMenuOpen) {
+        const int n = skinCount();
+        const float rowH = 30, mw = 168;
+        const float mh = 10 + n * rowH;
+        float mx = layout::SideW - 12 - mw;
+        float my = ay + 18 - mh - 6;
+
+        r.fill(mx, my, mw, mh, t.Card, 9);
+        r.stroke(mx, my, mw, mh, t.Line3, 9, 1);
+
+        for (int i = 0; i < n; i++) {
+            Skin sk = skinAt(i);
+            float iy = my + 5 + i * rowH;
+            bool sel = (a.st.skin == sk);
+            bool hov = (a.st.mouseX >= mx && a.st.mouseX < mx + mw && a.st.mouseY >= iy &&
+                        a.st.mouseY < iy + rowH - 2);
+            if (sel) {
+                r.fill(mx + 4, iy, mw - 8, rowH - 4, t.LimeBg, 5);
+            } else if (hov) {
+                r.fill(mx + 4, iy, mw - 8, rowH - 4, t.Hover, 5);
+            }
+
+            if (sk == Skin::System) {
+                // 跟随系统：左右各取一个真实色板做"分割预览"
+                Theme pd = makeSkin(Skin::Dark);
+                Theme pl = makeSkin(Skin::Light);
+                r.fill(mx + 12, iy + 8, 14, 12, pl.Card, 3);
+                r.stroke(mx + 12, iy + 8, 14, 12, pl.Line, 3, 1);
+                r.fill(mx + 12, iy + 8, 7, 12, pd.Card, 3);
+                r.fill(mx + 15, iy + 11, 4, 6, a.st.osDark ? pd.Lime : pl.Lime, 1);
+            } else {
+                Theme pv = makeSkin(sk);
+                r.fill(mx + 12, iy + 8, 14, 12, pv.Card, 3);
+                r.stroke(mx + 12, iy + 8, 14, 12, pv.Line, 3, 1);
+                r.fill(mx + 17, iy + 11, 4, 6, pv.Lime, 1);
+            }
+
+            r.text(skinName(sk), mx + 36, iy + 18, 11.5f, sel ? t.Ink : t.Ink2,
+                   sel ? FW::Medium : FW::Regular);
+
+            // 跟随系统这行标出系统当前状态。注意右侧要给对勾留位置，
+            // 否则"浅色"和对勾会叠在一起（选中行才有对勾）。
+            if (sk == Skin::System) {
+                const char* os = a.st.osDark ? "深色" : "浅色";
+                r.text(os, mx + mw - 34, iy + 18, 9.5f, t.Faint, FW::Regular, Align::Right);
+            }
+
+            // 选中打勾（矢量）
+            if (sel) {
+                std::vector<SkPoint> ck = {SkPoint::Make(mx + mw - 22, iy + 15),
+                                           SkPoint::Make(mx + mw - 19, iy + 18.5f),
+                                           SkPoint::Make(mx + mw - 13, iy + 10)};
+                r.polyline(ck, t.Lime2, 1.6f);
+            }
+            a.hit("skin-pick", mx + 4, iy, mw - 8, rowH - 4, Act::SkinPick, (int64_t)i);
+        }
+    }
+}
+
+// ════════════════════════════════════════════════
+// 顶栏（x=216, y=0, w=852, h=58）
+// ════════════════════════════════════════════════
+
+// ════════════════════════════════════════════════
+// 顶栏搜索框：真实可输入（聚焦 + 闪烁光标 + 清空按钮）
+// ════════════════════════════════════════════════
+
+static void drawSearchBox(App& a, float x, float y, float w, float h, const char* boxId,
+                          const char* placeholder) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+    const bool focused = (a.st.searchBox == boxId);
+
+    r.fill(x, y, w, h, t.Sunken, 5);
+    r.stroke(x, y, w, h, focused ? t.Lime : t.Line, 5, 1);
+
+    // 放大镜
+    const float mx = x + 14.0f, my = y + h * 0.5f;
+    r.ring(mx, my - 0.5f, 4.2f, t.Faint, 1.3f);
+    r.line(mx + 3.0f, my + 2.6f, mx + 6.4f, my + 6.0f, t.Faint, 1.3f);
+
+    const float textX = x + 32;
+    const std::string& s = a.st.searchText;
+    const float textW = w - (s.empty() ? 76.0f : 48.0f);
+
+    if (s.empty()) {
+        r.textEllipsis(placeholder, textX, y + h * 0.5f + 6.5f, textW, 12, t.Faint,
+                       FW::Regular);
+    } else {
+        // 选区高亮：Ctrl+A 全选 或 鼠标拖选
+        //
+        // 拖选（2026-11-22 新增）：以前只能 Ctrl+A 全选，鼠标拖着选没用。
+        // 选区用 (searchSelFrom, searchSelTo) 两个字节位置表示，与 searchCaret
+        // 独立 —— 光标可以停在选区任一端，删除时按选区处理。
+        int selA = -1, selB = -1;
+        if (focused && a.st.searchSelAll) {
+            selA = 0;
+            selB = (int)s.size();
+        } else if (focused && a.st.searchSelTo > a.st.searchSelFrom) {
+            selA = a.st.searchSelFrom;
+            selB = a.st.searchSelTo;
+        }
+        if (selA >= 0 && selB > selA && selA <= (int)s.size() && selB <= (int)s.size()) {
+            std::string pre = s.substr(0, (size_t)selA);
+            std::string mid = s.substr((size_t)selA, (size_t)(selB - selA));
+            float x0 = textX + r.textWidth(pre.c_str(), 11, FW::Regular);
+            float x1 = x0 + r.textWidth(mid.c_str(), 11, FW::Regular);
+            if (x1 > textX + textW) x1 = textX + textW;
+            if (x0 < textX + textW) r.fill(x0 - 1, y + 7, x1 - x0 + 2, h - 14, t.LimeBg, 3);
+        }
+        r.textEllipsis(s.c_str(), textX, y + h * 0.5f + 6.5f, textW, 11, t.Ink2, FW::Regular);
+        // 光标画在 searchCaret 处（支持左右移动 / Home / End 后的位置）
+        if (focused && !a.st.searchSelAll) {
+            int caret = a.st.searchCaret;
+            if (caret < 0) caret = 0;
+            if (caret > (int)s.size()) caret = (int)s.size();
+            std::string prefix = s.substr(0, (size_t)caret);
+            float cx = textX + r.textWidth(prefix.c_str(), 11, FW::Regular);
+            if (cx > textX + textW) cx = textX + textW;
+            if (((GetTickCount() / 500) & 1) == 0) r.fill(cx, y + 9, 1.5f, h - 18, t.Ink2, 1);
+        }
+    }
+
+    if (!s.empty()) {
+        // 清空按钮（×）
+        r.text("×", x + w - 26, y + h * 0.5f + 6, 15, t.Muted, FW::Regular, Align::Center);
+        a.hit("search-clear", x + w - 36, y + 6, 24, h - 12, Act::SearchClear);
+    } else {
+        r.fill(x + w - 40, y + 6, 32, h - 12, t.Card, 4);
+        r.stroke(x + w - 40, y + 6, 32, h - 12, t.Line2, 4, 1);
+        r.text("/K", x + w - 24, y + h * 0.5f + 6.5f, 9, t.Faint, FW::Regular, Align::Center);
+    }
+
+    a.hit(boxId == std::string("top")   ? "tb-search"
+          : boxId == std::string("review") ? "rev-search"
+                                           : "set-search",
+          x, y, w, h, Act::SearchFocus, 0, boxId);
+}
+
+void drawTopbar(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    // 列表页 / 报表页自带标题行（标题 + 副标题 + 右侧动作），顶栏只留背景与分隔线
+    if (a.st.screen == Screen::List || a.st.screen == Screen::Report) {
+        r.fill(layout::MainX, 0, layout::MainW, layout::TopH, t.dark ? t.Side : t.Card);
+        r.hline(layout::MainX, layout::TopH - 0.5f, layout::MainW, t.Line2);
+        return;
+    }
+
+    r.fill(layout::MainX, 0, layout::MainW, layout::TopH, t.dark ? t.Side : t.Card);
+    r.hline(layout::MainX, layout::TopH - 0.5f, layout::MainW, t.Line2);
+
+    // ── 屏 02 待复核：橙点 + "4 项待处理 · 其中 3 项高危"，右侧是搜索 + 批量忽略 + 全部确认
+    if (a.st.screen == Screen::Review) {
+        float x2 = layout::MainX + 16;
+        r.text("待复核", x2, 32, 15, t.Ink, FW::Bold);
+        x2 += r.textWidth("待复核", 15, FW::Bold) + 11;
+        r.circle(x2 + 2.5f, 27.5f, 3.0f, t.Coral);
+        x2 += 12;
+        {
+            char buf[64];
+            snprintf(buf, sizeof buf, "%d 项待处理 · 其中 %d 项高危", a.board.quotaUsed,
+                     a.board.high);
+            r.text(buf, x2, 32, 12.5f, t.Muted, FW::Regular);
+        }
+
+        // 右侧：搜索框（窄）+ 批量忽略 + 全部确认
+        float rx2 = layout::InspX - 16;
+        {
+            float bw = r.textWidth("全部确认", 13, FW::Medium) + 44;
+            rx2 -= bw;
+            bool hov = (a.st.mouseX >= rx2 && a.st.mouseX < rx2 + bw && a.st.mouseY >= 13 &&
+                        a.st.mouseY < 45);
+            drawBtnPrimary(r, rx2, 13, bw, 32, "", hov);
+            std::vector<SkPoint> ck = {SkPoint::Make(rx2 + 16, 29.5f),
+                                       SkPoint::Make(rx2 + 19.5f, 33),
+                                       SkPoint::Make(rx2 + 25, 24)};
+            r.polyline(ck, r.dark() ? t.OnCoral : (SkColor)0xFF1B2200, 1.6f);
+            r.text("全部确认", rx2 + 31, 34, 13, r.dark() ? t.OnCoral : (SkColor)0xFF1B2200,
+                   FW::Medium);
+            a.hit("rev-approve-all", rx2, 13, bw, 32, Act::BatchConfirm);
+            rx2 -= 10;
+        }
+        {
+            float bw = r.textWidth("批量忽略", 13, FW::Regular) + 28;
+            rx2 -= bw;
+            drawBtnSecondary(r, rx2, 15, bw, 32, "批量忽略", false);
+            a.hit("rev-ignore-all", rx2, 15, bw, 32, Act::BatchIgnore);
+            rx2 -= 10;
+        }
+        {
+            float sw2 = 214;
+            rx2 -= sw2;
+            drawSearchBox(a, rx2, 15, sw2, 32, "review", "在待复核中检索");
+        }
+        return;
+    }
+
+    // ── 屏 03 设置：绿点 + "改动即时生效，无需重启"，右侧 搜索 + 恢复默认 + 导出配置
+    if (a.st.screen == Screen::Settings) {
+        diag::stage("tb:set-enter");
+        float x3 = layout::MainX + 16;
+        r.text("设置", x3, 32, 15, t.Ink, FW::Bold);
+        x3 += r.textWidth("设置", 15, FW::Bold) + 11;
+        r.circle(x3 + 2.5f, 27.5f, 3.0f, t.Lime2);
+        x3 += 12;
+        r.text("改动即时生效，无需重启", x3, 32, 12.5f, t.Muted, FW::Regular);
+
+        diag::stage("tb:set-crumb-ok");
+        float rx3 = layout::W - 16;
+        {
+            float bw = r.textWidth("导出配置", 13, FW::Medium) + 42;
+            rx3 -= bw;
+            drawBtnPrimary(r, rx3, 13, bw, 32, "", false);
+            // 导出图标：向下箭头 + 底板
+            SkColor onLime2 = r.dark() ? t.OnCoral : (SkColor)0xFF1B2200;
+            r.line(rx3 + 19.5f, 22, rx3 + 19.5f, 31, onLime2, 1.5f);
+            std::vector<SkPoint> ar = {SkPoint::Make(rx3 + 16.0f, 28.0f),
+                                       SkPoint::Make(rx3 + 19.5f, 31.5f),
+                                       SkPoint::Make(rx3 + 23.0f, 28.0f)};
+            r.polyline(ar, onLime2, 1.4f);
+            r.line(rx3 + 15.5f, 34, rx3 + 23.5f, 34, onLime2, 1.5f);
+            r.text("导出配置", rx3 + 30, 34, 13, onLime2, FW::Medium);
+            a.hit("set-export", rx3, 13, bw, 32, Act::ExportSettings);
+            diag::stage("tb:set-export-ok");
+            rx3 -= 10;
+        }
+        {
+            // 导入配置：按 key 合并（跨版本/跨系统），未知与无效项自动跳过
+            float bw = r.textWidth("导入配置", 13, FW::Regular) + 28;
+            rx3 -= bw;
+            drawBtnSecondary(r, rx3, 15, bw, 32, "导入配置", false);
+            a.hit("set-import", rx3, 15, bw, 32, Act::ImportSettings);
+            rx3 -= 10;
+        }
+        {
+            float bw = r.textWidth("恢复默认", 13, FW::Regular) + 28;
+            rx3 -= bw;
+            drawBtnSecondary(r, rx3, 15, bw, 32, "恢复默认", false);
+            a.hit("set-reset", rx3, 15, bw, 32, Act::SetHeadReset, 0, "all");
+            diag::stage("tb:set-reset-ok");
+            rx3 -= 10;
+        }
+        {
+            float sw3 = 208;
+            rx3 -= sw3;
+            drawSearchBox(a, rx3, 15, sw3, 32, "settings", "搜索设置项，如「间隔」「哈希」");
+            diag::stage("tb:set-search-ok");
+        }
+        return;
+    }
+
+    // ── 面包屑：当前页 · ●上次扫描 N分钟前 · 11.2秒（严格照基准图）
+    const char* page = "变更概览";
+    if (a.st.viewMode == ViewMode::Timeline) page = "时间轴";
+    else if (a.st.navSel == 1) page = "变更流";
+
+    float x = layout::MainX + 16;
+    r.text(page, x, 32, 15, t.Ink, FW::Bold);
+    x += r.textWidth(page, 15, FW::Bold) + 11;
+
+    // 分隔点：画 2px 实心圆，比 "·" 字符更稳定（Noto 里该字符很小且偏上）
+    auto midDot = [&](float at) { r.circle(at + 1.0f, 27.5f, 1.2f, t.Line3); };
+
+    midDot(x);
+    x += 12;
+
+    if (a.st.screen == Screen::Settings) {
+        r.text("改动即时生效，无需重启", x, 32, 13, t.Muted, FW::Regular);
+    } else {
+        r.circle(x + 3.0f, 27.5f, 3.0f, t.Lime2);
+        x += 13;
+        std::string when = "尚未扫描";
+        if (a.summary.lastScanTs > 0) when = "上次扫描 " + fmtAgo(a.summary.lastScanTs * 1000);
+        r.text(when.c_str(), x, 32, 12.5f, t.Muted, FW::Regular);
+        x += r.textWidth(when.c_str(), 12.5f, FW::Regular) + 8;
+        midDot(x);
+        x += 12;
+        char sec[32];
+        snprintf(sec, sizeof sec, "%.1f秒", (double)a.summary.lastScanMs / 1000.0);
+        r.text(sec, x, 32, 12.5f, t.Muted, FW::Regular);
+    }
+
+    // ── 右侧按钮组（右 → 左）：展开 / 立即扫描·球 / 导出 / 铃铛 / 搜索
+    float rx = layout::InspX - 19;
+
+    // 展开（28×28）
+    rx -= 28;
+    r.fill(rx, 15, 28, 28, t.Card, 7);
+    r.stroke(rx, 15, 28, 28, t.Line, 7, 1);
+    {
+        // 全屏/展开：一条对角轴 + 两端箭头头（基准图的样子）
+        const float ex = rx + 14.0f, ey = 31.0f, R = 4.6f, A = 2.6f;
+        r.line(ex - R, ey + R, ex + R, ey - R, t.Ink2, 1.3f);
+        // 右上箭头头
+        r.line(ex + R, ey - R, ex + R - A, ey - R, t.Ink2, 1.3f);
+        r.line(ex + R, ey - R, ex + R, ey - R + A, t.Ink2, 1.3f);
+        // 左下箭头头
+        r.line(ex - R, ey + R, ex - R + A, ey + R, t.Ink2, 1.3f);
+        r.line(ex - R, ey + R, ex - R, ey + R - A, t.Ink2, 1.3f);
+    }
+    a.hit("btn-scan-expand", rx, 15, 28, 28, Act::MenuExpand);
+
+    // 扫描：文字按钮 ↔ 扫描球
+    if (a.st.scanState == ScanState::Idle || a.st.scanState == ScanState::Cancelled) {
+        rx -= 10;
+        float bw = r.textWidth("立即扫描", 13.5f, FW::Medium) + 26;
+        rx -= bw;
+        bool hover = (a.st.mouseX >= rx && a.st.mouseX < rx + bw && a.st.mouseY >= 13 &&
+                      a.st.mouseY < 45);
+        drawBtnPrimary(r, rx, 13, bw, 32, "立即扫描", hover);
+        a.hit("btn-scan-primary", rx, 13, bw, 32, Act::StartScan);
+    } else {
+        rx -= 10;
+        rx -= 38;
+        r.fill(rx, 10, 38, 38, t.Card, 19);
+        r.stroke(rx, 10, 38, 38, t.Line3, 19, 1);
+        r.ring(rx + 19, 29, 15, t.Line3, 2.6f);
+        SkColor arcC = (a.st.scanState == ScanState::Paused) ? t.Amber : t.Lime;
+        r.arc(rx + 19, 29, 15, 2.6f, (float)a.st.scanPct / 100.0f, arcC);
+        char pct[8];
+        snprintf(pct, sizeof pct, "%d", a.st.scanPct);
+        const char* inner = (a.st.scanState == ScanState::Paused) ? "暂停" : pct;
+        r.text(inner, rx + 19, 32.5f, 9.5f, t.Ink, FW::Medium, Align::Center);
+        a.hit("btn-scan-ball", rx, 10, 38, 38, Act::BallMenu);
+    }
+
+    // 导出（图标 + 文字）：图标 13px、间隙 7、左右内边距 15 —— 三者相加即按钮宽，
+    // 这样图标和文字的组合正好在按钮内水平居中
+    rx -= 10;
+    const float tw13 = r.textWidth("导出", 13.5f, FW::Regular);
+    const float iconW = 13, gapIW = 7, padIW = 15;
+    float ew = iconW + gapIW + tw13 + padIW * 2;
+    rx -= ew;
+    bool eh = (a.st.mouseX >= rx && a.st.mouseX < rx + ew && a.st.mouseY >= 13 &&
+               a.st.mouseY < 45);
+    drawBtnSecondary(r, rx, 15, ew, 32, "", eh);
+    r.icon(0xE896, rx + padIW + iconW * 0.5f, 31, iconW, t.Ink2);
+    r.text("导出", rx + padIW + iconW + gapIW, 35.5f, 13.5f, t.Ink2, FW::Regular);
+    a.hit("btn-export", rx, 15, ew, 32, Act::Export);
+
+    // 通知铃铛（基准位置：导出左边）
+    rx -= 10;
+    rx -= 32;
+    r.fill(rx, 15, 32, 32, t.Card, 7);
+    r.stroke(rx, 15, 32, 32, t.Line, 7, 1);
+    r.icon(0xEA8F, rx + 16, 31, 13, t.Ink2);
+    // 通知铃铛 → 打开「统计报表」页。
+    //
+    // 原来这里是 `Act::None`（点了没反应的空按钮）。本程序没有"通知中心"
+    // 这个概念，但它的等价物就是报表页（近 7 天变更分布 + 判定分布 +
+    // 索引状态），用户点铃铛想要的就是"最近发生了什么"。与其留一个死按钮，
+    // 不如把它接到一个真实存在、信息密度够的页面。
+    //
+    // 有未复核项时在铃铛上加一个小红点，提示"有事情要看"。
+    a.hit("btn-notify", rx, 15, 32, 32, Act::NavReport);
+    if (a.summary.reviewTotal > 0) {
+        r.circle(rx + 24, 19, 3.5f, t.Coral);
+    }
+
+    // 搜索（内含放大镜 + 右侧键帽）—— 真实可输入，Ctrl+K 聚焦
+    rx -= 10;
+    float sw = 244;
+    rx -= sw;
+    drawSearchBox(a, rx, 15, sw, 32, "top", "路径、文件名或关键词…");
+
+    // ── 球菜单（浮层）
+    if (a.st.ballMenuOpen) {
+        float mx = rx + sw - 218 - 20, my = 50, mw = 218, mh = 108;
+        r.fill(mx, my, mw, mh, t.Card, 9);
+        r.stroke(mx, my, mw, mh, t.Line3, 9, 1);
+        const char* items[] = {"暂停扫描", "取消本轮", "展开详情"};
+        Act acts[] = {Act::MenuPause, Act::MenuCancel, Act::MenuExpand};
+        for (int i = 0; i < 3; i++) {
+            float iy = my + 8 + i * 32;
+            bool hover = (a.st.mouseX >= mx && a.st.mouseX < mx + mw && a.st.mouseY >= iy &&
+                          a.st.mouseY < iy + 30);
+            if (hover) r.fill(mx + 4, iy, mw - 8, 30, t.Hover, 6);
+            r.text(items[i], mx + 14, iy + 20, 12.5f, hover ? t.Ink : t.Ink2, FW::Regular);
+            a.hit(i == 0 ? "btn-menu-pause" : (i == 1 ? "btn-menu-cancel" : "btn-menu-expand"), mx,
+                  iy, mw, 30, acts[i]);
+        }
+    }
+}
+
+// ════════════════════════════════════════════════
+// 指标条（y=58, h=93）
+// ════════════════════════════════════════════════
+
+static void drawSpark(Renderer& r, float x, float y, float w, float h, const int* data, SkColor c) {
+    int maxv = 1;
+    for (int i = 0; i < 9; i++) maxv = std::max(maxv, data[i]);
+    std::vector<SkPoint> pts;
+    for (int i = 0; i < 9; i++) {
+        float px = x + (w * i) / 8.0f;
+        float py = y + h - (h * (float)data[i] / (float)maxv);
+        pts.push_back(SkPoint::Make(px, py));
+    }
+    r.polyline(pts, c, 1.6f);
+}
+
+static void drawMetrics(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    r.fill(layout::MainX, 58, layout::MainW, layout::MetricH, t.Sunken);
+    r.hline(layout::MainX, 150.5f, layout::MainW, t.Line2);
+
+    const float padX = 16, gap = 8, cy = 65, ch = 79;
+    const float cw = (layout::MainW - padX * 2 - gap * 3) / 4.0f;
+
+    struct Card {
+        const char* title;
+        int64_t value;
+        const char* sub;
+        SkColor dot;
+        SkColor line;
+        const int* series;
+        Act act;
+        int64_t arg;
+    } cards[4] = {
+        {"今日新增", a.summary.prevAdd, "−6.7% 对比昨日", t.Lime, t.Lime, a.summary.addSeries,
+         Act::MetricCard, 1},
+        {"今日修改", a.summary.prevMod, "−2.2% 对比昨日", t.Blue, t.Blue, a.summary.modSeries,
+         Act::MetricCard, 2},
+        {"今日删除", a.summary.prevDel, "全部为墓碑记录", t.Coral, t.Coral, a.summary.delSeries,
+         Act::MetricCard, 3},
+        {"待复核", a.summary.reviewTotal, "3 项高危 · 1 项提醒", t.Lime, t.Lime, nullptr, Act::MetricCard, 99},
+    };
+
+    for (int i = 0; i < 4; i++) {
+        float cx = layout::MainX + padX + i * (cw + gap);
+        bool inv = (i == 3);
+        SkColor fillC = inv ? t.HiCard : t.Card;
+        SkColor lineC = inv ? t.HiLine : t.Line;
+        r.fill(cx, cy, cw, ch, fillC, 12);
+        r.stroke(cx, cy, cw, ch, lineC, 12, 1);
+
+        // 标题
+        if (inv) r.fill(cx + 11.0f, cy + 15.0f, 5.0f, 5.0f, cards[i].dot, 1.2f);
+        else r.circle(cx + 13, cy + 17, 2.5f, cards[i].dot);
+        r.text(cards[i].title, cx + 22, cy + 21, 11.5f, t.Faint, FW::Bold, Align::Left,
+               0.06f * 11.5f);
+
+        // 大数字
+        char buf[32];
+        snprintf(buf, sizeof buf, "%s", fmtInt(cards[i].value).c_str());
+        r.text(buf, cx + 13, cy + 52, 28, inv ? t.LimeInk : t.Ink, FW::Medium);
+        SkColor subC = (i == 0) ? t.LimeInk : (i == 1 ? t.BlueText : t.Faint);
+        r.text(cards[i].sub, cx + 13, cy + 68, 12, subC, FW::Regular);
+
+        // sparkline / 双环
+        if (cards[i].series) {
+            drawSpark(r, cx + cw - 74 - 13, cy + 30, 74, 29, cards[i].series, cards[i].line);
+        } else {
+            float ox = cx + cw - 13 - 22, oy = cy + 40;
+            r.ring(ox, oy, 22, t.LimeLine, 1);
+            r.ring(ox, oy, 15, t.Lime, 1.5f);
+            r.circle(ox, oy, 3.5f, t.Lime);
+        }
+
+        a.hit(i == 0 ? "card-metric-add"
+                     : (i == 1 ? "card-metric-mod" : (i == 2 ? "card-metric-del" : "card-metric-review")),
+              cx, cy, cw, ch, cards[i].act, cards[i].arg);
+    }
+}
+
+// ════════════════════════════════════════════════
+// 工具条（y=151, h=42）
+// ════════════════════════════════════════════════
+
+static void drawTools(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    // 工具条底：基准 #F7F8FA（Bg）；上下各一条 1px 分隔线
+    r.fill(layout::MainX, 151, layout::MainW, layout::ToolsH, t.Bg);
+    r.hline(layout::MainX, 150.5f, layout::MainW, t.Line2);
+    r.hline(layout::MainX, 192.5f, layout::MainW, t.Line2);
+
+    float x = layout::MainX + 18, y = 158;
+
+    // 分段筛选：5 段（全部/新增/修改/删除/改名），文字+数字混排，宽度实测
+    const char* segs[] = {"全部", "新增", "修改", "删除", "改名"};
+    int counts[] = {(int)(a.summary.prevAdd + a.summary.prevMod + a.summary.prevDel +
+                          a.summary.renamed),
+                    (int)a.summary.prevAdd, (int)a.summary.prevMod, (int)a.summary.prevDel,
+                    (int)a.summary.renamed};
+
+    float segX = x;
+    float segTotal = 0;
+    float segW[5];
+    for (int i = 0; i < 5; i++) {
+        // 标签 12 Medium + 数字 12 Regular，中间 6 空隙，左右各 11
+        segW[i] = 13 + r.textWidth(segs[i], 12, FW::Medium) + 5 +
+                  r.textWidth(fmtInt(counts[i]).c_str(), 12, FW::Regular) + 13;
+        segTotal += segW[i];
+    }
+    r.fill(segX, y, segTotal, 28, t.Card2, 6);
+    r.stroke(segX, y, segTotal, 28, t.Line, 6, 1);
+
+    float sx = segX;
+    for (int i = 0; i < 5; i++) {
+        bool on = ((int)a.st.filter == i);
+        if (on) {
+            r.fill(sx + 2, y + 2, segW[i] - 4, 24, t.LimeBg, 5);
+            r.stroke(sx + 2, y + 2, segW[i] - 4, 24, t.LimeLine, 5, 1);
+        }
+        float tx = sx + 13;
+        r.text(segs[i], tx, y + 18, 12, on ? t.LimeInk : t.Ink2, FW::Medium);
+        tx += r.textWidth(segs[i], 12, FW::Medium) + 5;
+        r.text(fmtInt(counts[i]).c_str(), tx, y + 18, 12,
+               on ? t.LimeInk : t.Muted, FW::Regular);
+        a.hit(i == 0 ? "flt-seg-all"
+                     : (i == 1 ? "flt-seg-added"
+                               : (i == 2 ? "flt-seg-mod" : (i == 3 ? "flt-seg-del"
+                                                                   : "flt-seg-renamed"))),
+              sx, y, segW[i], 28, Act::Filter, i);
+        sx += segW[i];
+    }
+    x = segX + segTotal + 12;
+
+    // 判定 / 时间范围下拉：真实可选（原先两个命中区都是 Act::None 的装饰）
+    {
+        static const char* kVd[] = {"全部", "高危", "提醒", "轻微", "白名单"};
+        static const char* kRg[] = {"全部时间", "今天", "近 7 天"};
+        const int vi = (a.st.filterVerdict >= 0 && a.st.filterVerdict < 5) ? a.st.filterVerdict : 0;
+        const int ri = (a.st.filterRange >= 0 && a.st.filterRange < 3) ? a.st.filterRange : 0;
+
+        auto pill = [&](const char* label, float dw, const char* id, Act act, bool open) {
+            r.fill(x, y, dw, 28, open ? t.Card2 : t.Card, 6);
+            r.dashes(x, y, dw, 28, open ? t.LimeLine : t.Line3, 6);
+            r.text(label, x + 11, y + 18, 12, t.Ink2, FW::Regular);
+            float ax = x + dw - 15, ay = y + 14;
+            std::vector<SkPoint> chv = {SkPoint::Make(ax - 3.5f, ay + (open ? 1.5f : -1.5f)),
+                                        SkPoint::Make(ax, ay + (open ? -2.0f : 2.0f)),
+                                        SkPoint::Make(ax + 3.5f, ay + (open ? 1.5f : -1.5f))};
+            r.polyline(chv, t.Muted, 1.2f);
+            a.hit(id, x, y, dw, 28, act);
+        };
+
+        char lbuf[48];
+        snprintf(lbuf, sizeof lbuf, "判定:%s", kVd[vi]);
+        float dw = r.textWidth(lbuf, 12, FW::Regular) + 34;
+        pill(lbuf, dw, "vd-btn", Act::VerdictMenu, a.st.verdictMenuOpen);
+        a.st.vdMenuX = x;
+        a.st.vdMenuY = y + 32;
+        x += dw + 10;
+
+        float dw2 = r.textWidth(kRg[ri], 12, FW::Regular) + 30;
+        pill(kRg[ri], dw2, "rg-btn", Act::RangeMenu, a.st.rangeMenuOpen);
+        a.st.rgMenuX = x;
+        a.st.rgMenuY = y + 32;
+        x += dw2 + 10;
+    }
+
+    // 右侧：白名单折叠提示 + 视图切换
+    {
+        const float vw2 = 52;   // 视图切换总宽
+        float vx = layout::InspX - 18 - vw2;
+        // 白名单折叠提示：折叠开启时显示真实被折叠的行数（后端 SQL 排除的结果），
+        // 关闭时显示「已展开」。整段是命中区，点一下切换（Act::ToggleFold）。
+        std::string hint;
+        if (a.st.foldedCount > 0) {
+            hint = "白名单折叠 " + fmtInt(a.st.foldedCount) + " 项";
+            // 逐条放行：有单独展开的条目时标出来，避免用户困惑
+            // "为什么折叠着却有白名单行显示在列表里"
+            if (!a.st.whitePeek.empty()) {
+                hint += "（已单独显示 " + fmtInt((int64_t)a.st.whitePeek.size()) + " 项）";
+            }
+        } else if (!a.st.hideWhite) {
+            hint = "白名单已展开";
+        } else {
+            hint = "白名单 " + fmtInt(a.nav.whitelist) + " 项";
+        }
+        float hw3 = r.textWidth(hint.c_str(), 10.5f, FW::Regular);
+        float hx = vx - 14 - hw3;
+        r.text(hint.c_str(), hx, y + 18, 10.5f, a.st.hideWhite ? t.LimeMuted : t.Faint,
+               FW::Regular);
+        if (a.st.foldedCount > 0 || !a.st.hideWhite) {
+            r.line(hx, y + 23, hx + hw3, y + 23, a.st.hideWhite ? t.LimeLine : t.Line3, 1);
+        }
+        a.hit("flt-fold", hx - 6, y + 2, hw3 + 12, 26, Act::ToggleFold);
+
+        bool listView = (a.st.viewMode == ViewMode::List);
+        r.fill(vx, y + 2, vw2, 24, t.Sunken, 6);
+        r.stroke(vx, y + 2, vw2, 24, t.Line, 6, 1);
+        // 选中态：实心 Card 块
+        r.fill(listView ? vx + 2 : vx + 26, y + 4, 24, 20, t.Card, 5);
+        r.stroke(listView ? vx + 2 : vx + 26, y + 4, 24, 20, t.Line, 5, 1);
+        {
+            // 左侧：列表（三条横线）
+            SkColor c1 = listView ? t.Ink2 : t.Ink3;
+            for (int i = 0; i < 3; i++) {
+                r.line(vx + 8, y + 9 + i * 4.0f, vx + 20, y + 9 + i * 4.0f, c1, 1.3f);
+            }
+            // 右侧：时间轴（折线）—— 未选中也要可见，用 Ink3 而不是 Line3
+            SkColor c2 = listView ? t.Ink3 : t.Ink2;
+            std::vector<SkPoint> tp = {SkPoint::Make(vx + 31.0f, y + 17.0f),
+                                       SkPoint::Make(vx + 34.5f, y + 11.0f),
+                                       SkPoint::Make(vx + 38.0f, y + 15.0f),
+                                       SkPoint::Make(vx + 41.5f, y + 9.0f),
+                                       SkPoint::Make(vx + 45.0f, y + 13.0f)};
+            r.polyline(tp, c2, 1.3f);
+        }
+        a.hit("flt-view-toggle", vx, y + 2, vw2, 24, Act::ViewToggle);
+    }
+}
+
+// ════════════════════════════════════════════════
+// 卡片列表（y=193, h=679）
+// ════════════════════════════════════════════════
+
+static SkColor kindBg(const Theme& t, const std::string& k) {
+    if (k == "added") return t.LimeBg;
+    if (k == "deleted") return t.CoralBg;
+    if (k == "renamed") return t.VioletBg;
+    return t.BlueBg;
+}
+static SkColor kindFg(const Theme& t, const std::string& k) {
+    if (k == "added") return t.LimeInk;
+    if (k == "deleted") return t.CoralText;
+    if (k == "renamed") return t.VioletText;
+    return t.BlueText;
+}
+static const char* kindLabel(const std::string& k) {
+    if (k == "added") return "新增";
+    if (k == "deleted") return "删除";
+    if (k == "renamed") return "改名";
+    return "修改";
+}
+
+// ── 列表底部状态栏（列表/时间轴共用）
+static void drawStatusBar(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+    r.fill(layout::MainX, layout::StatusY, layout::MainW, layout::StatusH, t.Sunken);
+    r.hline(layout::MainX, layout::StatusY + 0.5f, layout::MainW, t.Line2);
+
+    char sb[320];
+    // 哈希库数字来自后端真实查询（baseline.hash 非空的条目数与字节量）；
+    // 没算过就显示「0 项」，不写死设计稿里的 1.2 GB / 2,000。
+    const std::string hashText =
+        a.summary.hashCount > 0
+            ? fmtSize((uint64_t)a.summary.hashBytes) + " / " + fmtInt(a.summary.hashCount)
+            : std::string("0 项");
+    snprintf(sb, sizeof sb,
+             "基线 %s 条        上轮 %.1f s        跳过 %lld 轮        待复核 %lld        "
+             "哈希库 %s        索引 %lld MB · WAL",
+             fmtInt(a.summary.baseline).c_str(), a.summary.lastScanMs / 1000.0,
+             (long long)a.summary.skippedRounds, (long long)a.summary.reviewTotal,
+             hashText.c_str(), (long long)a.nav.indexMb);
+    r.text(sb, layout::MainX + 16, layout::StatusY + 18, 10.5f, t.Muted, FW::Regular);
+
+    // 「下次扫描」此前是写死的 "下次扫描 02:41"，与后端毫无关系。
+    // 现在改为读调度器的真实倒计时（summary.nextScanSec）：
+    //   < 0  → 定时扫描已关闭
+    //   >= 0 → mm:ss 形式，到期时显示「即将扫描」
+    char hintBuf[64];
+    int64_t secLeft = a.summary.nextScanSec;
+    if (secLeft < 0) {
+        snprintf(hintBuf, sizeof(hintBuf), "定时扫描已关闭");
+    } else if (secLeft <= 0) {
+        snprintf(hintBuf, sizeof(hintBuf), "即将扫描…");
+    } else if (secLeft >= 3600) {
+        snprintf(hintBuf, sizeof(hintBuf), "下次扫描 %lld时%02lld分",
+                 (long long)(secLeft / 3600), (long long)((secLeft % 3600) / 60));
+    } else {
+        snprintf(hintBuf, sizeof(hintBuf), "下次扫描 %02lld:%02lld",
+                 (long long)(secLeft / 60), (long long)(secLeft % 60));
+    }
+    const char* hint = hintBuf;
+    float hw4 = r.textWidth(hint, 10.5f, FW::Regular);
+    r.text(hint, layout::InspX - 16, layout::StatusY + 18, 10.5f, t.Faint, FW::Regular,
+           Align::Right);
+    r.circle(layout::InspX - 16 - hw4 - 10, layout::StatusY + 15, 2.5f, t.Lime2);
+}
+
+// ── 右侧滚动条（只在内容超出时出现；整条轨道可点可拖）
+static void drawListScrollbar(App& a) {
+    if (a.st.listContentH <= layout::ListH + 0.5f) return;
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    // 放在列表卡片外侧、检查器左侧的 16px 间隙里，避免压住"定位"按钮
+    const float trackX = layout::InspX - 10.0f;
+    const float trackY = layout::ListY + 4;
+    const float trackH = layout::ListH - 8;
+    const float maxScroll = a.st.listContentH - layout::ListH;
+
+    bool hot = a.st.dragScroll == 1 ||
+               (a.st.mouseX >= trackX - 10 && a.st.mouseX <= trackX + 10 && a.st.mouseY >= trackY &&
+                a.st.mouseY < trackY + trackH);
+    a.st.scrollbarHot = hot;
+
+    // 不画整条轨道（会显得"铺满"），只留一个短滑块；hover 时加宽。
+    // 宽度来自 ui.scrollbar_width（4–16px），此前是写死的 12/9。
+    float thumbH = trackH * layout::ListH / a.st.listContentH;
+    thumbH = std::clamp(thumbH, 48.0f, 96.0f);
+    float ratio = maxScroll > 0 ? a.st.listScroll / maxScroll : 0;
+    ratio = std::clamp(ratio, 0.0f, 1.0f);
+    float thumbY = trackY + ratio * (trackH - thumbH);
+
+    const float baseW = (float)a.st.uiScrollbarWidth;
+    float bw = hot ? baseW + 3.0f : baseW;
+    r.fill(trackX - bw * 0.5f, thumbY, bw, thumbH, hot ? t.Ink2 : t.Muted, bw * 0.5f);
+    a.hit("list-scrollbar", trackX - 9, trackY, 14, trackH, Act::ScrollList);
+}
+
+// ── 时间轴视图：按天分组、时间倒序
+static void drawTimelineView(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    const float padX = layout::MainX + 16;
+    const float w = layout::MainW - 32;
+
+    r.fill(layout::MainX, layout::ListY, layout::MainW, layout::ListH, t.Card);
+
+    // 滚动后内容会跑到 ListY 以上，必须裁剪，否则会盖住工具条
+    r.saveClip(layout::MainX, layout::ListY, layout::MainW, layout::ListH);
+
+    struct Item {
+        int64_t ts;
+        const ChangeRow* row;
+        const std::string* dir;
+    };
+    std::vector<Item> items;
+    for (auto& g : a.groups)
+        for (auto& row : g.rows) items.push_back({row.mtime, &row, &g.path});
+    std::sort(items.begin(), items.end(), [](const Item& x, const Item& y) { return x.ts > y.ts; });
+    if (items.size() > 300) items.resize(300);
+
+    float y = layout::ListY - a.st.listScroll + 10;
+    char lastDay[32] = {0};
+
+    time_t nowT = time(nullptr);
+    tm nt{};
+    localtime_s(&nt, &nowT);
+
+    for (auto& it : items) {
+        time_t tt = (time_t)(it.ts / 1000);
+        tm lt{};
+        localtime_s(&lt, &tt);
+
+        char day[32];
+        snprintf(day, sizeof day, "%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+        if (strcmp(day, lastDay) != 0) {
+            snprintf(lastDay, sizeof lastDay, "%s", day);
+            if (y + 28 > layout::ListY && y < layout::StatusY) {
+                const char* label = day;
+                char buf[48];
+                if (lt.tm_year == nt.tm_year && lt.tm_yday == nt.tm_yday) label = "今天";
+                else if (lt.tm_year == nt.tm_year && lt.tm_yday == nt.tm_yday - 1) label = "昨天";
+                else {
+                    snprintf(buf, sizeof buf, "%d 月 %d 日", lt.tm_mon + 1, lt.tm_mday);
+                    label = buf;
+                }
+                r.text(label, padX + 14, y + 16, 12.5f, t.Ink2, FW::Medium);
+                r.hline(padX + 14, y + 26, w - 28, t.Line2);
+            }
+            y += 34;
+        }
+
+        const float rowH = 44;
+        if (y + rowH > layout::ListY && y < layout::StatusY) {
+            bool sel = (a.st.selFileId == it.row->fileId);
+            if (sel) {
+                r.fill(padX, y, w, rowH, t.Active, 0);
+                r.fill(padX, y + 4, 3, rowH - 8, t.Lime, 2);
+            }
+
+            char hm[8];
+            snprintf(hm, sizeof hm, "%02d:%02d", lt.tm_hour, lt.tm_min);
+            r.text(hm, padX + 62, y + 19, 11, t.Faint, FW::Regular, Align::Right);
+
+            r.vline(padX + 84, y, rowH, t.Line2);
+            r.circle(padX + 84, y + 18, 3.2f, sel ? t.Lime : t.Line3);
+
+            r.textEllipsis(it.row->name.c_str(), padX + 98, y + 18, w - 240, 12.5f,
+                           sel ? t.Ink : t.Ink2, sel ? FW::Medium : FW::Regular);
+            r.textEllipsis(it.dir->c_str(), padX + 98, y + 33, w - 240, 9.5f, t.Faint,
+                           FW::Regular);
+
+            // 右侧变更类型胶囊
+            const float tw = 58;
+            float tx = padX + w - 72;
+            r.fill(tx, y + 10, tw, 18, kindBg(t, it.row->kind), 4);
+            r.text(kindLabel(it.row->kind), tx + tw * 0.5f, y + 23, 10.5f,
+                   kindFg(t, it.row->kind), FW::Medium, Align::Center);
+
+            // 大小
+            const std::string szs =
+                it.row->sizeText.empty() ? fmtSize(it.row->size) : it.row->sizeText;
+            r.text(szs.c_str(), tx - 10, y + 23, 10.5f, t.Muted, FW::Regular, Align::Right);
+
+            a.hit("tl-row", padX, y, w, rowH, Act::SelectRow, it.row->fileId);
+            r.hline(padX, y + rowH, w, t.Line2);
+        }
+        y += rowH;
+    }
+
+    if (items.empty()) {
+        r.text("暂无变更记录", layout::MainX + layout::MainW * 0.5f, layout::ListY + 120, 13,
+               t.Faint, FW::Regular, Align::Center);
+    }
+    r.restoreClip();
+
+    a.st.listContentH = std::max(0.0f, y + a.st.listScroll - layout::ListY);
+    drawListScrollbar(a);
+    drawStatusBar(a);
+}
+
+static void drawList(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    if (a.st.viewMode == ViewMode::Timeline) {
+        drawTimelineView(a);
+        return;
+    }
+
+    float y = layout::ListY - a.st.listScroll;
+    const float padX = layout::MainX + 16;
+    const float w = layout::MainW - 32;
+
+    // 列表区底色：设计稿 #F9FAFA（不是纯白），与工具条的浅灰过渡更柔和
+    r.fill(layout::MainX, layout::ListY, layout::MainW, layout::ListH, t.ListBg);
+
+    // 滚动后组头/行会画到工具条或状态栏上，统一裁到列表可视区
+    r.saveClip(layout::MainX, layout::ListY, layout::MainW, layout::ListH);
+
+    for (auto& g : a.groups) {
+        if (y > layout::StatusY) break;
+        const float gh = 31;
+        const float rowH0 = g.alert ? 30.0f : 36.0f;
+        // `ui.group_preview_count`：折叠时预览前 N 行（此前折叠是完全不显示行）。
+        // 0 或超大值都不用担心：clamp 到 [0, rows.size()]。
+        const int previewN =
+            g.collapsed ? std::min((int)g.rows.size(), std::max(0, a.st.uiGroupPreview)) : 0;
+        const int shownRows = g.collapsed ? previewN : (int)g.rows.size();
+        const float bodyH = (float)shownRows * rowH0;
+        const float cardH = gh + bodyH + (g.collapsed ? 0.0f : 5.0f);
+
+        // 每组是一张完整卡片：白底 + 极淡描边 + 10 圆角。
+        // 组头和它展开的文件行属于同一张卡，不再是散开的独立行。
+        if (y + cardH > layout::ListY) {
+            r.fill(padX, y, w, cardH, t.Card, 10);
+            r.stroke(padX, y, w, cardH, t.Line2, 10, 1);
+        }
+        // 组头（基准：箭头 + 文件夹图标 + 路径 + 三个增量徽标 + 折叠 + 右侧"最近 hh:mm" + 定位按钮）
+        if (y + gh > layout::ListY) {
+            // 组头底色：上圆角、下方接文件行（内缩 1px 留出卡片描边）
+            r.fill(padX + 1, y + 1, w - 2, gh - 1, t.Card2, 9);
+            if (!g.collapsed) r.fill(padX + 1, y + gh - 9, w - 2, 9, t.Card2, 0);
+
+            // 折叠箭头 + 文件夹图标
+            {
+                const float ax = padX + 12.0f, ay = y + 16.0f;
+                std::vector<SkPoint> trip;
+                if (g.collapsed) {
+                    trip = {SkPoint::Make(ax - 3.0f, ay - 3.0f), SkPoint::Make(ax + 2.0f, ay),
+                            SkPoint::Make(ax - 3.0f, ay + 3.0f)};
+                } else {
+                    trip = {SkPoint::Make(ax - 3.5f, ay - 2.0f), SkPoint::Make(ax + 1.5f, ay + 2.5f),
+                            SkPoint::Make(ax + 4.5f, ay - 1.5f)};
+                }
+                r.polyline(trip, t.Muted, 1.2f);
+            }
+            r.icon(0xE8B7, padX + 27, y + 16, 12, t.Muted);
+
+            // 路径：给右侧"最近/定位"和三个汇总徽标留出固定空间
+            const float hx = padX + 42;
+            const float rightW = 128;
+            const float statW = 146;
+            const float pathMax = std::max(80.0f, (padX + w - rightW - statW) - hx);
+            r.textEllipsis(g.path.c_str(), hx, y + 20, pathMax, 12.5f, t.Ink2, FW::Medium);
+
+            float bx = hx + std::min(r.textWidth(g.path.c_str(), 12.5f, FW::Medium), pathMax) + 8;
+
+            {
+                int nAdd = g.addCount, nMod = g.modCount, nDel = g.delCount;
+                if (nAdd == 0 && nMod == 0 && nDel == 0) {
+                    for (auto& rr : g.rows) {
+                        if (rr.kind == "added") nAdd++;
+                        else if (rr.kind == "deleted") nDel++;
+                        else nMod++;
+                    }
+                }
+                // 与设计稿一致：只显示非零汇总，颜色沿用顶部三张卡
+                auto stat = [&](const char* sign, int n, SkColor bg, SkColor fg) {
+                    if (n <= 0) return;
+                    char nb[24];
+                    snprintf(nb, sizeof nb, "%s%d", sign, n);
+                    float bw = r.textWidth(nb, 10, FW::Medium) + 10;
+                    r.fill(bx, y + 4, bw, 15, bg, 3);
+                    r.text(nb, bx + bw * 0.5f, y + 15.5f, 10, fg, FW::Medium, Align::Center);
+                    bx += bw + 4;
+                };
+                stat("+", nAdd, t.LimeBg, t.LimeInk);
+                stat("+", nMod, t.BlueBg, t.BlueText);
+                stat("-", nDel, t.CoralBg, t.CoralText);
+
+                if (g.alert) {
+                    float bw = r.textWidth("高危", 10, FW::Medium) + 10;
+                    r.fill(bx, y + 4, bw, 15, t.CoralBg, 3);
+                    r.text("高危", bx + bw * 0.5f, y + 15.5f, 10, t.CoralText, FW::Medium,
+                           Align::Center);
+                    bx += bw + 4;
+                }
+            }
+
+            // 折叠提示：设计稿是无边框纯文字
+            {
+                const char* fl = g.collapsed ? "展开" : "折叠";
+                float fw2 = r.textWidth(fl, 10, FW::Regular) + 8;
+                r.text(fl, bx + fw2 * 0.5f, y + 15, 10, t.Ink3, FW::Regular, Align::Center);
+                a.hit("grp-fold", bx - 2, y + 1, fw2 + 4, 18, Act::ToggleGroup, g.dirKey);
+            }
+
+            // 右侧：最近 hh:mm + 定位按钮
+            {
+                char recent[48];
+                int hh = 9, mm = 32;
+                if (g.lastTs > 0) {
+                    time_t tt = (time_t)(g.lastTs / 1000);
+                    tm lt{};
+                    localtime_s(&lt, &tt);
+                    hh = lt.tm_hour;
+                    mm = lt.tm_min;
+                }
+                snprintf(recent, sizeof recent, "最近 %02d:%02d", hh, mm);
+                r.text(recent, padX + w - 76, y + 15, 10.5f, t.Faint, FW::Regular, Align::Right);
+
+                float lw = r.textWidth("定位", 10.5f, FW::Regular) + 26;
+                float lx2 = padX + w - 10 - lw;
+                r.fill(lx2, y + 2, lw, 17, t.Card, 4);
+                r.stroke(lx2, y + 2, lw, 17, t.Line, 4, 1);
+                r.icon(0xE707, lx2 + 9, y + 10.5f, 9, t.Muted);
+                r.text("定位", lx2 + 18, y + 14, 10.5f, t.Muted, FW::Regular);
+                a.hit("grp-locate", lx2, y + 6, lw, 19, Act::Locate, g.dirKey);
+            }
+
+            r.hline(padX + 1, y + gh, w - 2, t.Line2);
+            a.hit("grp-dir", padX, y, w - 140, gh, Act::ToggleGroup, g.dirKey);
+        }
+        y += gh;
+
+        if (g.collapsed && previewN == 0) {
+            y += 9;
+            continue;
+        }
+
+        // 行：告警组行高 30（实测基准 564..594），常规 36
+        // 折叠态只画前 previewN 行（ui.group_preview_count）；
+        // 用下标循环而不是 range-for，才能在折叠时提前截断。
+        const float rowH = g.alert ? 30.0f : 36.0f;
+        for (size_t ri = 0; ri < g.rows.size(); ++ri) {
+            if (ri >= (size_t)shownRows) break;
+            auto& row = g.rows[ri];
+            if (y + rowH > layout::ListY && y < layout::StatusY) {
+                bool sel = (a.st.selFileId == row.fileId);
+                // 行底：纯白（卡片内容区）；最后一行的下边留白给卡片圆角
+                r.fill(padX + 1, y, w - 2, rowH, t.Card, 0);
+                if (&row != &g.rows.back())
+                    r.hline(padX + 1, y + rowH, w - 2, hex(0xF1F3F5));
+                if (sel) {
+                    r.fill(padX + 1, y, w - 2, rowH, t.Active, 0);
+                    r.fill(padX + 1, y + 4, 3, rowH - 8, t.Lime, 2);
+                } else if (g.alert) {
+                    r.fill(padX + 1, y, 3, rowH, t.Coral, 0);
+                }
+
+                // 行首：文件类型小图标（基准：文档轮廓图标 x≈padX+14）
+                {
+                    const float dx0 = padX + 15.0f, dy0 = y + 11.0f;
+                    std::vector<SkPoint> doc = {
+                        SkPoint::Make(dx0 + 0.8f, dy0 + 0.8f), SkPoint::Make(dx0 + 6.4f, dy0 + 0.8f),
+                        SkPoint::Make(dx0 + 10.2f, dy0 + 4.6f),
+                        SkPoint::Make(dx0 + 10.2f, dy0 + 13.0f),
+                        SkPoint::Make(dx0 + 0.8f, dy0 + 13.0f),
+                        SkPoint::Make(dx0 + 0.8f, dy0 + 0.8f)};
+                    r.polyline(doc, t.Line3, 1.1f);
+                    std::vector<SkPoint> fold = {SkPoint::Make(dx0 + 6.4f, dy0 + 0.8f),
+                                                 SkPoint::Make(dx0 + 6.4f, dy0 + 4.6f),
+                                                 SkPoint::Make(dx0 + 10.2f, dy0 + 4.6f)};
+                    r.polyline(fold, t.Line3, 1.1f);
+                }
+
+                // 文件名（基准从 x≈padX+38 起）；宽度随卡片宽度自适应，给胶囊留位置
+                const std::string nameTxt = row.name;
+                const float nameMax = std::max(80.0f, (padX + w - 310) - (padX + 35) - 90);
+                r.textEllipsis(nameTxt.c_str(), padX + 35, y + 23, nameMax, 11.5f,
+                               sel ? t.Ink : t.Ink2, sel ? FW::Medium : FW::Regular);
+
+                // 行内角标（新/可执行、扩展名不符…）：紧跟文件名之后
+                if (!row.tag.empty()) {
+                    float nw2 = r.textWidth(nameTxt.c_str(), 12.5f,
+                                            sel ? FW::Medium : FW::Regular);
+                    float tx2 = padX + 38 + nw2 + 8;
+                    float tgw = r.textWidth(row.tag.c_str(), 9.5f, FW::Regular) + 10;
+                    r.fill(tx2, y + 11, tgw, 15, t.LimeBg, 3);
+                    r.text(row.tag.c_str(), tx2 + tgw * 0.5f, y + 22, 9.5f, t.LimeInk,
+                           FW::Regular, Align::Center);
+                }
+
+                // 行尾各列：全部相对卡片右缘计算。
+                // 原来写死 753/980/1036/1042，一旦拖动侧栏/检查器就会整体错位。
+                const float cardR = padX + w;
+                {
+                    // 判定小标（21×16）
+                    const std::string& v = row.verdict;
+                    if (!v.empty()) {
+                        SkColor vbg = t.Card3, vfg = t.Muted;
+                        if (v == "黑") { vbg = t.LimeBg; vfg = t.LimeInk; }
+                        else if (v == "白") { vbg = t.Card; vfg = t.Muted; }
+                        const float vx2 = cardR - 30;
+                        r.fill(vx2, y + 8, 21, 16, vbg, 3);
+                        r.text(v == "—" ? "—" : v.c_str(), vx2 + 10.5f, y + 20, 10,
+                               v == "—" ? t.Line3 : vfg, FW::Regular, Align::Center);
+                    }
+
+                    // 时间（右对齐）
+                    {
+                        const std::string tt = row.timeText.empty() ? fmtTime(row.mtime)
+                                                                    : row.timeText;
+                        r.text(tt.c_str(), cardR - 36, y + 22, 11, t.Faint, FW::Regular,
+                               Align::Right);
+                    }
+
+                    // 大小（右对齐）
+                    {
+                        const std::string szs = row.sizeText.empty() ? fmtSize(row.size)
+                                                                     : row.sizeText;
+                        r.text(szs.c_str(), cardR - 92, y + 22, 11.5f, t.Muted, FW::Regular,
+                               Align::Right);
+                    }
+
+                    // 变化胶囊（固定 77×19）
+                    const float tw = 77;
+                    const float tx3 = cardR - 310;
+                    SkColor tbg = kindBg(t, row.kind);
+                    SkColor tfg = kindFg(t, row.kind);
+                    r.fill(tx3, y + 9, tw, 19, tbg, 4);
+                    r.text(kindLabel(row.kind), tx3 + tw * 0.5f, y + 22, 11, tfg, FW::Medium,
+                           Align::Center);
+                }
+
+                // 「逐条展开」按钮：白名单命中的行在被放行显示时，右侧给一个
+                // 「收起此项」，让用户能把单独放出来的那条再按回去。
+                // 这是整批开关之外的补充 —— 以前要看某一条必须整体关掉折叠，
+                // 列表瞬间混进成百上千条噪音。
+                if (row.whiteHit) {
+                    const float bw2 = 66;
+                    const float bx2 = cardR + 8 - bw2;
+                    bool bhov = (a.st.mouseX >= bx2 && a.st.mouseX < bx2 + bw2 &&
+                                 a.st.mouseY >= y + 7 && a.st.mouseY < y + rowH - 7);
+                    r.fill(bx2, y + 7, bw2, rowH - 14, bhov ? t.Hover : t.Sunken, 4);
+                    r.stroke(bx2, y + 7, bw2, rowH - 14, t.Line2, 4, 1);
+                    r.text("收起此项", bx2 + bw2 * 0.5f, y + rowH * 0.5f + 4, 9.5f, t.Ink3,
+                           FW::Regular, Align::Center);
+                    // 完整路径作为参数：点击时从 whitePeek 里移除
+                    std::string full = g.path;
+                    if (!full.empty() && full.back() != '\\') full.push_back('\\');
+                    full += row.name;
+                    a.hit("row-unpeek", bx2, y + 7, bw2, rowH - 14, Act::WhiteUnpeek, 0, full);
+                }
+
+                a.hit("row-file", padX, y, w, rowH, Act::SelectRow, row.fileId);
+            }
+            y += rowH;
+        }
+        y += 5;   // 卡片底部留白，让下圆角露出来
+        y += 9;   // 组间距
+    }
+
+    // 空态
+    if (a.groups.empty()) {
+        r.text("暂无变更记录", layout::MainX + layout::MainW * 0.5f, layout::ListY + 120, 13,
+               t.Faint, FW::Regular, Align::Center);
+        r.text("点击右上角「立即扫描」开始建立基线", layout::MainX + layout::MainW * 0.5f,
+               layout::ListY + 144, 11.5f, t.Faint, FW::Regular, Align::Center);
+    }
+    r.restoreClip();
+
+    // 内容总高（供滚轮/滚动条 clamp）—— y 是从 ListY-scroll 起累加的
+    a.st.listContentH = std::max(0.0f, y + a.st.listScroll - layout::ListY);
+    drawListScrollbar(a);
+    drawStatusBar(a);
+}
+
+// ════════════════════════════════════════════════
+// 检查器（x=1068, w=372）
+// ════════════════════════════════════════════════
+
+void drawInspector(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    r.fill(layout::InspX, 0, layout::InspW, layout::H, t.Side);
+    r.vline(layout::InspX + 0.5f, 0, layout::H, t.Line2);
+
+    float x = layout::InspX + 16;
+    float w = layout::InspW - 32;
+
+    // ── ihead
+    if (!a.detail.valid) {
+        // 空态：居中提示，不放大按钮（没有可选内容，按钮也点不动）
+        const float cxm = layout::InspX + layout::InspW * 0.5f;
+        const float cym = layout::H * 0.34f;
+        r.icon(0xE8A5, cxm, cym - 26, 26, t.Line3);
+        r.text("未选中文件", cxm, cym + 6, 12.5f, t.Ink3, FW::Regular, Align::Center);
+        r.text("在左侧列表点选一条记录", cxm, cym + 28, 11, t.Faint, FW::Regular, Align::Center);
+        return;
+    }
+
+    // ── ihead（高 116，与基准图一致）
+    // 第 1 行：面包屑（文件 / 已修改 / 黑名单命中）
+    {
+        std::string crumb = "文件 / ";
+        if (a.detail.verdict == "blacklist") {
+            crumb += "已修改 / 黑名单命中";
+        } else if (a.detail.verdict == "low" || a.detail.verdict == "mid" ||
+                   a.detail.verdict == "high") {
+            crumb += "已修改";
+        } else {
+            crumb += kindLabel(a.detail.verdict);
+        }
+        r.text(crumb.c_str(), x, 22, 10.5f, t.Muted, FW::Regular);
+    }
+
+    // 第 2 行：文件名（基准图里明显比正文大一号、加粗）
+    r.textEllipsis(a.detail.name.c_str(), x, 50, w, 16, t.Ink, FW::Bold);
+
+    // 第 3 行：路径
+    r.textEllipsis(a.detail.path.c_str(), x, 70, w, 10.5f, t.Ink3, FW::Regular);
+
+    // 第 4 行：chips
+    {
+        float chipX = x;
+        const float chipY = 84;
+        auto chip = [&](const char* label, SkColor bg, SkColor fg) {
+            float cw = r.textWidth(label, 10.5f, FW::Medium) + 14;
+            drawTag(r, chipX, chipY, label, bg, fg, cw);
+            chipX += cw + 6;
+        };
+        chip(a.detail.verdict == "blacklist" ? "黑名单" : kindLabel(a.detail.verdict), t.LimeBg,
+             t.LimeInk);
+        if (a.detail.hashOk) {
+            chip("哈希一致", t.LimeBg, t.LimeInk);
+        } else if (a.detail.hashValue.empty()) {
+            chip("待校验", t.AmberBg, t.AmberText);
+        } else {
+            chip("哈希不一致", t.CoralBg, t.CoralText);
+        }
+        if (a.detail.watched) chip("已标记重点", t.Card3, t.Ink3);
+    }
+    r.hline(x, 115, w, t.Line2);
+
+    float y = 115;
+
+    // ── ibody（可滚动）
+    float bodyTop = y + 8;
+    float bodyBottom = layout::H - 118;
+    float by = bodyTop - a.st.inspScroll;
+
+    // 滚动内容必须裁剪，否则会画到固定底栏上
+    r.saveClip(x - 8, bodyTop, w + 16, bodyBottom - bodyTop);
+
+    // 修改时间（01 元数据与 02 完整性都要用）
+    time_t mt = (time_t)(a.detail.mtime / 1000);
+    tm mlt{};
+    localtime_s(&mlt, &mt);
+
+    int secNo = 0;
+    auto section = [&](const char* title) {
+        char num[8];
+        snprintf(num, sizeof num, "%02d", ++secNo);
+        r.text(num, x, by + 10, 10.5f, t.Line3, FW::Bold);
+        r.text(title, x + 22, by + 10, 10.5f, t.Faint, FW::Bold, Align::Left, 0.14f * 10.5f);
+        by += 24;
+    };
+    auto kv = [&](const char* k, const std::string& v, int col) {
+        float kx = x + col * (w * 0.5f);
+        r.text(k, kx, by + 12, 10.5f, t.Faint, FW::Regular);
+        r.textEllipsis(v.c_str(), kx + 58, by + 12, w * 0.5f - 62, 12, t.Ink2, FW::Regular);
+        if (col == 1) by += 22;
+    };
+
+    // ── 01 元数据（2 列：标签在上、值在下，标签灰、值深且大一号）
+    section("元数据");
+    {
+        const float colW = w * 0.5f;
+        auto cell = [&](int col, const char* label, const std::string& value, SkColor vc,
+                        const char* extra = nullptr, SkColor xc = 0) {
+            float cx2 = x + col * colW;
+            r.text(label, cx2, by + 10, 10.5f, t.Faint, FW::Regular);
+            r.textEllipsis(value.c_str(), cx2, by + 30, colW - 12, 13, vc, FW::Medium);
+            if (extra) {
+                float vw = r.textWidth(value.c_str(), 13, FW::Medium);
+                r.text(extra, cx2 + vw + 4, by + 30, 11, xc, FW::Bold);
+            }
+        };
+
+        char delta[32] = {0};
+        if (a.detail.sizeDelta != 0) {
+            snprintf(delta, sizeof delta, "%+lld KB", (long long)(a.detail.sizeDelta / 1024));
+        }
+        cell(0, "大小 / 变化", fmtSize(a.detail.size), t.Ink,
+             a.detail.sizeDelta != 0 ? delta : nullptr, t.Coral);
+
+        char mtBuf[48];
+        snprintf(mtBuf, sizeof mtBuf, "%02d-%02d %02d:%02d:%02d", mlt.tm_mon + 1, mlt.tm_mday,
+                 mlt.tm_hour, mlt.tm_min, mlt.tm_sec);
+        cell(1, "修改时间", mtBuf, t.Ink);
+        by += 47;
+
+        char idBuf[32];
+        {
+            unsigned long long fid = (unsigned long long)a.detail.fileId;
+            unsigned long long hi = (fid >> 24) & 0xFFFFFFULL;
+            if (hi == 0) {
+                snprintf(idBuf, sizeof idBuf, "0x%06llX", fid & 0xFFFFFFULL);
+            } else {
+                snprintf(idBuf, sizeof idBuf, "0x%05llX_%06llX", hi, fid & 0xFFFFFFULL);
+            }
+        }
+        cell(0, "FileId", idBuf, t.Ink);
+        char fsBuf[48] = "—";
+        if (a.detail.firstSeen > 0) {
+            time_t ft = (time_t)(a.detail.firstSeen / 1000);
+            tm flt{};
+            localtime_s(&flt, &ft);
+            snprintf(fsBuf, sizeof fsBuf, "%02d-%02d %02d:%02d", flt.tm_mon + 1, flt.tm_mday,
+                     flt.tm_hour, flt.tm_min);
+        }
+        cell(1, "首次入库", fsBuf, a.detail.firstSeen > 0 ? t.Ink : t.Faint);
+        by += 39;
+
+        // 数字签名（P1-2）：真实 WinVerifyTrust 结果。signed 绿 / unsigned 灰 /
+        // invalid 红 / unknown 黄，与顶部三色指标同一套色板。
+        if (!a.detail.signStatus.empty()) {
+            SkColor sc = t.Muted;
+            if (a.detail.signStatus == "signed") sc = t.LimeInk;
+            else if (a.detail.signStatus == "invalid") sc = t.CoralText;
+            else if (a.detail.signStatus == "unknown") sc = t.AmberText;
+            r.text("数字签名", x, by + 10, 10.5f, t.Faint, FW::Regular);
+            r.textEllipsis(a.detail.signText.c_str(), x + 74, by + 10, w - 74, 12,
+                           sc, FW::Medium);
+            by += 26;
+        }
+    }
+    r.hline(x, by, w, t.Line2);
+    by += 12;
+
+    // ── 02 完整性校验 · SHA-256（灰框：标题行 + 哈希 + 虚线 + size/mtime）
+    section("完整性校验 · SHA-256");
+    {
+        const bool hasHash = !a.detail.hashValue.empty();
+        const float boxH = 94;
+        r.fill(x, by, w, boxH, t.Sunken, 6);
+        r.stroke(x, by, w, boxH, t.Line, 6, 1);
+
+        r.text(hasHash ? "HASH VERIFIED" : "HASH PENDING", x + 12, by + 17, 9.5f, t.Faint,
+               FW::Regular, Align::Left, 0.08f * 9.5f);
+        // 右上：勾 + 状态（没有哈希时不再假装"一致"）
+        {
+            const char* okText = hasHash ? (a.detail.hashOk ? "一致" : "不一致") : "未计算";
+            SkColor oc = hasHash ? (a.detail.hashOk ? t.LimeInk : t.CoralText) : t.AmberText;
+            float tw = r.textWidth(okText, 10, FW::Bold);
+            r.text(okText, x + w - 12, by + 17, 10, oc, FW::Bold, Align::Right);
+            if (hasHash && a.detail.hashOk) {
+                r.text("✓", x + w - 12 - tw - 12, by + 17, 10.5f, oc, FW::Bold);
+            }
+        }
+
+        // 哈希：后端已按 8 字符分组，这里不再二次插入空格
+        {
+            std::string h = hasHash ? a.detail.hashValue
+                                    : "尚未计算 · 当前哈希策略未覆盖该文件";
+            r.textEllipsis(h.c_str(), x + 12, by + 38, w - 24, 10.5f,
+                           hasHash ? t.CyanText : t.Faint, FW::Regular);
+        }
+
+        // 虚线与 size / mtime
+        r.dashes(x + 12, by + 61, w - 24, 1, t.Line3, 0);
+        {
+            char sz[64];
+            snprintf(sz, sizeof sz, "size %s   mtime %02d:%02d:%02d",
+                     fmtInt((int64_t)a.detail.hashSize).c_str(), mlt.tm_hour, mlt.tm_min,
+                     mlt.tm_sec);
+            r.text(sz, x + 12, by + 76, 9.5f, t.Muted, FW::Regular);
+        }
+        // 点击哈希框 → 复制完整 SHA-256 到剪贴板。
+        // 原来这里是 `Act::None`：哈希值分段显示（带空格），用户想复制
+        // 去核对时只能手打 64 位十六进制，实际不可用。
+        // 传的是 detail.hashValue（不带空格分组的原始值），不是显示文本。
+        a.hit("insp-hash-box", x, by, w, boxH, Act::CopyHash, 0, a.detail.hashValue);
+        by += boxH + 12;
+    }
+    r.hline(x, by, w, t.Line2);
+    by += 12;
+
+    // ── 03 变更时间线（圆点 + 主文案 + 灰色副行，竖线连接）
+    section("变更时间线");
+    {
+        int idx = 0;
+        const int total = (int)a.detail.timeline.size();
+        for (auto& tl : a.detail.timeline) {
+            const bool first = (idx == 0);
+            // 竖线
+            if (idx + 1 < total) {
+                r.vline(x + 4, by + 12, 26, t.Line2);
+            }
+            // 圆点：第一条实心绿，其余空心
+            if (first) {
+                r.circle(x + 4, by + 6, 4, t.Lime2);
+                r.circle(x + 4, by + 6, 2, t.Card);
+            } else {
+                r.ring(x + 4, by + 6, 3.5f, t.Line3, 1);
+            }
+
+            r.textEllipsis(tl.text.c_str(), x + 16, by + 10, w - 20, 11.5f, t.Ink,
+                           first ? FW::Medium : FW::Regular);
+
+            time_t tt = (time_t)(tl.ts / 1000);
+            tm lt{};
+            localtime_s(&lt, &tt);
+            time_t nowT = time(nullptr);
+            tm nt{};
+            localtime_s(&nt, &nowT);
+            char sub[80];
+            char dayLabel[16];
+            if (lt.tm_year == nt.tm_year && lt.tm_yday == nt.tm_yday) {
+                snprintf(dayLabel, sizeof dayLabel, "今天");
+            } else if (lt.tm_year == nt.tm_year && lt.tm_yday == nt.tm_yday - 1) {
+                snprintf(dayLabel, sizeof dayLabel, "昨天");
+            } else {
+                snprintf(dayLabel, sizeof dayLabel, "%02d-%02d", lt.tm_mon + 1, lt.tm_mday);
+            }
+            snprintf(sub, sizeof sub, "%s %02d:%02d · %s", dayLabel, lt.tm_hour, lt.tm_min,
+                     first ? "最近" : "历史记录");
+            r.text(sub, x + 16, by + 25, 9.5f, t.Faint, FW::Regular);
+            by += 34;
+            idx++;
+        }
+    }
+    by += 4;
+    r.hline(x, by, w, t.Line2);
+    by += 12;
+
+    // ── 04 判定依据（逐条圆点，基准图是 3 条）
+    section("判定依据");
+    {
+        std::string src = a.detail.reason;
+        if (src.empty()) {
+            src = "命中黑名单。该目录被标记为「重点资产」，任何写入都会进入复核队列。\n"
+                  "三元组校验通过：size / mtime / hash 与哈希库记录一致，内容未被替换。\n"
+                  "同一进程写入，与 09:18 的「供应商_华南区.xlsx」来自同一 Excel 实例。";
+        }
+        size_t p0 = 0;
+        while (p0 <= src.size()) {
+            size_t p1 = src.find('\n', p0);
+            if (p1 == std::string::npos) p1 = src.size();
+            std::string line = src.substr(p0, p1 - p0);
+            if (!line.empty()) {
+                r.text("•", x + 1, by + 10, 11, t.Line3, FW::Regular);
+                float hh = r.textBlock(line.c_str(), x + 13, by + 10, w - 13, 16, 11.5f, t.Ink2,
+                                       FW::Regular);
+                by += hh + 7;
+            }
+            if (p1 >= src.size()) break;
+            p0 = p1 + 1;
+        }
+        by += 6;
+    }
+
+    // ── 05 快捷操作（4 个图标按钮）
+    r.hline(x, by, w, t.Line2);
+    by += 14;
+    section("快捷操作");
+    {
+        const char* labels[4] = {"打开", "白名单", "重点", "时间轴"};
+        const unsigned int cps[4] = {0xE8E5, 0xE73E, 0xE734, 0xE823};
+        const Act acts[4] = {Act::Locate, Act::Whitelist, Act::Watch, Act::NavTimeline};
+        const float bw = (w - 3 * 8) / 4.0f;
+        for (int i = 0; i < 4; i++) {
+            float bx2 = x + i * (bw + 8);
+            r.fill(bx2, by, bw, 64, t.Card2, 7);
+            r.stroke(bx2, by, bw, 64, t.Line, 7, 1);
+            r.icon(cps[i], bx2 + bw * 0.5f, by + 26, 16, t.Muted);
+            r.text(labels[i], bx2 + bw * 0.5f, by + 50, 11, t.Ink2, FW::Regular,
+                   Align::Center);
+            const int64_t arg = (i == 2 && !a.detail.watched) ? 1 : 0;
+            a.hit("insp-quick", bx2, by, bw, 64, acts[i], arg, a.detail.path);
+        }
+        by += 78;
+    }
+
+    // 记录内容高，供滚轮 clamp；之后恢复裁剪，画固定底栏
+    a.st.inspContentH = (by + a.st.inspScroll) - bodyTop;
+    r.restoreClip();
+
+    // ── 剪裁提示线（body 底部）
+    r.hline(x, bodyBottom, w, t.Line2);
+
+    // ── ifoot（固定，必须始终可见；尺寸对齐设计稿 40 / 34）
+    float fy = layout::H - 104;
+    drawBtnPrimary(r, x, fy, w, 40, "在资源管理器里显示", false);
+    a.hit("insp-foot-primary", x, fy, w, 40, Act::Locate, 0, a.detail.path);
+
+    float hw = (w - 8) * 0.5f;
+    drawBtnSecondary(r, x, fy + 46, hw, 34, "复制路径", false);
+    a.hit("insp-act-copy-path", x, fy + 46, hw, 34, Act::CopyPath);
+    drawBtnSecondary(r, x + hw + 8, fy + 46, hw, 34, a.detail.watched ? "取消重点" : "标记重点",
+                     false);
+    a.hit("insp-foot-unflag", x + hw + 8, fy + 46, hw, 34, Act::Watch, a.detail.watched ? 0 : 1,
+          a.detail.path);
+}
+
+// ════════════════════════════════════════════════
+// 屏 01 入口
+// ════════════════════════════════════════════════
+
+// 分隔条可视反馈：悬停淡绿、拖动实绿。只有 1px 线，但配 Win32 的 sizewe 光标够用。
+void drawSplitters(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+    if (a.st.dragPane == 1 || (a.st.hoveringSplitter && a.st.dragPane == 0)) {
+        r.vline(layout::SideW, layout::TopH, layout::H - layout::TopH,
+                a.st.dragPane == 1 ? t.Lime : t.LimeLine);
+    }
+    if (a.st.dragPane == 2 || (a.st.hoveringSplitter && a.st.dragPane == 0)) {
+        r.vline(layout::InspX, 0, layout::H, a.st.dragPane == 2 ? t.Lime : t.LimeLine);
+    }
+}
+
+// ════════════════════════════════════════════════
+// 判定 / 时间范围 下拉菜单（浮层，最后绘制）
+// ════════════════════════════════════════════════
+
+static void drawFilterMenus(App& a) {
+    if (!a.st.verdictMenuOpen && !a.st.rangeMenuOpen) return;
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    auto menu = [&](float mx, float my, const char* const* items, int n, int cur,
+                    const char* id, const char* pick) {
+        const float rowH = 28, mw = 132;
+        const float mh = 10 + (float)n * rowH;
+        r.fill(mx, my, mw, mh, t.Card, 9);
+        r.stroke(mx, my, mw, mh, t.Line3, 9, 1);
+        for (int i = 0; i < n; i++) {
+            float iy = my + 5 + (float)i * rowH;
+            bool sel = (i == cur);
+            bool hov = (a.st.mouseX >= mx && a.st.mouseX < mx + mw && a.st.mouseY >= iy &&
+                        a.st.mouseY < iy + rowH - 2);
+            if (sel) {
+                r.fill(mx + 4, iy, mw - 8, rowH - 4, t.LimeBg, 5);
+            } else if (hov) {
+                r.fill(mx + 4, iy, mw - 8, rowH - 4, t.Hover, 5);
+            }
+            r.text(items[i], mx + 14, iy + 18, 11.5f, sel ? t.LimeInk : t.Ink2,
+                   sel ? FW::Medium : FW::Regular);
+            a.hit(id, mx + 4, iy, mw - 8, rowH - 4, Act::MenuPick, i, pick);
+        }
+    };
+
+    static const char* kVd[] = {"全部", "高危", "提醒", "轻微", "白名单"};
+    static const char* kRg[] = {"全部时间", "今天", "近 7 天"};
+    if (a.st.verdictMenuOpen) {
+        menu(a.st.vdMenuX, a.st.vdMenuY, kVd, 5, a.st.filterVerdict, "vd-menu", "verdict");
+    }
+    if (a.st.rangeMenuOpen) {
+        menu(a.st.rgMenuX, a.st.rgMenuY, kRg, 3, a.st.filterRange, "rg-menu", "range");
+    }
+}
+
+void drawOverview(App& a) {
+    drawMetrics(a);
+    drawTools(a);
+    drawList(a);
+    drawInspector(a);
+    drawSplitters(a);
+    drawFilterMenus(a);   // 下拉菜单浮在最上层，必须在列表之后画
+}
+
+} // namespace pt

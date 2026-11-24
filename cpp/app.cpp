@@ -1,0 +1,3259 @@
+// 主窗口、消息循环、FFI 调用、命中测试
+#include "app.h"
+
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <commdlg.h>
+#include <shlobj.h>
+#include <dbt.h>   // WM_DEVICECHANGE / DEV_BROADCAST_VOLUME（P1-3 卷插拔）
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+#include "diag.h"
+#include "ffi.h"
+#include "json_lite.h"
+
+namespace pt {
+// 分隔条命中：侧栏右缘、检查器左缘，各 4px 热区（返回 1=侧栏 2=检查器）
+static int hitSplitter(float x, float y) {
+    if (y < layout::TopH) return 0;
+    if (std::fabs(x - layout::SideW) <= 4.0f) return 1;
+    if (std::fabs(x - layout::InspX) <= 4.0f) return 2;
+    return 0;
+}
+} // namespace pt
+
+namespace pt {
+
+// ════════════════════════════════════════════════
+// 工具
+// ════════════════════════════════════════════════
+
+std::string fmtInt(int64_t v) {
+    char tmp[32];
+    snprintf(tmp, sizeof tmp, "%lld", (long long)v);
+    std::string s(tmp);
+    // 千分位
+    std::string out;
+    int n = 0;
+    for (int i = (int)s.size() - 1; i >= 0; i--) {
+        out.insert(out.begin(), s[(size_t)i]);
+        if (++n % 3 == 0 && i > 0 && s[(size_t)i - 1] != '-') out.insert(out.begin(), ',');
+    }
+    return out;
+}
+
+std::string fmtSize(uint64_t bytes) {
+    const char* u[] = {"B", "KB", "MB", "GB", "TB"};
+    double v = (double)bytes;
+    int i = 0;
+    while (v >= 1024.0 && i < 4) {
+        v /= 1024.0;
+        i++;
+    }
+    char tmp[32];
+    if (v == (double)(long long)v) snprintf(tmp, sizeof tmp, "%.0f %s", v, u[i]);
+    else snprintf(tmp, sizeof tmp, "%.1f %s", v, u[i]);
+    return tmp;
+}
+
+std::string fmtDelta(int64_t d) {
+    if (d == 0) return "0";
+    char tmp[32];
+    snprintf(tmp, sizeof tmp, "%s%s", d > 0 ? "+" : "-", fmtSize((uint64_t)(d > 0 ? d : -d)).c_str());
+    return tmp;
+}
+
+std::string fmtTime(int64_t ms) {
+    if (ms <= 0) return "--";
+    time_t t = (time_t)(ms / 1000);
+    tm lt{};
+    localtime_s(&lt, &t);
+    time_t nowT = time(nullptr);
+    tm nt{};
+    localtime_s(&nt, &nowT);
+    char tmp[32];
+    // 当天只显示时分（基准图里是 09:32 这种）
+    if (lt.tm_year == nt.tm_year && lt.tm_yday == nt.tm_yday) {
+        snprintf(tmp, sizeof tmp, "%02d:%02d", lt.tm_hour, lt.tm_min);
+    } else {
+        snprintf(tmp, sizeof tmp, "%02d-%02d %02d:%02d", lt.tm_mon + 1, lt.tm_mday, lt.tm_hour,
+                 lt.tm_min);
+    }
+    return tmp;
+}
+
+std::string fmtAgo(int64_t ms) {
+    if (ms <= 0) return "--";
+    int64_t now = (int64_t)time(nullptr) * 1000;
+    int64_t d = now - ms;
+    if (d < 0) d = 0;
+    if (d < 60'000) return "刚刚";
+    if (d < 3'600'000) return std::to_string(d / 60'000) + "分钟前";
+    if (d < 86'400'000) return std::to_string(d / 3'600'000) + "小时前";
+    return std::to_string(d / 86'400'000) + "天前";
+}
+
+// FFI 两段式读取
+template <class Fn, class Sz>
+static bool fetch(Fn fn, Sz sz, std::string& out) {
+    for (int i = 0; i < 3; i++) {
+        int32_t need = sz();
+        if (need <= 0) return false;
+        out.resize((size_t)need + 1);
+        int32_t got = fn(&out[0], (int32_t)out.size());
+        if (got >= 0) {
+            out.resize((size_t)got);
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::string fetchFixed(int32_t (*fn)(char*, int32_t), int32_t cap = 64 * 1024) {
+    std::string s((size_t)cap, '\0');
+    int32_t got = fn(&s[0], cap);
+    if (got < 0) return std::string();
+    s.resize((size_t)got);
+    return s;
+}
+
+// ════════════════════════════════════════════════
+// 创建
+// ════════════════════════════════════════════════
+
+static const wchar_t* kClass = L"PanTraceMainWnd";
+
+bool App::create(HINSTANCE inst, const std::wstring& root) {
+    diag::stage("create:begin");
+    inst_ = inst;
+    rootDir = root;
+
+    // exe 目录（软件根）
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring p(exe);
+    size_t slash = p.find_last_of(L"\\/");
+    exeDir = (slash == std::wstring::npos) ? L"." : p.substr(0, slash);
+
+    // 窗口类
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof wc;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    wc.lpfnWndProc = &App::wndProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kClass;
+    if (!RegisterClassExW(&wc)) return false;
+    diag::stage("create:class-ok");
+
+    // 单实例互斥（§8.1）
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Global\\PanTrace.SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND prev = FindWindowW(kClass, nullptr);
+        if (prev) {
+            ShowWindow(prev, SW_RESTORE);
+            SetForegroundWindow(prev);
+        }
+        return false;
+    }
+
+    // 按 DPI 算窗口尺寸
+    UINT dpi = GetDpiForSystem();
+    float scale = (float)dpi / 96.0f;
+    const float lw = winW > 0 ? (float)winW : layout::W;
+    const float lh = winH > 0 ? (float)winH : layout::H;
+    RECT rc{0, 0, (LONG)std::lround(lw * scale), (LONG)std::lround(lh * scale)};
+    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    int ww = rc.right - rc.left;
+    int wh = rc.bottom - rc.top;
+
+    hwnd_ = CreateWindowExW(0, kClass, L"盘迹 PanTrace", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                            CW_USEDEFAULT, ww, wh, nullptr, nullptr, inst, this);
+    if (!hwnd_) return false;
+    diag::stage("create:window-ok");
+
+    loadPaneWidths();   // 先恢复面板宽度，再初始化渲染器（尺寸无关，但顺序更直观）
+
+    if (!r.init(hwnd_, (int)layout::W, (int)layout::H, rootDir + L"\\")) return false;
+    diag::stage("create:renderer-ok");
+
+    // 初始化后端（配置路径交给 Rust，由它自己解析软件根）
+    std::wstring cfg = rootDir + L"\\config.json";
+    std::string cfgU8;
+    {
+        int n = WideCharToMultiByte(CP_UTF8, 0, cfg.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        cfgU8.resize((size_t)n);
+        WideCharToMultiByte(CP_UTF8, 0, cfg.c_str(), -1, &cfgU8[0], n, nullptr, nullptr);
+        if (!cfgU8.empty() && cfgU8.back() == '\0') cfgU8.pop_back();
+    }
+    int32_t rc0 = pt_init_ex(cfgU8.c_str(), dbOverride.empty() ? nullptr : dbOverride.c_str());
+    backendReady = (rc0 == 0);
+    diag::stage(backendReady ? "create:pt_init-ok" : "create:pt_init-FAIL");
+    if (!backendReady) {
+        std::string err(1024, '\0');
+        int32_t n = pt_last_error(&err[0], (int32_t)err.size());
+        if (n > 0) {
+            err.resize((size_t)n);
+            lastError = err;
+        } else {
+            lastError = "后端初始化失败（错误码 " + std::to_string(rc0) + "）";
+        }
+        MessageBoxW(hwnd_, pt::utf8ToW(lastError).c_str(), L"盘迹 PanTrace", MB_ICONERROR | MB_OK);
+    }
+
+    if (backendReady) {
+        refreshSettings();
+        diag::stage("create:r-settings");
+        refreshSummary();
+        diag::stage("create:r-summary");
+        refreshNav();
+        diag::stage("create:r-nav");
+        refreshChanges();
+        diag::stage("create:r-changes");
+        refreshBoard();
+        diag::stage("create:r-board");
+        refreshLogs();
+        diag::stage("create:r-logs");
+    }
+
+    // 启动时按 ui-state.json 里的皮肤初始化（默认明亮）。
+    // 顺带同步标题栏 —— applyTheme 只在点击/同步设置时才走，不在这里补一次的话
+    // 标题栏会停在系统默认色。
+    applySkin(st.skin);
+
+    SetTimer(hwnd_, 1, 150, nullptr); // 扫描进度轮询
+    ShowWindow(hwnd_, SW_SHOW);
+    UpdateWindow(hwnd_);
+    return true;
+}
+
+int App::run() {
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    KillTimer(hwnd_, 1);
+    if (backendReady) pt_shutdown();
+    r.shutdown();
+    return (int)msg.wParam;
+}
+
+LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    App* self = nullptr;
+    if (m == WM_NCCREATE) {
+        auto* cs = (CREATESTRUCTW*)l;
+        self = (App*)cs->lpCreateParams;
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)self);
+        if (self) self->hwnd_ = h;
+    } else {
+        self = (App*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    }
+    if (!self) return DefWindowProcW(h, m, w, l);
+
+    switch (m) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(h, &ps);
+            self->draw();
+            self->r.endFrame(hdc);
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SIZE: {
+            if (w != SIZE_MINIMIZED) {
+                UINT dpi = GetDpiForWindow(h);
+                float s = (float)(dpi ? dpi : 96) / 96.0f;
+                self->r.resize((int)std::lround(LOWORD(l) * 1.0), (int)std::lround(HIWORD(l) * 1.0));
+                self->r.resize((int)LOWORD(l), (int)HIWORD(l));
+                (void)s;
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            RECT* pr = (RECT*)l;
+            SetWindowPos(h, nullptr, pr->left, pr->top, pr->right - pr->left, pr->bottom - pr->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            self->applyTheme(self->st.dark);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            float mx = 0, my = 0;
+            self->r.toLogical((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l), &mx, &my);
+            self->onMouseMove(mx, my);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            float mx = 0, my = 0;
+            self->r.toLogical((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l), &mx, &my);
+            self->onMouseDown(mx, my);
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            float mx = 0, my = 0;
+            self->r.toLogical((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l), &mx, &my);
+            self->onMouseUp(mx, my);
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK: {
+            float mx = 0, my = 0;
+            self->r.toLogical((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l), &mx, &my);
+            for (auto& it : self->hits) {
+                if (it.contains(mx, my) && it.act == Act::SelectRow) {
+                    // 双击 → 定位
+                    for (auto& g : self->groups)
+                        for (auto& row : g.rows)
+                            if (row.fileId == it.arg) self->locate(row.name.empty() ? "" : "");
+                    break;
+                }
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            ScreenToClient(h, &pt);
+            float mx = 0, my = 0;
+            self->r.toLogical((float)pt.x, (float)pt.y, &mx, &my);
+            self->onMouseWheel(mx, my, GET_WHEEL_DELTA_WPARAM(w));
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            self->onKey((int)w, ctrl);
+            return 0;
+        }
+        // 搜索框真正可输入：字符走 WM_CHAR（含中文输入法上屏），
+        // 退格 / Esc / Enter 在 onKey 里处理。
+        case WM_CHAR: {
+            self->handleTextChar((wchar_t)w);
+            return 0;
+        }
+        case WM_TIMER:
+            if (w == 1) self->tick();
+            return 0;
+        // 系统切深浅色时会广播 WM_SETTINGCHANGE，lParam 指向 "ImmersiveColorSet"。
+        // 只有当前选的是"跟随系统"才需要重绘，否则用户的自选皮肤不该被系统改掉。
+        case WM_SETTINGCHANGE: {
+            if (l && wcscmp((const wchar_t*)l, L"ImmersiveColorSet") == 0) {
+                self->onOsThemeChanged();
+            }
+            return 0;
+        }
+        // 卷插拔（P1-3）：U 盘/移动硬盘插入或卸载后，重启后台监控重新枚举卷。
+        // 只响应卷设备 + ARRIVAL/REMOVECOMPLETE，其他设备广播交给默认处理。
+        // 重启是异步的（Rust 侧换停止标志再挂监控），这里不阻塞 UI。
+        case WM_DEVICECHANGE: {
+            if (w == DBT_DEVICEARRIVAL || w == DBT_DEVICEREMOVECOMPLETE) {
+                auto* hdr = reinterpret_cast<DEV_BROADCAST_HDR*>(l);
+                if (hdr && hdr->dbch_devicetype == DBT_DEVTYP_VOLUME) {
+                    pt_restart_monitor();
+                }
+            }
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(l) == HTCLIENT) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(h, &pt);
+                float mx = 0, my = 0;
+                self->r.toLogical((float)pt.x, (float)pt.y, &mx, &my);
+                // 分隔条优先：拖动/悬停给左右箭头
+                if (self->st.dragPane != 0 || hitSplitter(mx, my) != 0) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+                // 任何登记了动作的区域都给手型（按钮/导航/列表行/滚动条…）
+                if (self->st.dragScroll != 0) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+                for (auto& it : self->hits) {
+                    if (it.act != Act::None && it.contains(mx, my)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+            }
+            return DefWindowProcW(h, m, w, l);
+        }
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(h, m, w, l);
+    }
+}
+
+// ════════════════════════════════════════════════
+// 绘制
+// ════════════════════════════════════════════════
+
+// ════════════════════════════════════════════════
+// --demo：设计稿数据（仅用于 UI 比对，不落库）
+// ════════════════════════════════════════════════
+
+void App::loadDemo() {
+    const int64_t now = (int64_t)time(nullptr);
+    const int64_t t0 = now - 2 * 60;   // 约"2 分钟前"
+
+    summary = Summary{};
+    summary.prevAdd = 1604;
+    summary.prevMod = 318;
+    summary.prevDel = 1297;
+    summary.renamed = 12;
+    summary.reviewTotal = 4;
+    summary.reviewHigh = 3;
+    summary.reviewMid = 1;
+    summary.baseline = 345607;
+    summary.lastScanMs = 11200;
+    summary.lastScanTs = t0;
+    summary.nextScanMin = 5;
+
+    // ── 屏 02 待复核：完全照抄基准图 02 的四张卡 + 归档 + 折叠 + 右侧面板
+    board = Board{};
+    board.high = 3;
+    board.mid = 1;
+    board.ignored = 0;
+    board.quotaCap = 20;
+    board.quotaUsed = 4;
+    board.quotaPct = 20;
+    board.oldestHours = 4;
+    {
+        auto mk = [&](const char* id, const char* lv, const char* title, const char* path,
+                      const char* sizeT, const char* typeT, const char* signT, const char* srcT,
+                      int64_t ts, uint64_t size) {
+            ReviewCard c;
+            c.id = id;
+            c.level = lv;
+            c.title = title;
+            c.path = path;
+            c.sizeText = sizeT;
+            c.typeText = typeT;
+            c.signText = signT;
+            c.srcText = srcT;
+            c.ts = ts;
+            c.size = size;
+            board.cards.push_back(c);
+        };
+        tm d1{};
+        time_t t1 = now;
+        localtime_s(&d1, &t1);
+        d1.tm_hour = 8; d1.tm_min = 44; d1.tm_sec = 0;
+        int64_t ts1 = (int64_t)mktime(&d1) * 1000;
+        d1.tm_hour = 9; d1.tm_min = 21;
+        int64_t ts2 = (int64_t)mktime(&d1) * 1000;
+        d1.tm_hour = 9; d1.tm_min = 10;
+        int64_t ts3 = (int64_t)mktime(&d1) * 1000;
+        d1.tm_hour = 8; d1.tm_min = 36;
+        int64_t ts4 = (int64_t)mktime(&d1) * 1000;
+
+        mk("r1", "high", "系统驱动目录出现未签名文件",
+           "C:\\Windows\\System32\\drivers\\rtkaudmav.sys", "1.2 MB", "sys 类型", "无签名",
+           "重扫比对", ts1, 1258291);
+        mk("r2", "high", "重点文件在非工作时间被改写",
+           "C:\\Users\\沈屿舟\\Documents\\云栖智造\\供应商_华东区.xlsx", "512 KB +48 KB",
+           "xlsx 类型", "哈希一致", "写进程 EXCEL.EXE", ts2, 524288);
+        mk("r3", "high", "可执行文件新增 · 名称与已知安装包相似",
+           "C:\\Program Files\\Blender\\blender_agent.exe", "126 MB", "exe 类型",
+           "Blender Foundation", "首次出现", ts3, 132120576);
+        mk("r4", "mid", "配置目录出现新的 .ini 文件",
+           "C:\\Users\\沈屿舟\\AppData\\Roaming\\CloudWorkshop\\session.ini", "4.1 KB",
+           "ini 类型", "无签名", "首次出现", ts4, 4198);
+    }
+    {
+        auto ar = [&](const char* dot, const char* text, const char* verdict, int64_t ts) {
+            ArchiveRow r2;
+            r2.dot = dot;
+            r2.text = text;
+            r2.verdict = verdict;
+            r2.ts = ts;
+            board.archive.push_back(r2);
+        };
+        tm d2{};
+        time_t t2 = now;
+        localtime_s(&d2, &t2);
+        auto at = [&](int h, int mi) {
+            d2.tm_hour = h; d2.tm_min = mi; d2.tm_sec = 0;
+            return (int64_t)mktime(&d2) * 1000;
+        };
+        ar("lime", "供应商_华东区.xlsx", "白名单命中", at(9, 10));
+        ar("lime", "物料备货清单_2026Q4.xlsx", "白名单命中", at(9, 4));
+        ar("blue", "经销商名单_合肥.xlsx", "人工确认", at(8, 57));
+        ar("blue", "门店SI定稿.ai", "人工确认", at(8, 51));
+        ar("lime", "历史报价单.pdf", "白名单命中", at(8, 40));
+        ar("gray", "Windows Update 缓存写入", "系统噪声", at(8, 29));
+    }
+    {
+        auto fd = [&](const char* dot, const char* text) {
+            ArchiveRow r3;
+            r3.dot = dot;
+            r3.text = text;
+            board.folded.push_back(r3);
+        };
+        fd("gray", "同类已折叠 1,088 项");
+        fd("gray", "今日 377 项");
+    }
+    {
+        const int tr[14] = {5, 9, 4, 7, 12, 6, 3, 10, 8, 5, 2, 4, 6, 1};
+        for (int i = 0; i < 14; i++) board.trend14[i] = tr[i];
+    }
+    board.rules.push_back("目录敏感度 × 变更类型 × 签名状态 打分");
+    board.rules.push_back("阈值 ≥80 高危 · 60-79 提醒 · <60 记录");
+    board.rules.push_back("本轮 4 条全部来自监控名单或首见类型");
+
+    // ── 屏 03 设置：照抄基准图 03 的六个分组与各项
+    settings = Settings{};
+    {
+        auto mkG = [&](const char* ui) {
+            SettingGroup g2;
+            g2.uiGroup = ui;
+            settings.groups.push_back(std::move(g2));
+        };
+        auto mkI = [&](const char* key, const char* title, const char* desc, const char* type,
+                       const char* value, std::vector<std::string> opts = {}) {
+            SettingItem it;
+            it.key = key;
+            it.title = title;
+            it.desc = desc;
+            it.type = type;
+            it.value = value;
+            it.options = std::move(opts);
+            settings.groups.back().items.push_back(std::move(it));
+        };
+
+        mkG("扫描与频率");
+        mkI("scan.mode", "扫描模式", "分级：核心目录每轮全扫，其余目录按修改时间轮转，兼顾及时性与低负载。",
+            "enum", "分级", {"全链", "分级", "仅名单"});
+        mkI("scan.interval", "扫描间隔", "两次扫描之间的等待时间。间隔越短越及时，磁盘负载越高。", "int",
+            "5");
+        mkI("scan.maxDepth", "扫描深度上限", "超过该层级的目录只记录目录本身，不展开文件。", "int",
+            "12");
+        mkI("trigger.boot", "开机后自动扫描一次", "登录后延迟 90 秒启动，避开开机时的磁盘高峰。", "bool",
+            "true");
+
+        mkG("名单管理");
+        mkI("list.watch", "监控名单", "命中即进入复核队列。", "int", "5,058");
+        mkI("list.white", "白名单", "命中即折叠，不进复核。", "int", "2,183");
+
+        mkG("判定与复核");
+        mkI("review.threshold", "高危阈值", "打分 ≥ 该值判定为高危。", "int", "80");
+        mkI("review.quota", "每轮打扰上限", "每轮最多推多少条。", "int", "20");
+
+        mkG("哈希与索引");
+        mkI("hash.algo", "哈希算法", "SHA-256 与 xxHash 双档。", "enum", "SHA-256",
+            {"SHA-256", "xxHash"});
+
+        mkG("占用与清理");
+        mkI("log.enabled", "写日志", "关闭后一条都不写（包括错误日志）。", "bool", "true");
+        mkI("log.max_size", "日志容量上限", "超过上限时按日期删最旧文件，当天文件永不删。", "int",
+            "20");
+        mkI("log.size_unit", "log.size_unit", "", "enum", "MB", {"KB", "MB", "GB"});
+
+        mkG("主题与界面");
+        mkI("ui.theme", "配色", "明亮 / 暗黑 / 跟随系统。", "enum", "明亮",
+            {"明亮", "暗黑", "系统"});
+
+        mkG("通知");
+        mkI("notify.desktop", "桌面通知", "高危变更弹系统通知。", "bool", "true");
+    }
+
+
+    const int addS[9] = {110, 152, 118, 176, 140, 204, 172, 232, 206};
+    const int modS[9] = {30, 24, 34, 28, 42, 36, 50, 44, 56};
+    const int delS[9] = {62, 78, 58, 84, 66, 92, 74, 96, 80};
+    for (int i = 0; i < 9; i++) {
+        summary.addSeries[i] = addS[i];
+        summary.modSeries[i] = modS[i];
+        summary.delSeries[i] = delS[i];
+    }
+
+    nav.timeline = 3231;
+    nav.review = 4;
+    nav.watchlist = 5058;
+    nav.rules = 8;
+    nav.indexMb = 52;
+
+    // ── 列表：完全照抄基准图 01 的文字（含行内角标、分组徽标）
+    groups.clear();
+    auto mkGroup = [&](const char* path, int count, int64_t ago, bool alert, bool collapsed) {
+        ChangeGroup g;
+        g.path = path;
+        g.count = count;
+        g.lastTs = ago;
+        g.alert = alert;
+        g.collapsed = collapsed;
+        groups.push_back(g);
+        return groups.size() - 1;
+    };
+    // tag: 行内角标（可空）
+    auto addRow = [&](size_t gi, int64_t id, const char* name, const char* kind, const char* tag,
+                      const char* sizeText, const char* timeText, const char* verdict) {
+        ChangeRow r;
+        r.fileId = id;
+        r.name = name;
+        r.kind = kind;
+        r.verdict = verdict;
+        r.tag = tag;
+        r.sizeText = sizeText;
+        r.timeText = timeText;
+        groups[gi].rows.push_back(r);
+    };
+
+    size_t g1 = mkGroup("C:\\Users\\沈屿舟\\Documents\\云栖智造", 342, 0, false, false);
+    addRow(g1, 101, "2026Q4_物料备货清单.xlsx", "added", "", "24.6 KB", "09:32", "灰");
+    addRow(g1, 102, "门店SI定稿.ai", "added", "", "18.2 MB", "09:28", "灰");
+    addRow(g1, 103, "供应商_华东区.xlsx", "modified", "", "512 KB", "09:21", "黑");
+    addRow(g1, 104, "会议纪要-03月第1周.docx", "added", "", "31.4 KB", "08:57", "灰");
+    addRow(g1, 105, "经销商名单_合肥.xlsx", "added", "", "64 KB", "08:51", "灰");
+    addRow(g1, 106, "历史报价单.pdf", "deleted", "", "—", "08:40", "—");
+
+    groups[g1].addCount = 342;
+    groups[g1].modCount = 38;
+    groups[g1].delCount = 3;
+
+    size_t g2 = mkGroup("C:\\Program Files\\Blender", 38, 0, false, false);
+    addRow(g2, 201, "blender_agent.exe", "added", "新/可执行", "126 MB", "09:10", "灰");
+    addRow(g2, 202, "resources.pak", "modified", "", "7.4 MB", "09:10", "灰");
+
+    groups[g2].addCount = 38;
+    groups[g2].modCount = 12;
+
+    size_t g3 = mkGroup("C:\\Windows\\System32\\drivers", 1, 0, true, false);
+    addRow(g3, 301, "rtkaudmav.sys", "added", "新", "1.2 MB", "08:44", "黑");
+
+    size_t g4 = mkGroup("C:\\Users\\沈屿舟\\AppData\\Local\\Temp", 1344, 0, false, true);
+    size_t g5 = mkGroup("C:\\Users\\沈屿舟\\Downloads", 57, 0, false, false);
+    addRow(g5, 501, "receipt_2026.pdf", "added", "扩展名不符", "842 KB", "08:36", "灰");
+    addRow(g5, 502, "云栖智造_季度复盘.pptx", "modified", "", "4.8 MB", "08:31", "灰");
+    addRow(g5, 503, "setup_x64.tmp", "added", "", "—", "08:29", "白");
+    addRow(g5, 504, "合同_终版_v3.pdf → 合同_终版_v4.pdf", "renamed", "", "1.1 MB", "08:22", "灰");
+
+    st.selFileId = 103;
+    detail = FileDetail{};
+    detail.valid = true;
+    detail.fileId = 0x8BA852B69EULL;
+    detail.name = "供应商_华东区.xlsx";
+    detail.path = "C:\\Users\\沈屿舟\\Documents\\云栖智造\\供应商_华东区.xlsx";
+    detail.entryType = "XLSX";
+    detail.verdict = "blacklist";
+    detail.size = 524288;
+    detail.sizeDelta = 48 * 1024;
+    {
+        time_t nt = time(nullptr);
+        tm t2{};
+        localtime_s(&t2, &nt);
+        t2.tm_hour = 9;
+        t2.tm_min = 21;
+        t2.tm_sec = 4;
+        detail.mtime = (int64_t)mktime(&t2) * 1000;
+    }
+    detail.watched = true;
+    detail.hashAlgo = "SHA-256";
+    detail.hashValue = "f1d52a8c9b4f66f50478953617012dca5ad9db77273ebe35";
+    detail.hashOk = true;
+    detail.hashSize = 524288;
+    detail.hashMtime = detail.mtime;
+    detail.timeline.push_back({detail.mtime, "改", "修改 · 内容被改写，大小 +48 KB"});
+    detail.timeline.push_back({detail.mtime, "变", "哈希重算 · 三元组同时更新"});
+    detail.timeline.push_back({(now - 34 * 60) * 1000, "扫", "同轮进入导出 · 来自 Excel 写入"});
+    detail.timeline.push_back({(now - 26 * 3600) * 1000, "加", "加入监控名单 · 强制免校验"});
+
+    needRedraw = true;
+}
+
+void App::draw() {
+    static int frameNo = 0;
+    const bool trace = (frameNo < 3);
+    char tag[96];
+
+    if (trace) {
+        wsprintfA(tag, "draw:%d:begin screen=%d backend=%d", frameNo, (int)st.screen,
+                  backendReady ? 1 : 0);
+        diag::stage(tag);
+    }
+
+    r.beginFrame();
+    if (trace) diag::stage("draw:beginFrame-ok");
+
+    if (!backendReady) {
+        const Theme& t = r.t();
+        r.text("后端未就绪", layout::W * 0.5f, layout::H * 0.45f, 20, t.Coral, FW::Medium,
+               Align::Center);
+        r.textEllipsis(lastError.c_str(), layout::W * 0.5f, layout::H * 0.45f + 32, 900, 12,
+                       t.Ink3, FW::Regular, Align::Center);
+        hits.clear();
+        frameNo++;
+        return;
+    }
+
+    hits.clear();
+
+    if (st.screen == Screen::Scan) {
+        drawScan(*this);
+        if (trace) diag::stage("draw:scan-ok");
+    } else {
+        drawSidebar(*this);
+        if (trace) diag::stage("draw:sidebar-ok");
+        drawTopbar(*this);
+        if (trace) diag::stage("draw:topbar-ok");
+
+        switch (st.screen) {
+            case Screen::Overview: drawOverview(*this); break;
+            case Screen::Review: drawReview(*this); break;
+            case Screen::Settings: drawSettings(*this); break;
+            case Screen::List: drawList(*this); break;
+            case Screen::Report: drawReport(*this); break;
+            default: break;
+        }
+        if (trace) diag::stage("draw:screen-ok");
+    }
+
+    // ── 轻提示（Toast）：所有屏幕通用，画在最上层
+    if (!st.toast.empty() && (int64_t)GetTickCount64() < st.toastUntil) {
+        const Theme& t = r.t();
+        float tw = r.textWidth(st.toast.c_str(), 11.5f, FW::Medium) + 36;
+        if (tw > 720) tw = 720;
+        float tx = layout::W * 0.5f - tw * 0.5f;
+        float ty = layout::StatusY - 62;
+
+        // `ui.animations`：开启时做淡入 + 轻微上浮，关闭时直接出现。
+        //
+        // 之前这个设置只是被读进 `AppState` 就没下文了（纯装饰）。
+        // 这里把它接到唯一真正有"动画"语义的地方：Toast 出现的前 180 ms。
+        // 用 `GetTickCount64` 推进入场时间，不引入额外状态机。
+        int64_t nowMs = (int64_t)GetTickCount64();
+        int64_t shownMs = 2500 - (st.toastUntil - nowMs);
+        if (st.uiAnimations && shownMs >= 0 && shownMs < 180) {
+            float k = (float)shownMs / 180.0f;   // 0 → 1
+            // 由透明到不透明：Skia 里用 alpha 缩放颜色
+            U8CPU a = (U8CPU)(255 * k);
+            ty += (1.0f - k) * 8.0f;             // 从下方 8px 浮上来
+            SkColor bg = t.dark ? t.Card2 : t.Ink;
+            SkColor fg = t.dark ? t.Ink : t.Card;
+            bg = SkColorSetA(bg, a);
+            fg = SkColorSetA(fg, a);
+            r.fill(tx, ty, tw, 34, bg, 8);
+            r.textEllipsis(st.toast.c_str(), tx + 18, ty + 22, tw - 36, 11.5f, fg, FW::Medium);
+        } else {
+            r.fill(tx, ty, tw, 34, t.dark ? t.Card2 : t.Ink, 8);
+            r.textEllipsis(st.toast.c_str(), tx + 18, ty + 22, tw - 36, 11.5f,
+                           t.dark ? t.Ink : t.Card, FW::Medium);
+        }
+    }
+
+    if (trace) diag::stage("draw:end");
+    frameNo++;
+}
+
+void App::hit(const char* id, float x, float y, float w, float h, Act a, int64_t arg,
+              const std::string& sarg) {
+    HitItem it;
+    it.id = id;
+    it.x = x;
+    it.y = y;
+    it.w = w;
+    it.h = h;
+    it.act = a;
+    it.arg = arg;
+    it.sarg = sarg;
+    hits.push_back(std::move(it));
+}
+
+// ════════════════════════════════════════════════
+// 事件
+// ════════════════════════════════════════════════
+
+// 面板宽度持久化：独立的 ui-state.json。
+// 不写 config.json（那里有注释，程序化改写会丢），也不走数据库（库没就绪时不能丢 UI 偏好）。
+static std::wstring uiStatePath(const std::wstring& root) { return root + L"\\ui-state.json"; }
+
+static const char* skinKey(Skin s) {
+    switch (s) {
+        case Skin::Dark: return "dark";
+        case Skin::Navy: return "navy";
+        case Skin::Sand: return "sand";
+        case Skin::System: return "system";
+        default: return "light";
+    }
+}
+static Skin skinFromKey(const char* k) {
+    if (!k) return Skin::Light;
+    if (!strcmp(k, "dark")) return Skin::Dark;
+    if (!strcmp(k, "navy")) return Skin::Navy;
+    if (!strcmp(k, "sand")) return Skin::Sand;
+    if (!strcmp(k, "system")) return Skin::System;
+    return Skin::Light;
+}
+
+void App::persistUiState() {
+    FILE* f = _wfopen(uiStatePath(rootDir).c_str(), L"wb");
+    if (!f) return;
+    char buf[224];
+    snprintf(buf, sizeof buf,
+             "{\n  \"sideWidth\": %.1f,\n  \"inspWidth\": %.1f,\n  \"skin\": \"%s\"\n}\n",
+             layout::SideW, layout::InspW, skinKey(st.skin));
+    fwrite(buf, 1, strlen(buf), f);
+    fclose(f);
+}
+
+void App::persistPaneWidths() { persistUiState(); }
+
+// 系统当前是深色还是浅色：HKCU\...\Themes\Personalize\AppsUseLightTheme
+// 0 = 深色，1 = 浅色；键不存在时按浅色处理。
+static bool readOsDarkMode() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0,
+                      KEY_READ, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD val = 1, sz = sizeof val, type = 0;
+    LONG rc = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type, (LPBYTE)&val, &sz);
+    RegCloseKey(key);
+    if (rc != ERROR_SUCCESS || type != REG_DWORD) return false;
+    return val == 0;   // 0 = 深色
+}
+
+// 系统主题变了：只在"跟随系统"时真正换肤，其他情况只更新 osDark 备用
+void App::onOsThemeChanged() {
+    bool nowDark = readOsDarkMode();
+    if (nowDark == st.osDark) return;   // 值没变（比如只改了标题栏色），不动
+    st.osDark = nowDark;
+    if (st.skin == Skin::System) {
+        applySkin(Skin::System);
+    }
+}
+
+void App::applySkin(Skin s) {
+    st.skin = s;                        // 记住用户的选择（可能是 System）
+    st.osDark = readOsDarkMode();
+    Skin real = resolveSkin(s, st.osDark);   // 解析出真正要用的色板
+    st.dark = skinIsDark(real);
+    r.setSkin(real);
+    r.purgeCaches();
+    syncTitlebarTheme();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::loadPaneWidths() {
+    // 极简解析：只在 ui-state.json 里找两个键，不引第三方库
+    FILE* f = _wfopen(uiStatePath(rootDir).c_str(), L"rb");
+    if (f) {
+        char buf[512] = {0};
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        if (n > 0) {
+            auto num = [&](const char* key) -> float {
+                const char* p = strstr(buf, key);
+                if (!p) return 0;
+                p = strchr(p, ':');
+                if (!p) return 0;
+                return (float)atof(p + 1);
+            };
+            float sw = num("sideWidth");
+            float iw = num("inspWidth");
+            if (sw > 0) layout::SideW = sw;
+            if (iw > 0) layout::InspW = iw;
+            // skin 是字符串字段，单独找
+            const char* sp = strstr(buf, "\"skin\"");
+            if (sp) {
+                const char* q1 = strchr(sp, ':');
+                if (q1) {
+                    q1 = strchr(q1, '"');
+                    if (q1) {
+                        const char* q2 = strchr(q1 + 1, '"');
+                        if (q2) {
+                            std::string key(q1 + 1, q2);
+                            st.skin = skinFromKey(key.c_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 值域校验，防手改配置把界面搞坏
+    layout::SideW = std::clamp(layout::SideW, layout::SideMin, layout::SideMax);
+    layout::InspW = std::clamp(layout::InspW, layout::InspMin, layout::InspMax);
+    if (layout::SideW + layout::InspW > layout::W - 400.0f) {
+        layout::InspW = std::clamp(layout::W - layout::SideW - 400.0f, layout::InspMin,
+                                   layout::InspMax);
+    }
+    layout::recalc();
+}
+
+void App::onMouseMove(float x, float y) {
+    bool needRepaint = (x != st.mouseX || y != st.mouseY);
+
+    // 搜索框拖选（2026-11-22）：按住左键在搜索框里移动 → 更新选区。
+    //
+    // 选区用 (searchSelFrom, searchSelTo) 表示，`searchSelTo` 跟着光标走，
+    // 由 `caretFromClickOnSearch` 按比例换算。拖到框外时夹到两端，
+    // 这是文本编辑器的常规行为（拖出边界仍然继续选）。
+    if (st.searchDragAnchor >= 0 && st.mouseDown) {
+        // 找到当前搜索框的命中区，拿它的布局反算字符位置
+        const HitItem* box = nullptr;
+        for (auto& it : hits) {
+            if (it.act == Act::SearchFocus && it.sarg == st.searchBox) {
+                box = &it;
+                break;
+            }
+        }
+        if (box) {
+            int caret = caretFromClickOnSearch(box->x, box->w, x);
+            // 拖出框右边 → 选到末尾；拖出左边 → 选到开头（比例法已天然夹住，
+            // 这里再夹一次防止 box 宽度异常）
+            st.searchCaret = caret;
+            int a = std::min(st.searchDragAnchor, caret);
+            int b = std::max(st.searchDragAnchor, caret);
+            if (a != st.searchSelFrom || b != st.searchSelTo) {
+                st.searchSelFrom = a;
+                st.searchSelTo = b;
+                st.searchSelAll = false;
+                needRepaint = true;
+            }
+        }
+    }
+
+    // 拖动列表滚动条：位移按 thumb 剩余行程映射到滚动量
+    if (st.dragScroll == 1) {
+        const float trackH = layout::ListH - 8;
+        const float maxScroll = std::max(0.0f, st.listContentH - layout::ListH);
+        // 与 drawListScrollbar 的 thumb 尺寸保持一致，否则拖动灵敏度和视觉不符
+        float thumbH = 96.0f;
+        if (st.listContentH > 1.0f) {
+            thumbH = trackH * layout::ListH / st.listContentH;
+        }
+        thumbH = std::clamp(thumbH, 48.0f, 96.0f);
+        const float travel = std::max(1.0f, trackH - thumbH);
+        st.listScroll = std::clamp(st.dragScrollVal + (y - st.dragScrollY) * maxScroll / travel,
+                                   0.0f, maxScroll);
+        st.mouseY = y;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    // 拖动中：按位移改宽度，clamp 到合法区间
+    if (st.dragPane == 1) {
+        layout::SideW = std::clamp(st.dragStartW + (x - st.dragStartX), layout::SideMin,
+                                   std::min(layout::SideMax, layout::W - layout::InspW - 360.0f));
+        layout::recalc();
+        needRepaint = true;
+    } else if (st.dragPane == 2) {
+        // 检查器向右拖 = 变窄
+        layout::InspW = std::clamp(st.dragStartW - (x - st.dragStartX), layout::InspMin,
+                                   std::min(layout::InspMax, layout::W - layout::SideW - 360.0f));
+        layout::recalc();
+        needRepaint = true;
+    } else {
+        bool hov = hitSplitter(x, y) != 0;
+        if (hov != st.hoveringSplitter) {
+            st.hoveringSplitter = hov;
+            needRepaint = true;
+        }
+    }
+
+    st.mouseX = x;
+    st.mouseY = y;
+    if (needRepaint) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+/// 把"点在搜索框里的 x 坐标"映射成 `searchText` 的字节位置（用于点哪停哪 + 拖选）。///
+/// 没有逐字符的精确命中测试接口，这里用**比例近似**：
+/// 搜索框内部文字区宽度已知，按 `(x - 左边界) / 文字区宽` 的比例乘以字符数。
+/// 对 ASCII 关键字（路径、文件名，本工具的主要用法）足够准；
+/// 中文占两倍宽度会有一两个字符的偏差，但比"永远跳到末尾"好得多。
+int App::caretFromClickOnSearch(float boxX, float boxW, float x) {
+    const int len = (int)st.searchText.size();
+    if (len == 0 || boxW <= 0) return 0;
+
+    // 与 screen_overview.cpp 里 drawSearchBox 的布局保持一致：
+    // 左边距 32（放大镜 + 间隙），右边距 48（清空 × /K 徽标）
+    const float textX = boxX + 32.0f;
+    const float textW = boxW - 48.0f;
+    if (textW <= 1.0f) return len;
+
+    float rel = (x - textX) / textW;
+    if (rel <= 0.0f) return 0;
+    if (rel >= 1.0f) return len;
+
+    int pos = (int)lroundf(rel * (float)len);
+    if (pos < 0) pos = 0;
+    if (pos > len) pos = len;
+    // 退到 UTF-8 字符边界，否则后续 substr 会切坏多字节字符
+    while (pos > 0 && pos < len && ((unsigned char)st.searchText[(size_t)pos] & 0xC0) == 0x80) {
+        pos--;
+    }
+    return pos;
+}
+
+void App::onMouseDown(float x, float y) {    st.mouseDown = true;
+    int which = hitSplitter(x, y);
+    if (which) {
+        st.dragPane = which;
+        st.dragStartX = x;
+        st.dragStartW = (which == 1) ? layout::SideW : layout::InspW;
+        SetCapture(hwnd_);
+        return;   // 分隔条不吃点击，避免与下方控件抢事件
+    }
+    onClick(x, y);
+}
+
+void App::onMouseUp(float x, float y) {
+    (void)x;
+    (void)y;
+    st.mouseDown = false;
+    // 结束搜索框拖选。选区**保留**（用户可以接着按退格删除选中内容），
+    // 只把锚点清掉，表示"不再跟随鼠标"。
+    if (st.searchDragAnchor >= 0) {
+        st.searchDragAnchor = -1;
+        // 单击（没有拖出选区）时把光标定位过去、选区清空 —— 与文本框行为一致
+        if (st.searchSelTo <= st.searchSelFrom) {
+            st.searchSelFrom = st.searchCaret;
+            st.searchSelTo = st.searchCaret;
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    if (st.dragScroll) {
+        st.dragScroll = 0;
+        ReleaseCapture();
+    }
+    if (st.dragPane) {
+        st.dragPane = 0;
+        ReleaseCapture();
+        persistPaneWidths();
+    }
+}
+
+void App::onMouseWheel(float x, float y, int delta) {
+    const float step = 48.0f;
+    float d = (delta > 0 ? -step : step);
+
+    if (st.screen == Screen::Overview) {
+        if (x >= layout::InspX) {
+            float maxInsp = std::max(0.0f, st.inspContentH - 660.0f);
+            st.inspScroll = std::clamp(st.inspScroll + d, 0.0f, maxInsp);
+        } else {
+            float maxScroll = std::max(0.0f, st.listContentH - layout::ListH);
+            st.listScroll = std::clamp(st.listScroll + d, 0.0f, maxScroll);
+        }
+    } else if (st.screen == Screen::Settings) {
+        st.setScroll = std::max(0.0f, st.setScroll + d);
+    } else if (st.screen == Screen::Review) {
+        // 待复核卡片列表可滚动（以前写死只画 4 张，多出来的看不到）
+        const float visH = std::max(100.0f, layout::StatusY - 220.0f - 103.0f);
+        float maxScroll = std::max(0.0f, st.revContentH - visH);
+        st.revScroll = std::clamp(st.revScroll + d, 0.0f, maxScroll);
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::onKey(int vk, bool ctrl) {
+    // 设置页字段编辑优先吃按键：回车提交、Esc 放弃、其余编辑键归它。
+    // 必须放在最前面，否则 Ctrl+R（重新扫描）之类的全局快捷键
+    // 会在用户正打字时把扫描启动起来。
+    if (!st.setEditKey.empty()) {
+        if (setEditHandleKey(vk, ctrl)) return;
+    }
+    if (ctrl && vk == 'R') {
+        startScan();
+        return;
+    }
+    // Ctrl+K：聚焦顶栏搜索框（之前这里只注释「本版仅提示」）
+    if (ctrl && vk == 'K') {
+        st.searchBox = (st.screen == Screen::Settings) ? "settings"
+                       : (st.screen == Screen::Review) ? "review"
+                                                       : "top";
+        st.verdictMenuOpen = false;
+        st.rangeMenuOpen = false;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    // 搜索框有焦点时：全部编辑键归输入框（光标左右移动 / 全选 / 剪贴板 / 退格删除）
+    if (!st.searchBox.empty()) {
+        const int len = (int)st.searchText.size();
+        auto changedNow = [&]() {
+            if (st.searchCaret < 0) st.searchCaret = 0;
+            if (st.searchCaret > (int)st.searchText.size())
+                st.searchCaret = (int)st.searchText.size();
+            if (st.screen == Screen::Overview) refreshChanges();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        };
+        auto prevChar = [&](int pos) {
+            int i = pos - 1;
+            while (i > 0 && ((unsigned char)st.searchText[(size_t)i] & 0xC0) == 0x80) i--;
+            return i < 0 ? 0 : i;
+        };
+        auto nextChar = [&](int pos) {
+            if (pos >= (int)st.searchText.size()) return (int)st.searchText.size();
+            int i = pos + 1;
+            while (i < (int)st.searchText.size() &&
+                   ((unsigned char)st.searchText[(size_t)i] & 0xC0) == 0x80)
+                i++;
+            return i;
+        };
+
+        if (ctrl && vk == 'A') {
+            st.searchSelAll = true;
+            // 全选也同步到显式选区，让后续删除/复制的逻辑只认一套表示
+            st.searchSelFrom = 0;
+            st.searchSelTo = len;
+            st.searchCaret = len;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (ctrl && (vk == 'C' || vk == 'X')) {
+            if (st.searchSelAll && OpenClipboard(hwnd_)) {
+                EmptyClipboard();
+                int n = MultiByteToWideChar(CP_UTF8, 0, st.searchText.c_str(), -1, nullptr, 0);
+                HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)n * sizeof(wchar_t));
+                if (h) {
+                    wchar_t* p = (wchar_t*)GlobalLock(h);
+                    if (p) {
+                        MultiByteToWideChar(CP_UTF8, 0, st.searchText.c_str(), -1, p, n);
+                        GlobalUnlock(h);
+                        SetClipboardData(CF_UNICODETEXT, h);
+                        h = nullptr;
+                    }
+                    if (h) GlobalFree(h);
+                }
+                CloseClipboard();
+            }
+            if (vk == 'X') {
+                st.searchText.clear();
+                st.searchCaret = 0;
+                st.searchSelAll = false;
+                changedNow();
+            }
+            return;
+        }
+        if (ctrl && vk == 'V') {
+            std::string paste;
+            if (OpenClipboard(hwnd_)) {
+                HANDLE h = GetClipboardData(CF_UNICODETEXT);
+                if (h) {
+                    const wchar_t* p = (const wchar_t*)GlobalLock(h);
+                    if (p) {
+                        int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, nullptr, 0, nullptr, nullptr);
+                        if (n > 0) {
+                            std::string u8((size_t)n, '\0');
+                            WideCharToMultiByte(CP_UTF8, 0, p, -1, &u8[0], n, nullptr, nullptr);
+                            if (!u8.empty() && u8.back() == '\0') u8.pop_back();
+                            paste = u8;
+                        }
+                        GlobalUnlock(h);
+                    }
+                }
+                CloseClipboard();
+            }
+            // 去掉换行/制表，搜索框只接受单行
+            std::string clean;
+            for (char c : paste)
+                if (c != '\n' && c != '\r' && c != '\t') clean.push_back(c);
+            if (!clean.empty()) {
+                if (st.searchSelAll) {
+                    st.searchText.clear();
+                    st.searchCaret = 0;
+                    st.searchSelAll = false;
+                }
+                if (st.searchText.size() + clean.size() <= 120) {
+                    st.searchText.insert((size_t)st.searchCaret, clean);
+                    st.searchCaret += (int)clean.size();
+                    changedNow();
+                }
+            }
+            return;
+        }
+        // 统一选区判定：Ctrl+A 全选 或 鼠标拖选出的区间。
+        // 有选区时，退格/Delete/输入字符都先删掉选区 —— 这是文本框的标准行为。
+        auto selRange = [&](int* a, int* b) -> bool {
+            if (st.searchSelAll) {
+                *a = 0;
+                *b = (int)st.searchText.size();
+                return true;
+            }
+            if (st.searchSelTo > st.searchSelFrom) {
+                *a = st.searchSelFrom;
+                *b = st.searchSelTo;
+                // 夹到合法范围，防止极端情况下越界
+                if (*a < 0) *a = 0;
+                if (*b > (int)st.searchText.size()) *b = (int)st.searchText.size();
+                return *b > *a;
+            }
+            return false;
+        };
+        auto clearSel = [&]() {
+            st.searchSelAll = false;
+            st.searchSelFrom = 0;
+            st.searchSelTo = 0;
+        };
+
+        if (vk == VK_BACK) {
+            int a = 0, b = 0;
+            if (selRange(&a, &b)) {
+                st.searchText.erase((size_t)a, (size_t)(b - a));
+                st.searchCaret = a;
+                clearSel();
+            } else if (st.searchCaret > 0) {
+                int from = prevChar(st.searchCaret);
+                st.searchText.erase((size_t)from, (size_t)(st.searchCaret - from));
+                st.searchCaret = from;
+            }
+            changedNow();
+            return;
+        }
+        if (vk == VK_DELETE) {
+            int a = 0, b = 0;
+            if (selRange(&a, &b)) {
+                st.searchText.erase((size_t)a, (size_t)(b - a));
+                st.searchCaret = a;
+                clearSel();
+            } else if (st.searchCaret < len) {
+                int to = nextChar(st.searchCaret);
+                st.searchText.erase((size_t)st.searchCaret, (size_t)(to - st.searchCaret));
+            }
+            changedNow();
+            return;
+        }
+        if (vk == VK_LEFT) {
+            st.searchSelAll = false;
+            clearSel();
+            st.searchCaret = prevChar(st.searchCaret);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (vk == VK_RIGHT) {
+            st.searchSelAll = false;
+            clearSel();
+            st.searchCaret = nextChar(st.searchCaret);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (vk == VK_HOME) {
+            st.searchSelAll = false;
+            clearSel();
+            st.searchCaret = 0;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (vk == VK_END) {
+            st.searchSelAll = false;
+            clearSel();
+            st.searchCaret = len;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (vk == VK_RETURN) {
+            if (st.screen == Screen::Overview) refreshChanges();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (vk == VK_ESCAPE) {
+            st.searchBox.clear();
+            st.searchText.clear();
+            st.searchCaret = 0;
+            st.searchSelAll = false;
+            if (st.screen == Screen::Overview) refreshChanges();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+    }
+
+    if (vk == VK_ESCAPE) {
+        bool dirty = false;
+        if (st.ballMenuOpen) {
+            st.ballMenuOpen = false;
+            dirty = true;
+        }
+        if (st.verdictMenuOpen || st.rangeMenuOpen || st.volMenuOpen) {
+            st.verdictMenuOpen = st.rangeMenuOpen = st.volMenuOpen = false;
+            dirty = true;
+        }
+        if (dirty) InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (vk == VK_F5) {
+        refreshSummary();
+        refreshNav();
+        refreshChanges();
+        refreshBoard();
+        refreshSettings();
+        refreshLogs();
+        if (st.screen == Screen::List) refreshList();
+        if (st.screen == Screen::Report) refreshReport();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (vk == VK_SPACE) {
+        if (st.screen == Screen::Overview && !groups.empty()) {
+            groups[0].collapsed = !groups[0].collapsed;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
+}
+
+// 搜索框字符输入：把 UTF-16 单元转成 UTF-8 追加到 searchText。
+// 只接受可打印字符；控制字符（除退格外）在 onKey 处理。
+void App::handleTextChar(wchar_t ch) {
+    // 设置页字段编辑优先吃字符（它有自己的缓冲，与搜索框互斥）
+    if (!st.setEditKey.empty()) {
+        setEditHandleChar(ch);
+        return;
+    }
+    if (st.searchBox.empty()) return;
+    if (ch < 32 || ch == 127) return;
+    // 代理对（emoji 等）在搜索里意义不大，直接按单 BMP 处理
+    if (ch >= 0xD800 && ch <= 0xDFFF) return;
+
+    char buf[8]{};
+    int n = WideCharToMultiByte(CP_UTF8, 0, &ch, 1, buf, (int)sizeof buf - 1, nullptr, nullptr);
+    if (n <= 0) return;
+
+    // 有选区时（Ctrl+A 全选 或 鼠标拖选），输入字符 = 替换选区
+    {
+        int a = 0, b = 0;
+        bool hasSel = false;
+        if (st.searchSelAll) {
+            a = 0;
+            b = (int)st.searchText.size();
+            hasSel = true;
+        } else if (st.searchSelTo > st.searchSelFrom) {
+            a = std::max(0, st.searchSelFrom);
+            b = std::min((int)st.searchText.size(), st.searchSelTo);
+            hasSel = b > a;
+        }
+        if (hasSel) {
+            st.searchText.erase((size_t)a, (size_t)(b - a));
+            st.searchCaret = a;
+            st.searchSelAll = false;
+            st.searchSelFrom = 0;
+            st.searchSelTo = 0;
+        }
+    }
+    if (st.searchCaret < 0) st.searchCaret = 0;
+    if (st.searchCaret > (int)st.searchText.size()) st.searchCaret = (int)st.searchText.size();
+    if (st.searchText.size() + (size_t)n > 120) return; // 上限，避免误按键糊满
+
+    st.searchText.insert((size_t)st.searchCaret, buf, (size_t)n);
+    st.searchCaret += n;
+
+    if (st.screen == Screen::Overview) refreshChanges();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+// ───────────────────────── 设置页字段内联编辑 ─────────────────────────
+//
+// 设置页的 int / path / string 三类型控件以前**只有显示、没有输入入口**
+// （`Act::SetInt` / `Act::SetPath` 定义了却零使用）。用户改不了扫描间隔、
+// 深度上限、黑名单路径、日志目录…… 只能去改数据库。
+//
+// 这里用"内联编辑"补齐：点字段 → 进入编辑态接管键盘 → 回车提交。
+// 提交统一走 `pt_set_setting`，所以校验矩阵 / 写库 / 回写 config.json /
+// 改扫描根后重启监控，全部与"正常改设置"走同一条路径，不存在第二套逻辑。
+
+void App::beginSetEdit(const std::string& key, const std::string& curValue) {
+    st.setEditKey = key;
+    st.setEditBuf = curValue;
+    st.setEditCaret = (int)curValue.size();
+    st.setEditError.clear();
+    // 编辑字段时取消搜索框焦点，避免两处同时吃键盘
+    st.searchBox.clear();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::commitSetEdit() {
+    if (st.setEditKey.empty()) return;
+    const std::string key = st.setEditKey;
+    const std::string val = st.setEditBuf;
+
+    // 先自己问一次校验结果，决定要不要退出编辑态。
+    //
+    // `setSetting` 返回 void（失败时把原因写进 SettingItem），但这里没有
+    // 对应的 SettingItem 指针（编辑态是独立状态机），所以直接用
+    // `pt_set_setting` 的返回码判断；成功后再让 `setSetting` 走一遍
+    // 它自己的联动逻辑（主题切换、refreshSettings 等）。
+    int32_t rc = pt_set_setting(key.c_str(), val.c_str());
+    if (rc == 0) {
+        st.setEditKey.clear();
+        st.setEditBuf.clear();
+        st.setEditError.clear();
+        // 走公共路径做联动（ui.theme 换肤等）
+        setSetting(key, val, nullptr);
+        setToast("已保存：" + key);
+    } else {
+        std::string err(512, '\0');
+        int32_t n = pt_last_error(&err[0], (int32_t)err.size());
+        if (n > 0) {
+            err.resize((size_t)n);
+            st.setEditError = err;
+        } else {
+            st.setEditError = "保存失败（值不合法？）";
+        }
+        setToast("未保存：" + st.setEditError);
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::cancelSetEdit() {
+    st.setEditKey.clear();
+    st.setEditBuf.clear();
+    st.setEditError.clear();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+bool App::setEditHandleChar(wchar_t ch) {
+    if (st.setEditKey.empty()) return false;
+    if (ch < 32 || ch == 127) return false;
+
+    char buf[8]{};
+    int n = WideCharToMultiByte(CP_UTF8, 0, &ch, 1, buf, (int)sizeof buf - 1, nullptr, nullptr);
+    if (n <= 0) return false;
+
+    // 长度上限：路径类最长给 512 字节，够用且防止误按键糊满
+    if (st.setEditBuf.size() + (size_t)n > 512) return true;
+
+    int caret = st.setEditCaret;
+    if (caret < 0) caret = 0;
+    if (caret > (int)st.setEditBuf.size()) caret = (int)st.setEditBuf.size();
+    st.setEditBuf.insert((size_t)caret, buf, (size_t)n);
+    st.setEditCaret = caret + n;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return true;
+}
+
+bool App::setEditHandleKey(int vk, bool ctrl) {
+    if (st.setEditKey.empty()) return false;
+    const int len = (int)st.setEditBuf.size();
+
+    auto prevChar = [&](int pos) {
+        int i = pos - 1;
+        while (i > 0 && ((unsigned char)st.setEditBuf[(size_t)i] & 0xC0) == 0x80) i--;
+        return i < 0 ? 0 : i;
+    };
+    auto nextChar = [&](int pos) {
+        if (pos >= (int)st.setEditBuf.size()) return (int)st.setEditBuf.size();
+        int i = pos + 1;
+        while (i < (int)st.setEditBuf.size() &&
+               ((unsigned char)st.setEditBuf[(size_t)i] & 0xC0) == 0x80)
+            i++;
+        return i;
+    };
+
+    if (vk == VK_RETURN) {
+        commitSetEdit();
+        return true;
+    }
+    if (vk == VK_ESCAPE) {
+        cancelSetEdit();
+        return true;
+    }
+    if (ctrl && vk == 'A') {
+        // 全选语义用"光标到末尾"近似：这类字段常见操作是整段替换
+        st.setEditCaret = len;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    if (ctrl && vk == 'V') {
+        if (OpenClipboard(hwnd_)) {
+            HANDLE h = GetClipboardData(CF_UNICODETEXT);
+            if (h) {
+                const wchar_t* p = (const wchar_t*)GlobalLock(h);
+                if (p) {
+                    char u8[1024]{};
+                    int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, u8, (int)sizeof u8 - 1,
+                                                nullptr, nullptr);
+                    if (n > 1) {
+                        // 去掉末尾 NUL 带来的多余字节
+                        std::string paste(u8, (size_t)(n - 1));
+                        if (st.setEditBuf.size() + paste.size() <= 512) {
+                            st.setEditBuf.insert((size_t)st.setEditCaret, paste);
+                            st.setEditCaret += (int)paste.size();
+                        }
+                    }
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    if (vk == VK_BACK) {
+        if (st.setEditCaret > 0) {
+            int from = prevChar(st.setEditCaret);
+            st.setEditBuf.erase((size_t)from, (size_t)(st.setEditCaret - from));
+            st.setEditCaret = from;
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    if (vk == VK_DELETE) {
+        if (st.setEditCaret < len) {
+            int to = nextChar(st.setEditCaret);
+            st.setEditBuf.erase((size_t)st.setEditCaret, (size_t)(to - st.setEditCaret));
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    if (vk == VK_LEFT) {
+        st.setEditCaret = prevChar(st.setEditCaret);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    if (vk == VK_RIGHT) {
+        st.setEditCaret = nextChar(st.setEditCaret);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    if (vk == VK_HOME) {
+        st.setEditCaret = 0;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    if (vk == VK_END) {
+        st.setEditCaret = len;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    return true;   // 编辑态下吞掉其它按键，避免误触全局快捷键
+}
+
+// 轻提示：动作结果反馈（2.5 秒后自动消失）
+void App::setToast(const std::string& msg) {
+    st.toast = msg;
+    st.toastUntil = (int64_t)GetTickCount64() + 2500;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+// 打开列表页：0 名单 / 1 规则 / 2 归档 / 3 索引库
+void App::openList(int kind) {
+    st.screen = Screen::List;
+    st.listKind = kind;
+    st.listOffset = 0;
+    // 归档没有独立侧栏入口，从待复核进入时高亮「待复核」
+    st.navSel = (kind == 0) ? 4 : (kind == 1) ? 5 : (kind == 3) ? 6 : 3;
+    refreshList();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::refreshList() {
+    std::string js;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int32_t need = pt_get_list_page_size(st.listKind);
+        if (need <= 0) return;
+        js.resize((size_t)need + 1);
+        int32_t got = pt_get_list_page(st.listKind, st.listOffset, 11, &js[0], (int32_t)js.size());
+        if (got >= 0) {
+            js.resize((size_t)got);
+            break;
+        }
+        js.clear();
+    }
+    if (js.empty()) return;
+
+    Json j = Json::parse(js);
+    listTotal = j["total"].asInt();
+    listRows.clear();
+    const Json& rows = j["rows"];
+    for (size_t i = 0; i < rows.size(); i++) {
+        const Json& rj = rows.at(i);
+        ListRowUI row;
+        row.id = rj["id"].asInt();
+        row.a = rj["a"].asStr();
+        row.b = rj["b"].asStr();
+        row.c = rj["c"].asStr();
+        row.enabled = (int)rj["enabled"].asInt();
+        listRows.push_back(std::move(row));
+    }
+
+    // 索引库页：追加进程内存两行（pt_mem_stats 的真实消费点）
+    if (st.listKind == 3) {
+        std::string mjs(256, '\0');
+        if (pt_mem_stats(&mjs[0], (int32_t)mjs.size()) > 0) {
+            Json mj = Json::parse(mjs);
+            st.memCommitMb = mj["commit_mb"].asInt();
+            st.memWorkingMb = mj["working_mb"].asInt();
+            ListRowUI r1;
+            r1.a = "进程内存（提交）";
+            r1.b = fmtInt(st.memCommitMb) + " MB（上限 1.5 GB）";
+            listRows.push_back(std::move(r1));
+            ListRowUI r2;
+            r2.a = "进程内存（工作集）";
+            r2.b = fmtInt(st.memWorkingMb) + " MB";
+            listRows.push_back(std::move(r2));
+            listTotal = (int64_t)listRows.size();
+        }
+    }
+}
+
+void App::refreshReport() {
+    std::string js;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int32_t need = pt_get_report_size();
+        if (need <= 0) return;
+        js.resize((size_t)need + 1);
+        int32_t got = pt_get_report(&js[0], (int32_t)js.size());
+        if (got >= 0) {
+            js.resize((size_t)got);
+            break;
+        }
+        js.clear();
+    }
+    if (js.empty()) return;
+
+    Json j = Json::parse(js);
+    report = ReportData();
+    report.days = (int)j["days"].asInt();
+    const Json& tr = j["trend14"];
+    for (size_t i = 0; i < tr.size() && i < 14; i++) report.trend14[i] = (int)tr.at(i).asInt();
+    report.kinds[0] = j["kinds"]["add"].asInt();
+    report.kinds[1] = j["kinds"]["mod"].asInt();
+    report.kinds[2] = j["kinds"]["del"].asInt();
+    report.kinds[3] = j["kinds"]["ren"].asInt();
+    const Json& vd = j["verdicts"];
+    for (size_t i = 0; i < vd.size(); i++) {
+        report.verdicts.emplace_back(vd.at(i)["key"].asStr(), vd.at(i)["count"].asInt());
+    }
+    report.dbMb = j["storage"]["db_mb"].asInt();
+    report.baseline = j["storage"]["baseline"].asInt();
+    report.changes = j["storage"]["changes"].asInt();
+    report.hashCount = j["storage"]["hash_count"].asInt();
+    report.hashBytes = j["storage"]["hash_bytes"].asInt();
+}
+
+void App::onClick(float x, float y) {
+    // 判定 / 时间 / 盘符 下拉：点菜单外关闭
+    if (st.verdictMenuOpen || st.rangeMenuOpen || st.volMenuOpen) {
+        bool inside = false;
+        for (auto& it : hits) {
+            if ((it.id == "vd-menu" || it.id == "rg-menu" || it.id == "vol-menu" ||
+                 it.id == "vd-btn" || it.id == "rg-btn" || it.id == "vol-btn") &&
+                it.contains(x, y)) {
+                inside = true;
+                break;
+            }
+        }
+        if (!inside) {
+            st.verdictMenuOpen = st.rangeMenuOpen = st.volMenuOpen = false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
+    // 搜索框失焦：点框外只清焦点，保留已输入的关键词（筛选结果继续生效）
+    if (!st.searchBox.empty()) {
+        bool onBox = false;
+        for (auto& it : hits) {
+            if ((it.id == "tb-search" || it.id == "rev-search" || it.id == "set-search" ||
+                 it.id == "search-clear") &&
+                it.contains(x, y)) {
+                onBox = true;
+                break;
+            }
+        }
+        if (!onBox) {
+            st.searchBox.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
+    // 皮肤菜单：点菜单外关闭
+    if (st.skinMenuOpen) {
+        bool inside = false;
+        for (auto& it : hits) {
+            if ((it.id == "skin-pick" || it.id == "skin-btn") && it.contains(x, y)) {
+                inside = true;
+                break;
+            }
+        }
+        if (!inside) {
+            st.skinMenuOpen = false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            // 不 return：让点击继续落到下层控件（比如导航项）
+        }
+    }
+
+    // 球菜单优先（浮层）
+    if (st.ballMenuOpen) {
+        // 点菜单外关闭
+        bool inside = (x >= 980 && x <= 980 + 218 && y >= 50 && y <= 50 + 120);
+        if (!inside) {
+            st.ballMenuOpen = false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
+    // 逆序匹配（后画的在上层）
+    for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+        if (!it->contains(x, y)) continue;
+
+        switch (it->act) {
+            case Act::NavOverview:
+                st.screen = Screen::Overview;
+                st.navSel = 0;
+                st.viewMode = ViewMode::List;
+                st.listScroll = 0;
+                refreshChanges();
+                break;
+            case Act::NavStream:
+                // 变更流 = 全部变更按列表铺开（不加风险过滤）
+                st.screen = Screen::Overview;
+                st.navSel = 1;
+                st.filter = FilterKind::All;
+                st.viewMode = ViewMode::List;
+                st.listScroll = 0;
+                refreshChanges();
+                break;
+            case Act::NavTimeline:
+                // 时间轴 = 同一批变更按时间倒序展开
+                st.screen = Screen::Overview;
+                st.navSel = 2;
+                st.viewMode = ViewMode::Timeline;
+                st.listScroll = 0;
+                refreshChanges();
+                break;
+            case Act::NavReview:
+                st.screen = Screen::Review;
+                st.navSel = 3;
+                // 进入待复核页时把滚动归零（否则从别处切回来会停在半页位置）
+                st.revScroll = 0;
+                st.reviewSortMenuOpen = false;
+                refreshBoard();
+                break;
+            case Act::NavWatchlist:
+                openList(0);
+                break;
+            case Act::NavRules:
+                openList(1);
+                break;
+            case Act::NavIndex:
+                openList(3);
+                break;
+            case Act::NavReport:
+                st.navSel = 7;
+                st.screen = Screen::Report;
+                refreshReport();
+                break;
+
+            case Act::StartScan: startScan(); break;
+            case Act::PauseScan: pauseScan(); break;
+            case Act::CancelScan: cancelScan(); break;
+            case Act::BallMenu:
+                st.ballMenuOpen = !st.ballMenuOpen;
+                break;
+            case Act::MenuPause: pauseScan(); st.ballMenuOpen = false; break;
+            case Act::MenuCancel: cancelScan(); st.ballMenuOpen = false; break;
+            case Act::MenuExpand:
+                st.screen = Screen::Scan;
+                st.ballMenuOpen = false;
+                refreshLogs();
+                break;
+            case Act::Theme:
+                applyTheme(!st.dark);
+                setSetting("ui.theme", st.dark ? "dark" : "light", nullptr);
+                break;
+            case Act::SkinMenu:
+                st.skinMenuOpen = !st.skinMenuOpen;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            case Act::SkinPick: {
+                Skin sk = skinAt((int)it->arg);
+                st.skin = sk;
+                st.skinMenuOpen = false;
+                applySkin(sk);
+                persistUiState();
+                break;
+            }
+            case Act::OpenSettings:
+                st.screen = Screen::Settings;
+                refreshSettings();
+                break;
+            case Act::CollapseScan:
+                st.screen = Screen::Overview;
+                if (st.scanState == ScanState::Idle) refreshSummary();
+                break;
+
+            case Act::Filter:
+                st.filter = (FilterKind)it->arg;
+                refreshChanges();
+                break;
+            case Act::ViewToggle:
+                st.viewMode =
+                    (st.viewMode == ViewMode::List) ? ViewMode::Timeline : ViewMode::List;
+                st.navSel = (st.viewMode == ViewMode::Timeline) ? 2 : 1;
+                st.listScroll = 0;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            case Act::ScrollList:
+                st.dragScroll = 1;
+                st.dragScrollY = y;
+                st.dragScrollVal = st.listScroll;
+                SetCapture(hwnd_);
+                break;
+            case Act::SelectRow:
+                st.selFileId = it->arg;
+                refreshDetail(it->arg);
+                break;
+            case Act::ToggleGroup:
+                for (auto& g : groups)
+                    if (g.dirKey == it->arg) g.collapsed = !g.collapsed;
+                break;
+            case Act::MetricCard:
+                if (it->arg == 99) {
+                    st.screen = Screen::Review;
+                    refreshBoard();
+                } else {
+                    st.filter = (FilterKind)it->arg;
+                    refreshChanges();
+                }
+                break;
+
+            case Act::CopyHash: {
+                // 复制完整 SHA-256（不要显示用的分段格式，用户拿去核对的
+                // 是裸的 64 位十六进制）
+                const std::string& hv = it->sarg;
+                if (hv.empty()) {
+                    setToast("该文件还没有计算哈希");
+                    break;
+                }
+                int n = MultiByteToWideChar(CP_UTF8, 0, hv.c_str(), -1, nullptr, 0);
+                if (n > 0 && OpenClipboard(hwnd_)) {
+                    EmptyClipboard();
+                    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)n * sizeof(wchar_t));
+                    if (hmem) {
+                        void* dst = GlobalLock(hmem);
+                        if (dst) {
+                            MultiByteToWideChar(CP_UTF8, 0, hv.c_str(), -1, (wchar_t*)dst, n);
+                            GlobalUnlock(hmem);
+                            SetClipboardData(CF_UNICODETEXT, hmem);
+                            hmem = nullptr;
+                        }
+                        if (hmem) GlobalFree(hmem);
+                    }
+                    CloseClipboard();
+                    setToast("SHA-256 已复制到剪贴板");
+                }
+                break;
+            }
+            case Act::CopyPath: {
+                if (!detail.path.empty()) {
+                    int n = MultiByteToWideChar(CP_UTF8, 0, detail.path.c_str(), -1, nullptr, 0);
+                    if (n > 0) {
+                        HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)n * sizeof(wchar_t));
+                        if (hmem) {
+                            void* dst = GlobalLock(hmem);
+                            if (dst) {
+                                MultiByteToWideChar(CP_UTF8, 0, detail.path.c_str(), -1,
+                                                    (wchar_t*)dst, n);
+                                GlobalUnlock(hmem);
+                                if (OpenClipboard(hwnd_)) {
+                                    EmptyClipboard();
+                                    SetClipboardData(CF_UNICODETEXT, hmem);
+                                    CloseClipboard();
+                                    hmem = nullptr;  // 所有权已交给系统
+                                }
+                            }
+                            if (hmem) GlobalFree(hmem);
+                        }
+                    }
+                }
+                break;
+            }
+
+            case Act::Verdict: setVerdict(it->sarg, "whitelist"); break;
+            case Act::Whitelist: addWhitelist(it->sarg); break;
+            case Act::Watch: toggleWatch(it->sarg, it->arg != 0); break;
+            case Act::Locate: locate(it->sarg); break;
+            case Act::Export: exportReport(); break;
+            case Act::SetEditBegin: {
+                // 点击设置页字段 → 进入内联编辑态，预填当前值
+                std::string cur;
+                for (const auto& grp : settings.groups) {
+                    for (const auto& si : grp.items) {
+                        if (si.key == it->sarg) {
+                            cur = si.value;
+                            break;
+                        }
+                    }
+                }
+                beginSetEdit(it->sarg, cur);
+                break;
+            }
+            case Act::SetEditCommit:
+                commitSetEdit();
+                break;
+            case Act::SetEditCancel:
+                cancelSetEdit();
+                break;
+            case Act::RevSelect:
+                // 选中待复核卡片（以前卡片 hit 是 Act::None，点击无任何反馈）
+                st.selReviewId = it->sarg;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            case Act::ReviewSortMenu:
+                st.reviewSortMenuOpen = !st.reviewSortMenuOpen;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            case Act::ReviewSortPick:
+                // 0 = 按风险，1 = 按时间（与 rule.sort_default 同义）
+                st.reviewSort = (int)it->arg;
+                st.reviewSortMenuOpen = false;
+                setSetting("rule.sort_default", st.reviewSort == 1 ? "time" : "risk", nullptr);
+                refreshBoard();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            case Act::BatchConfirm:
+            case Act::BatchIgnore: {
+                // 批量处理当前所有待复核卡片。
+                //
+                // 这两个按钮以前是 `Act::None`（点了没反应），而待复核
+                // 动辄上万条 —— 逐张点卡片的模型在真实数据量下不可行。
+                //
+                // 语义：
+                // - 全部确认 → verdict='confirmed'（"这些是正常变更"）
+                // - 批量忽略 → verdict='ignored'（"这些不用管"）
+                // 两者都会让卡片离开待复核（load_review_cards 只查 high/mid）
+                // 并进入归档，**不删除 changes 记录**（保留审计线索）。
+                const bool confirm = (it->act == Act::BatchConfirm);
+                const char* target = confirm ? "confirmed" : "ignored";
+                int okN = 0, failN = 0;
+                // 先拷一份 id：setVerdict 会 refreshBoard，不能边遍历边改容器
+                std::vector<std::string> ids;
+                ids.reserve(board.cards.size());
+                for (const auto& c : board.cards) ids.push_back(c.id);
+                if (ids.empty()) {
+                    setToast("当前没有待复核项");
+                    break;
+                }
+                for (const auto& id : ids) {
+                    if (pt_set_verdict(id.c_str(), target) == 0) {
+                        okN++;
+                    } else {
+                        failN++;
+                    }
+                }
+                refreshBoard();
+                refreshNav();
+                refreshChanges();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                setToast(std::string(confirm ? "已确认 " : "已忽略 ") + std::to_string(okN) +
+                         " 项" + (failN > 0 ? "（" + std::to_string(failN) + " 项失败）" : ""));
+                break;
+            }
+
+            // ── 搜索 / 筛选
+            case Act::SearchFocus: {
+                st.searchBox = it->sarg; // "top" / "review" / "settings"
+                st.searchSelAll = false;
+                st.verdictMenuOpen = false;
+                st.rangeMenuOpen = false;
+                st.volMenuOpen = false;
+
+                // 鼠标点进搜索框时，按点击位置定位光标，并记录拖选的锚点。
+                //
+                // 以前是固定把光标放到末尾（`searchCaret = size()`），
+                // 点中间某个字也跳到最后 —— 顺手做掉"点哪停哪"。
+                // 拿不到精确字符宽度时退化为"点左半边=开头、右半边=末尾"，
+                // 这比跳末尾可用得多，也不需要额外测量接口。
+                int caret = caretFromClickOnSearch(it->x, it->w, x);
+                st.searchCaret = caret;
+                st.searchDragAnchor = caret;
+                st.searchSelFrom = caret;
+                st.searchSelTo = caret;
+                break;
+            }
+            case Act::SearchClear:
+                st.searchText.clear();
+                st.searchBox.clear();
+                st.searchCaret = 0;
+                st.searchSelAll = false;
+                if (st.screen == Screen::Overview) refreshChanges();
+                break;
+            case Act::ToggleFold:
+                st.hideWhite = !st.hideWhite;
+                // 关掉折叠时清空逐条放行列表：此时全部显示，peek 没有意义
+                if (!st.hideWhite) st.whitePeek.clear();
+                refreshChanges();
+                setToast(st.hideWhite ? "已折叠白名单命中项" : "已显示全部变更（含白名单）");
+                break;
+            case Act::WhitePeek: {
+                // 单独放行某条被折叠的路径
+                if (!it->sarg.empty()) {
+                    bool exists = false;
+                    for (const auto& p : st.whitePeek)
+                        if (p == it->sarg) exists = true;
+                    if (!exists) st.whitePeek.push_back(it->sarg);
+                    refreshChanges();
+                    setToast("已单独显示该条目（其余白名单项仍折叠）");
+                }
+                break;
+            }
+            case Act::WhiteUnpeek: {
+                // 收回单独放行的路径
+                if (!it->sarg.empty()) {
+                    for (size_t i2 = 0; i2 < st.whitePeek.size(); ++i2) {
+                        if (st.whitePeek[i2] == it->sarg) {
+                            st.whitePeek.erase(st.whitePeek.begin() + (long)i2);
+                            break;
+                        }
+                    }
+                    refreshChanges();
+                    setToast("已重新折叠该条目");
+                }
+                break;
+            }
+            case Act::VolMenu: {
+                // 首次打开时拉一次卷列表（pt_list_volumes 的真实消费点）
+                if (st.volumes.empty()) {
+                    std::string vjs(4096, '\0');
+                    int32_t got = pt_list_volumes(&vjs[0], (int32_t)vjs.size());
+                    if (got > 0) {
+                        vjs.resize((size_t)got);
+                        Json vj = Json::parse(vjs);
+                        const Json& dr = vj["drives"];
+                        for (size_t i = 0; i < dr.size(); i++) st.volumes.push_back(dr.at(i).asStr());
+
+                        // 剩余空间（2026-11-22 新增）：`volumes` 与 `drives` 同序，
+                        // 逐个补上可读文案与剩余比例。
+                        st.volumeFreeText.clear();
+                        st.volumeFreeRatio.clear();
+                        const Json& vols = vj["volumes"];
+                        for (size_t i = 0; i < vols.size(); i++) {
+                            const Json& v = vols.at(i);
+                            std::string freeTxt = v["free_text"].asStr();
+                            std::string totalTxt = v["total_text"].asStr();
+                            char line[128];
+                            if (!freeTxt.empty() && !totalTxt.empty()) {
+                                snprintf(line, sizeof line, "剩余 %s / 共 %s",
+                                         freeTxt.c_str(), totalTxt.c_str());
+                            } else {
+                                snprintf(line, sizeof line, "容量未知");
+                            }
+                            st.volumeFreeText.push_back(line);
+
+                            double total = v["total"].asNum();
+                            double freeB = v["free"].asNum();
+                            st.volumeFreeRatio.push_back(
+                                total > 0 ? (float)(freeB / total) : 0.0f);
+                        }
+                    }
+                }
+                st.volMenuOpen = !st.volMenuOpen;
+                break;
+            }
+            case Act::VolPick:
+                setSetting("scan.root", st.volumes.empty() ? "C:\\" : st.volumes[(size_t)it->arg],
+                           nullptr);
+                st.volMenuOpen = false;
+                refreshSettings();
+                setToast("扫描根已切换到 " +
+                         (st.volumes.empty() ? std::string("C:\\") : st.volumes[(size_t)it->arg]) +
+                         "，下一轮扫描生效");
+                break;
+            case Act::VerdictMenu:
+                st.verdictMenuOpen = !st.verdictMenuOpen;
+                st.rangeMenuOpen = false;
+                break;
+            case Act::RangeMenu:
+                st.rangeMenuOpen = !st.rangeMenuOpen;
+                st.verdictMenuOpen = false;
+                break;
+            case Act::MenuPick:
+                if (it->sarg == "verdict") {
+                    st.filterVerdict = (int)it->arg;
+                    st.verdictMenuOpen = false;
+                    refreshChanges();
+                } else {
+                    st.filterRange = (int)it->arg;
+                    st.rangeMenuOpen = false;
+                    refreshChanges();
+                }
+                break;
+            case Act::ArchiveOpen:
+                openList(2);
+                break;
+
+            // ── 列表页动作（sarg = "kind:action"）
+            case Act::ListAction: {
+                int k = 0, act = 0;
+                if (sscanf(it->sarg.c_str(), "%d:%d", &k, &act) == 2) {
+                    if (pt_list_action(k, it->arg, act) == 0) {
+                        refreshList();
+                        refreshNav();
+                        const char* msg = (act == 2)   ? "已删除"
+                                          : (act == 1) ? "已启用"
+                                                       : "已停用";
+                        setToast(std::string(msg) + "（白名单/规则列表已刷新）");
+                    } else {
+                        std::string e(256, '\0');
+                        int32_t n = pt_last_error(&e[0], (int32_t)e.size());
+                        if (n > 0) {
+                            e.resize((size_t)n);
+                            setToast("操作失败：" + e);
+                        } else {
+                            setToast("操作失败");
+                        }
+                    }
+                }
+                break;
+            }
+            case Act::ListPage: {
+                int64_t no = (int64_t)st.listOffset + (int64_t)it->arg * 11;
+                if (no < 0) no = 0;
+                st.listOffset = (int)no;
+                refreshList();
+                break;
+            }
+            case Act::ReclaimNow:
+                pt_reclaim_now();
+                r.purgeCaches();
+                refreshList();
+                refreshReport();
+                break;
+
+            case Act::SetHeadReset: {
+                // sarg = "all" 表示全部；否则是当前分组名
+                const std::string grp = (it->sarg == "all") ? std::string() : it->sarg;
+                resetSettings(grp);
+                break;
+            }
+            case Act::ExportSettings:
+                exportSettings();
+                break;
+            case Act::ImportSettings:
+                importSettings();
+                break;
+
+            case Act::SetGroup:
+                st.setGroup = it->sarg;
+                st.setScroll = 0;
+                break;
+            case Act::SetBool: {
+                SettingItem* item = nullptr;
+                for (auto& g : settings.groups)
+                    for (auto& s : g.items)
+                        if (s.key == it->sarg) item = &s;
+                if (item) {
+                    setSetting(item->key, item->value == "true" ? "false" : "true", item);
+                }
+                break;
+            }
+            case Act::SetEnum: {
+                SettingItem* item = nullptr;
+                for (auto& g : settings.groups)
+                    for (auto& s : g.items)
+                        if (s.key == it->sarg) item = &s;
+                if (item && it->arg >= 0 && it->arg < (int64_t)item->options.size()) {
+                    setSetting(item->key, item->options[(size_t)it->arg], item);
+                }
+                break;
+            }
+            case Act::Browse: {
+                // 选择目录
+                BROWSEINFOW bi{};
+                bi.hwndOwner = hwnd_;
+                bi.lpszTitle = L"选择目录";
+                bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+                LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+                if (pidl) {
+                    wchar_t path[MAX_PATH]{};
+                    if (SHGetPathFromIDListW(pidl, path)) {
+                        std::string u8;
+                        int n = WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr);
+                        u8.resize((size_t)n);
+                        WideCharToMultiByte(CP_UTF8, 0, path, -1, &u8[0], n, nullptr, nullptr);
+                        if (!u8.empty() && u8.back() == '\0') u8.pop_back();
+                        for (auto& g : settings.groups)
+                            for (auto& s : g.items)
+                                if (s.key == it->sarg) setSetting(s.key, u8, &s);
+                    }
+                    CoTaskMemFree(pidl);
+                }
+                break;
+            }
+            default: break;
+        }
+
+        needRedraw = true;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+}
+
+// ════════════════════════════════════════════════
+// 刷新（FFI）
+// ════════════════════════════════════════════════
+
+void App::refreshSummary() {
+    std::string js;
+    if (!fetch(pt_get_summary, pt_get_summary_size, js)) return;
+    Json j = Json::parse(js);
+
+    const Json& series = j["series"];
+    for (int i = 0; i < 9; i++) {
+        summary.addSeries[i] = (int)series["add"].at((size_t)i).asInt();
+        summary.modSeries[i] = (int)series["mod"].at((size_t)i).asInt();
+        summary.delSeries[i] = (int)series["del"].at((size_t)i).asInt();
+    }
+    const Json& prev = j["prev"];
+    summary.prevAdd = prev["add"].asInt();
+    summary.prevMod = prev["mod"].asInt();
+    summary.prevDel = prev["del"].asInt();
+    summary.renamed = j["mv"].asInt();
+
+    const Json& rv = j["review"];
+    summary.reviewTotal = rv["total"].asInt();
+    summary.reviewHigh = rv["high"].asInt();
+    summary.reviewMid = rv["mid"].asInt();
+
+    const Json& sc = j["scan"];
+    summary.pct = (int)sc["pct"].asInt();
+    summary.scanState = (int)sc["state"].asInt();
+    summary.currentPath = sc["current_path"].asStr();
+    const Json& stats = sc["stats"];
+    summary.stEntries = stats["entries"].asInt();
+    summary.stUnstable = stats["unstable"].asInt();
+    summary.stSkipped = stats["skipped"].asInt();
+    // 哈希进度优先读专用 FFI（`pt_scan_hashed`）：
+    // summary 走的是 `pt_get_summary`，它要跑好几条 SQL，扫描期调用频率低；
+    // 而哈希计数是纯原子量，UI 每帧读一次都很便宜，能让"已算 N 个"实时跳动。
+    // JSON 里的 hashed 作为兜底（万一 FFI 不可用）。
+    summary.stHashed = pt_scan_hashed();
+    if (summary.stHashed == 0) summary.stHashed = stats["hashed"].asInt();
+    summary.stepNow = (int)sc["step"]["now"].asInt();
+    summary.stepTotal = (int)sc["step"]["total"].asInt();
+    summary.elapsedSec = sc["elapsed_sec"].asFloat();
+
+    st.scanState = (ScanState)summary.scanState;
+    st.scanPct = summary.pct;
+    st.curPath = summary.currentPath;
+
+    std::string sb = fetchFixed(pt_get_statusbar);
+    if (!sb.empty()) {
+        Json s = Json::parse(sb);
+        summary.baseline = s["baseline"].asInt();
+        summary.lastScanMs = s["last_scan_ms"].asInt();
+        summary.lastScanTs = s["last_scan_ts"].asInt();
+        summary.skippedRounds = s["skipped_rounds"].asInt();
+        summary.nextScanMin = s["next_scan_min"].asInt();
+        // 真实倒计时（后端调度器算的秒数），-1 表示定时扫描关闭。
+        // 状态栏据此渲染「下次扫描 mm:ss」或「定时扫描已关闭」。
+        // 用 -1 作为缺省值：老版本后端不返回该字段时也不至于显示成 0 秒。
+        summary.nextScanSec = s["next_scan_sec"].asInt(-1);
+        summary.autoScanCount = s["auto_scan_count"].asInt();
+        summary.pendingEvents = s["pending_events"].asInt();
+        summary.hashCount = s["hash_count"].asInt();
+        summary.hashBytes = s["hash_bytes"].asInt();
+        summary.whitelistCount = s["whitelist"].asInt();
+    }
+}
+
+void App::refreshNav() {
+    std::string js = fetchFixed(pt_get_nav_counts);
+    if (js.empty()) return;
+    Json j = Json::parse(js);
+    nav.review = j["review"].asInt();
+    nav.watchlist = j["watchlist"].asInt();
+    nav.rules = j["rules"].asInt();
+    nav.indexMb = j["index_mb"].asInt();
+    nav.timeline = j["timeline"].asInt();
+    nav.whitelist = j["whitelist"].asInt();
+    nav.recent = j["recent"].asInt();
+}
+
+// 本地时间「今天 0 点」的 Unix 毫秒（给时间范围下拉用；秒级精度足够过滤）
+static int64_t localTodayStartMs() {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    int64_t now = (int64_t)((u.QuadPart - 116444736000000000ULL) / 10000ULL);
+    SYSTEMTIME st2;
+    GetLocalTime(&st2);
+    int64_t secOfDay = (int64_t)st2.wHour * 3600 + (int64_t)st2.wMinute * 60 + st2.wSecond;
+    return now - secOfDay * 1000;
+}
+
+void App::refreshChanges() {
+    int32_t filter = (int32_t)st.filter;
+    // 判定下拉 → verdict 字符串；时间下拉 → since_ts
+    const char* verdict = "";
+    switch (st.filterVerdict) {
+        case 1: verdict = "high"; break;
+        case 2: verdict = "mid"; break;
+        case 3: verdict = "low"; break;
+        case 4: verdict = "whitelist"; break;
+        default: break;
+    }
+    int64_t sinceTs = 0;
+    if (st.filterRange == 1) {
+        sinceTs = localTodayStartMs();
+    } else if (st.filterRange == 2) {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        ULARGE_INTEGER u;
+        u.LowPart = ft.dwLowDateTime;
+        u.HighPart = ft.dwHighDateTime;
+        sinceTs = (int64_t)((u.QuadPart - 116444736000000000ULL) / 10000ULL) - 7LL * 86400000;
+    }
+    const char* query = st.searchText.c_str();
+
+    std::string js;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int32_t need = pt_get_changes_page_size_ex(filter, verdict, sinceTs, query);
+        if (need <= 0) return;
+        js.resize((size_t)need + 1);
+        // 单页 200 条：与后端 page_size 的估算上限一致，再大缓冲会不够
+        //
+        // 【逐条展开】`hide_white` 只在"没有单独放行的条目"时才交给 SQL。
+        // 一旦用户点了某条的「显示此项」，就必须拿**全量**（含白名单命中行），
+        // 否则那一行根本不在返回结果里，前端无从放行。
+        // 代价是数据量大时返回行数变多，但页面只取前 200 条，可接受。
+        const int hideWhiteArg = (st.hideWhite && st.whitePeek.empty()) ? 1 : 0;
+        int32_t got = pt_get_changes_page_ex(0, 200, filter, verdict, sinceTs, query,
+                                             hideWhiteArg, &js[0],
+                                             (int32_t)js.size());
+        if (got >= 0) {
+            js.resize((size_t)got);
+            break;
+        }
+        js.clear();
+    }
+    if (js.empty()) return;
+
+    Json j0 = Json::parse(js);
+    st.foldedCount = j0["folded"].asInt();
+
+    Json j = Json::parse(js);
+    changesTotal = j["total"].asInt();
+    groups.clear();
+
+    const Json& gs = j["groups"];
+    for (size_t i = 0; i < gs.size(); i++) {
+        const Json& gj = gs.at(i);
+        ChangeGroup g;
+        g.dirKey = gj["dir_key"].asInt();
+        g.path = gj["path"].asStr();
+        g.count = (int)gj["count"].asInt();
+        g.lastTs = gj["last_ts"].asInt();
+        g.alert = gj["alert"].asBool();
+        const Json& rows = gj["rows"];
+        for (size_t k = 0; k < rows.size(); k++) {
+            const Json& rj = rows.at(k);
+            ChangeRow row;
+            row.fileId = rj["file_id"].asInt();
+            row.name = rj["name"].asStr();
+            row.kind = rj["kind"].asStr();
+            row.size = (uint64_t)rj["size"].asInt();
+            row.hasDelta = !rj["size_delta"].isNull();
+            row.sizeDelta = rj["size_delta"].asInt();
+            row.mtime = rj["mtime"].asInt();
+            row.verdict = rj["verdict"].asStr();
+            row.whiteHit = (rj["white"].asInt() != 0);
+
+            // 「逐条展开」的前端过滤：
+            //   白名单折叠开启时，命中白名单的行默认不显示；
+            //   但如果用户在 `whitePeek` 里单独放行过这一条，就显示它。
+            //
+            // 为什么要在前端做：走 SQL 的 hide_white 是一刀切，
+            // 后端根本不会返回被折叠的行，前端就无从"单独放行某一条"。
+            if (st.hideWhite && row.whiteHit) {
+                // 用完整路径判断（组路径 + 文件名），与后端 white 标记同源
+                std::string fullPath = g.path;
+                if (!fullPath.empty() && fullPath.back() != '\\') fullPath.push_back('\\');
+                fullPath += row.name;
+                bool peek = false;
+                for (const auto& p : st.whitePeek) {
+                    if (p == fullPath) {
+                        peek = true;
+                        break;
+                    }
+                }
+                if (!peek) continue; // 默认折叠掉
+            }
+            g.rows.push_back(std::move(row));
+        }
+        // 整组都被折叠掉时不保留这个空分组（否则列表里会出现只有组头的空卡）
+        if (g.rows.empty()) continue;
+        // 默认收起：先看目录汇总，再决定展开哪个。
+        // `ui.group_expanded=true` 时改为默认展开（大批量浏览更顺手）。
+        g.collapsed = !st.uiGroupExpanded;
+        groups.push_back(std::move(g));
+    }
+
+    // 选中项如果不在新列表里（或首次进入），自动选一条并加载详情，
+    // 否则右侧永远是"未选中文件"的空面板。优先选"修改"项，更接近设计稿。
+    bool stillThere = false;
+    for (auto& g : groups)
+        for (auto& row : g.rows)
+            if (row.fileId == st.selFileId && st.selFileId != 0) stillThere = true;
+    if (!stillThere) {
+        st.selFileId = 0;
+        detail.valid = false;
+        const ChangeRow* pick = nullptr;
+        for (auto& g : groups) {
+            for (auto& row : g.rows) {
+                if (row.kind == "modified") {
+                    pick = &row;
+                    break;
+                }
+            }
+            if (pick) break;
+        }
+        if (!pick) {
+            for (auto& g : groups) {
+                if (!g.rows.empty()) {
+                    pick = &g.rows.front();
+                    break;
+                }
+            }
+        }
+        if (pick) {
+            st.selFileId = pick->fileId;
+            refreshDetail(st.selFileId);
+        }
+    }
+}
+
+void App::refreshBoard() {
+    std::string js = fetchFixed(pt_get_review_board, 64 * 1024);
+    if (js.empty()) return;
+    Json j = Json::parse(js);
+
+    board.high = (int)j["head"]["chips"]["high"].asInt();
+    board.mid = (int)j["head"]["chips"]["mid"].asInt();
+    board.ignored = (int)j["head"]["chips"]["ignored"].asInt();
+
+    board.cards.clear();
+    const Json& cs = j["cards"];
+    for (size_t i = 0; i < cs.size(); i++) {
+        const Json& c = cs.at(i);
+        ReviewCard rc;
+        rc.id = c["id"].asStr();
+        rc.level = c["level"].asStr();
+        rc.title = c["title"].asStr();
+        rc.ts = c["ts"].asInt();
+        rc.path = c["path"].asStr();
+        rc.size = (uint64_t)c["meta"]["size"].asInt();
+        rc.entryType = c["meta"]["entry_type"].asStr();
+        rc.source = c["meta"]["source"].asStr();
+        rc.signed_ = c["meta"]["signed"].asBool();
+        board.cards.push_back(std::move(rc));
+    }
+
+    board.archive.clear();
+    const Json& ar = j["archive"]["rows"];
+    for (size_t i = 0; i < ar.size(); i++) {
+        ArchiveRow r;
+        r.dot = ar.at(i)["dot"].asStr();
+        r.text = ar.at(i)["text"].asStr();
+        r.verdict = ar.at(i)["verdict"].asStr();
+        r.ts = ar.at(i)["ts"].asInt();
+        board.archive.push_back(std::move(r));
+    }
+
+    board.folded.clear();
+    const Json& fo = j["folded"]["rows"];
+    for (size_t i = 0; i < fo.size(); i++) {
+        ArchiveRow r;
+        r.dot = fo.at(i)["dot"].asStr();
+        r.text = fo.at(i)["text"].asStr();
+        r.verdict = fo.at(i)["verdict"].asStr();
+        r.ts = fo.at(i)["ts"].asInt();
+        board.folded.push_back(std::move(r));
+    }
+
+    const Json& pn = j["panel"];
+    for (int i = 0; i < 14; i++) board.trend14[i] = (int)pn["trend14"].at((size_t)i).asInt();
+    board.quotaCap = (int)pn["quota"]["cap"].asInt();
+    board.quotaUsed = (int)pn["quota"]["used"].asInt();
+    board.quotaPct = (int)pn["quota"]["pct"].asInt();
+    board.oldestHours = (int)pn["oldest_hours"].asInt();
+    board.rules.clear();
+    const Json& rl = pn["rules"];
+    for (size_t i = 0; i < rl.size(); i++) board.rules.push_back(rl.at(i).asStr());
+}
+
+void App::refreshSettings() {
+    std::string js = fetchFixed(pt_get_settings, 128 * 1024);
+    if (js.empty()) return;
+    Json j = Json::parse(js);
+
+    settings.groups.clear();
+    const Json& gs = j["groups"];
+    for (size_t i = 0; i < gs.size(); i++) {
+        SettingGroup g;
+        g.uiGroup = gs.at(i)["ui_group"].asStr();
+        const Json& items = gs.at(i)["items"];
+        for (size_t k = 0; k < items.size(); k++) {
+            const Json& it = items.at(k);
+            SettingItem s;
+            s.key = it["key"].asStr();
+            s.title = it["title"].asStr();
+            s.desc = it["desc"].asStr();
+            s.type = it["type"].asStr();
+            s.value = it["value"].asStr();
+            s.defaultValue = it["default"].asStr();
+            s.min = it["min"].asInt();
+            s.max = it["max"].asInt();
+            s.effect = it["effect"].asStr();
+            s.hardLocked = it["hard_locked"].asBool();
+            s.dangerous = it["dangerous"].asBool();
+            const Json& op = it["options"];
+            for (size_t m = 0; m < op.size(); m++) s.options.push_back(op.at(m).asStr());
+            g.items.push_back(std::move(s));
+        }
+        settings.groups.push_back(std::move(g));
+    }
+
+    settings.navsum.clear();
+    const Json& ns = j["navsum"]["rows"];
+    for (size_t i = 0; i < ns.size(); i++) {
+        NavSumRow r;
+        r.k = ns.at(i)["k"].asStr();
+        r.v = ns.at(i)["v"].asStr();
+        settings.navsum.push_back(std::move(r));
+    }
+    settings.progressPct = (int)j["navsum"]["progress_pct"].asInt();
+
+    applyUiSettings();
+}
+
+// 读取 ui.* 六项真正生效。
+//
+// 这批设置此前只有 catalog 条目、**没有任何执行方**：设置页能改、能存库、
+// 导入导出也能带走，但界面纹丝不动。这里统一从 pt_get_all_settings()
+// （55 项全量）读出来，应用到 AppState，渲染层按这些值画。
+//
+// 为什么不用 refreshSettings 那份（pt_get_settings 只含 27 项 UI 可见项）：
+// ui.font_scale 等 6 项里只有 ui.theme 进了 UI，其余靠 all_settings 才能拿到。
+void App::applyUiSettings() {
+    std::string js;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int32_t need = pt_get_all_settings_size();
+        if (need <= 0) return;
+        js.resize((size_t)need + 1);
+        int32_t got = pt_get_all_settings(&js[0], (int32_t)js.size());
+        if (got >= 0) {
+            js.resize((size_t)got);
+            break;
+        }
+        js.clear();
+    }
+    if (js.empty()) return;
+
+    Json j = Json::parse(js);
+    const Json& arr = j["settings"];
+    if (!arr.isArr()) return;
+
+    for (size_t i = 0; i < arr.size(); i++) {
+        const Json& it = arr.at(i);
+        std::string key = it["key"].asStr();
+        std::string val = it["value"].asStr();
+        if (key == "ui.font_scale") {
+            st.uiFontScale = std::clamp(atoi(val.c_str()), 80, 150);
+        } else if (key == "ui.scrollbar_width") {
+            st.uiScrollbarWidth = std::clamp(atoi(val.c_str()), 4, 16);
+        } else if (key == "ui.animations") {
+            st.uiAnimations = (val != "false");
+        } else if (key == "ui.group_expanded") {
+            st.uiGroupExpanded = (val == "true");
+        } else if (key == "ui.group_preview_count") {
+            st.uiGroupPreview = std::clamp(atoi(val.c_str()), 1, 20);
+        } else if (key == "ui.language") {
+            st.uiLanguage = val;
+        }
+    }
+
+    // 字体缩放必须落到 Renderer 上：所有文字都在设备空间按 fontScale_ 绘制，
+    // 只改 AppState 不会让任何文字变大变小。
+    r.setFontScale((float)st.uiFontScale / 100.0f);
+}
+
+void App::refreshLogs() {
+    std::string js((size_t)64 * 1024, '\0');
+    int32_t got = pt_get_log_tail(60, &js[0], (int32_t)js.size());
+    if (got < 0) return;
+    js.resize((size_t)got);
+    Json j = Json::parse(js);
+    logs.clear();
+    const Json& rows = j["rows"];
+    for (size_t i = 0; i < rows.size(); i++) {
+        LogRow r;
+        r.ts = rows.at(i)["ts"].asInt();
+        r.tag = rows.at(i)["tag"].asStr();
+        r.text = rows.at(i)["text"].asStr();
+        logs.push_back(std::move(r));
+    }
+}
+
+void App::refreshDetail(int64_t fileId) {
+    std::string js((size_t)32 * 1024, '\0');
+    int32_t got = pt_get_file_detail(fileId, &js[0], (int32_t)js.size());
+    if (got < 0) {
+        detail.valid = false;
+        return;
+    }
+    js.resize((size_t)got);
+    Json j = Json::parse(js);
+
+    detail.valid = true;
+    detail.fileId = j["file_id"].asInt();
+    detail.path = j["path"].asStr();
+    detail.name = j["name"].asStr();
+    detail.size = (uint64_t)j["size"].asInt();
+    detail.sizeDelta = j["size_delta"].asInt();
+    detail.mtime = j["mtime"].asInt();
+    detail.firstSeen = j["first_seen"].asInt();
+    detail.attrs = (uint32_t)j["attrs"].asInt();
+    detail.entryType = j["entry_type"].asStr();
+    detail.watched = j["watched"].asBool();
+    detail.hashValue = j["hash"]["value"].asStr();
+    detail.hashOk = j["hash"]["ok"].asBool();
+    detail.hashAlgo = j["hash"]["algo"].asStr();
+    detail.hashSize = (uint64_t)j["hash"]["size"].asInt();
+    detail.hashMtime = j["hash"]["mtime"].asInt();
+    detail.verdict = j["verdict"]["value"].asStr();
+    detail.reason = j["verdict"]["reason"].asStr();
+
+    // 签名校验（P1-2）：WinVerifyTrust 同步验签，几十毫秒，
+    // 只在换文件时做一次（path 相同直接复用），不放到列表/扫描循环里。
+    if (detail.signPath != detail.path) {
+        detail.signPath = detail.path;
+        std::string sj(512, '\0');
+        int32_t sgot = pt_verify_signature(detail.path.c_str(), &sj[0], (int32_t)sj.size());
+        if (sgot > 0) {
+            sj.resize((size_t)sgot);
+            Json s = Json::parse(sj);
+            detail.signStatus = s["status"].asStr();
+            detail.signText = s["text"].asStr();
+        } else {
+            detail.signStatus = "unknown";
+            detail.signText = "校验失败";
+        }
+    }
+
+    detail.timeline.clear();
+    const Json& tl = j["timeline"];
+    for (size_t i = 0; i < tl.size(); i++) {
+        FileDetail::TL t;
+        t.ts = tl.at(i)["ts"].asInt();
+        t.kind = tl.at(i)["kind"].asStr();
+        t.text = tl.at(i)["text"].asStr();
+        detail.timeline.push_back(std::move(t));
+    }
+}
+
+// Win11 标题栏跟随主题：深色模式开关 + 标题栏/边框/文字三色。
+// 老系统上这些属性不存在，调用会返回非 0，忽略即可。
+static void applyTitlebarTheme(HWND hwnd, bool dark, SkColor bg, SkColor text) {
+    BOOL useDark = dark ? TRUE : FALSE;
+    HRESULT hr20 = DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &useDark,
+                                         sizeof useDark);
+    // Win10 1809 之前用 19
+    DwmSetWindowAttribute(hwnd, 19, &useDark, sizeof useDark);
+
+    auto toColorref = [](SkColor c) -> COLORREF {
+        return RGB(SkColorGetR(c), SkColorGetG(c), SkColorGetB(c));
+    };
+    COLORREF cap = toColorref(bg);
+    COLORREF txt = toColorref(text);
+    COLORREF bdr = toColorref(bg);
+    DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &cap, sizeof cap);
+    DwmSetWindowAttribute(hwnd, 36 /*DWMWA_TEXT_COLOR*/, &txt, sizeof txt);
+    DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &bdr, sizeof bdr);
+
+    // 非客户区重绘，否则要等拖动才变色
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
+    // 诊断：DWM 属性在不支持的系统上返回 E_INVALIDARG，写日志便于排查
+    char lg[160];
+    snprintf(lg, sizeof lg, "titlebar:dark=%d bg=%06X hr=%ld", dark ? 1 : 0, (unsigned)bg,
+             (long)hr20);
+    diag::stage(lg);
+}
+
+void App::applyTheme(bool dark) {
+    st.dark = dark;
+    r.setDark(dark);
+    r.purgeCaches(); // 换主题必须清缓存，否则圆角/描边串色
+    syncTitlebarTheme();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::syncTitlebarTheme() {
+    if (!hwnd_) return;
+    const Theme& t = r.t();
+    // 标题栏要和"应用自己的顶栏"连成一片，所以取顶栏的底色（深色 Side / 浅色 Card），
+    // 而不是取侧栏。取侧栏(近白)会让标题栏和顶栏之间出现一道色差。
+    SkColor barBg = st.dark ? t.Side : t.Card;
+    applyTitlebarTheme(hwnd_, st.dark, barBg, t.Ink2);
+}
+
+// ════════════════════════════════════════════════
+// 动作
+// ════════════════════════════════════════════════
+
+void App::startScan() {
+    int32_t rc = pt_scan_start();
+    if (rc == 0) {
+        st.scanState = ScanState::Running;
+        st.ballMenuOpen = false;
+        summary.pct = 0;
+        // 点击「立即扫描」直接进扫描页 —— 基准设计里第一步扫描就是全屏进度页。
+        // 之前必须先点顶栏的小圆球再点"展开"才看得到，等于扫描全程无反馈。
+        st.screen = Screen::Scan;
+        refreshLogs();
+    } else {
+        std::string err(512, '\0');
+        int32_t n = pt_last_error(&err[0], (int32_t)err.size());
+        if (n > 0) {
+            err.resize((size_t)n);
+            lastError = err;
+        }
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::pauseScan() {
+    if (pt_scan_pause() == 0) st.scanState = ScanState::Paused;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::cancelScan() {
+    if (pt_scan_cancel() == 0) st.scanState = ScanState::Cancelled;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::setVerdict(const std::string& id, const std::string& v) {
+    if (pt_set_verdict(id.c_str(), v.c_str()) == 0) {
+        // 联动：重拉 board + 侧栏计数
+        refreshBoard();
+        refreshNav();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void App::addWhitelist(const std::string& path) {
+    if (path.empty()) return;
+    if (pt_add_whitelist(path.c_str(), "手动加入") == 0) {
+        refreshChanges();
+        refreshNav();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void App::toggleWatch(const std::string& path, bool on) {
+    if (path.empty()) return;
+    if (pt_toggle_watch(path.c_str(), on ? 1 : 0) == 0) {
+        detail.watched = on;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void App::locate(const std::string& path) {
+    if (path.empty()) return;
+    // 归档/历史条目的路径可能已被删除：先确认存在，再决定是否打开资源管理器
+    std::wstring wp = utf8ToW(path);
+    if (GetFileAttributesW(wp.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        setToast("文件已不存在：" + path);
+        return;
+    }
+    pt_locate_file(path.c_str());
+}
+
+void App::exportReport() {
+    wchar_t file[MAX_PATH]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"CSV 文件\0*.csv\0JSON 文件\0*.json\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"csv";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    std::string u8;
+    int n = WideCharToMultiByte(CP_UTF8, 0, file, -1, nullptr, 0, nullptr, nullptr);
+    u8.resize((size_t)n);
+    WideCharToMultiByte(CP_UTF8, 0, file, -1, &u8[0], n, nullptr, nullptr);
+    if (!u8.empty() && u8.back() == '\0') u8.pop_back();
+
+    int kind = (ofn.nFilterIndex == 2) ? 1 : 0;
+    if (pt_export_report(u8.c_str(), kind) == 0) {
+        setToast("已导出到 " + u8);
+    } else {
+        std::string e(256, '\0');
+        int32_t en = pt_last_error(&e[0], (int32_t)e.size());
+        if (en > 0) {
+            e.resize((size_t)en);
+            setToast("导出失败：" + e);
+        } else {
+            setToast("导出失败");
+        }
+    }
+}
+
+// 恢复默认：group 为空 = 全部。路径类项跳过 —— 它们由安装位置决定，
+// 重置成空会把数据库指回 <软件根>\data，属于"换库"而不是"恢复偏好"。
+int App::resetSettings(const std::string& group) {
+    int n = 0;
+    for (auto& g : settings.groups) {
+        if (!group.empty() && g.uiGroup != group) continue;
+        for (auto& s : g.items) {
+            if (s.hardLocked) continue;
+            if (s.type == "path") continue;
+            if (s.value == s.defaultValue) continue;
+            if (pt_set_setting(s.key.c_str(), s.defaultValue.c_str()) == 0) n++;
+        }
+    }
+    refreshSettings();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return n;
+}
+
+// ────────────────────────────────────────────────────────────
+// 配置导出 / 导入
+//
+// 文件格式（pantrace-settings / formatVersion 1）刻意做成「只看 key」：
+// 导入端按 key 逐项合并，所以跨版本、跨机器都能用：
+//   - 未知 key（新版本文件 → 旧版本）       → 跳过，不报错
+//   - 文件里没有的 key（旧文件 → 新版本）   → 保持当前值，不重置
+//   - 值非法（被校验矩阵拒绝）              → 跳过并记入报告
+//   - 路径类设置本机不存在（跨系统导入）     → 跳过并记入报告，不写坏配置
+// 元字段（format/formatVersion/platform/appVersion...）只做提示，导入时不 hard fail。
+// ────────────────────────────────────────────────────────────
+
+namespace {
+
+std::string jsonEsc(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if ((unsigned char)c < 0x20) {
+                    char b[8];
+                    snprintf(b, sizeof b, "\\u%04x", (unsigned)(unsigned char)c);
+                    o += b;
+                } else {
+                    o.push_back(c);
+                }
+        }
+    }
+    return o;
+}
+
+// Json 值 → 字符串（导入时容错：数字/布尔也能落进字符串设置）
+std::string jsonToString(const Json& v) {
+    if (v.type() == Json::T::Str) return v.asStr();
+    if (v.type() == Json::T::Bool) return v.asBool() ? "true" : "false";
+    if (v.type() == Json::T::Num) {
+        double d = v.asNum();
+        long long i = (long long)d;
+        if ((double)i == d) return std::to_string(i);
+        char b[64];
+        snprintf(b, sizeof b, "%.6g", d);
+        return b;
+    }
+    return std::string();
+}
+
+std::string nowLocalText() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char b[64];
+    snprintf(b, sizeof b, "%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour,
+             st.wMinute, st.wSecond);
+    return b;
+}
+
+// 当前 Unix 毫秒（导出文件的时间戳，跨系统也能读懂）
+int64_t unixMsNow() {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return (int64_t)((u.QuadPart - 116444736000000000ULL) / 10000ULL);
+}
+
+// 把导入报告追加到 <软件根>\log\settings-import.log（UTF-8，便于排查）
+void appendImportLog(const std::wstring& rootDir, const std::string& text) {
+    std::wstring path = rootDir + L"\\log\\settings-import.log";
+    CreateDirectoryW((rootDir + L"\\log").c_str(), nullptr);
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0;
+    std::string s = "---- " + nowLocalText() + " ----\r\n" + text + "\r\n";
+    WriteFile(h, s.data(), (DWORD)s.size(), &w, nullptr);
+    CloseHandle(h);
+}
+
+} // namespace
+
+bool App::exportSettingsTo(const std::string& path, std::string& err) {
+    // 1) 从后端取全部 55 项（含不进 UI 的高级项）
+    std::string js;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int32_t need = pt_get_all_settings_size();
+        if (need <= 0) {
+            err = "后端未就绪，无法读取配置";
+            return false;
+        }
+        js.resize((size_t)need + 1);
+        int32_t got = pt_get_all_settings(&js[0], (int32_t)js.size());
+        if (got >= 0) {
+            js.resize((size_t)got);
+            break;
+        }
+        js.clear();
+    }
+    if (js.empty()) {
+        err = "读取配置失败";
+        return false;
+    }
+
+    Json j = Json::parse(js);
+    const Json& arr = j["settings"];
+    if (!arr.isArr() || arr.size() == 0) {
+        err = "后端返回的配置为空";
+        return false;
+    }
+
+    // 2) 写出带元信息的稳定格式
+    std::string out;
+    out += "{\n";
+    out += "  \"format\": \"pantrace-settings\",\n";
+    out += "  \"formatVersion\": 1,\n";
+    out += "  \"app\": \"PanTrace\",\n";
+    out += "  \"schema\": 4,\n";
+    out += "  \"platform\": \"windows-x64\",\n";
+    out += "  \"exportedAt\": " + std::to_string((long long)unixMsNow()) + ",\n";
+    out += "  \"exportedAtLocal\": \"" + jsonEsc(nowLocalText()) + "\",\n";
+    out += "  \"settingsCount\": " + std::to_string((int)arr.size()) + ",\n";
+    out +=
+        "  \"compat\": \"按 key 合并：未知项跳过 / 文件缺失项保持当前值 / 路径不存在跳过；"
+        "格式版本仅作提示\",\n";
+    out += "  \"settings\": [\n";
+    for (size_t i = 0; i < arr.size(); i++) {
+        const Json& it = arr.at(i);
+        out += "    {\"key\": \"" + jsonEsc(it["key"].asStr()) + "\", \"value\": \"" +
+               jsonEsc(it["value"].asStr()) + "\", \"kind\": \"" + jsonEsc(it["kind"].asStr()) +
+               "\", \"default\": \"" + jsonEsc(it["default"].asStr()) + "\", \"effect\": \"" +
+               jsonEsc(it["effect"].asStr()) + "\"";
+        const std::string title = it["title"].asStr();
+        if (!title.empty()) out += ", \"title\": \"" + jsonEsc(title) + "\"";
+        out += "}";
+        if (i + 1 < arr.size()) out += ",";
+        out += "\n";
+    }
+    out += "  ]\n}\n";
+
+    std::wstring wp = utf8ToW(path);
+    FILE* f = _wfopen(wp.c_str(), L"wb");
+    if (!f) {
+        err = "无法写入文件（路径不可写？）：" + path;
+        return false;
+    }
+    fwrite(out.data(), 1, out.size(), f);
+    fclose(f);
+    return true;
+}
+
+int App::importSettingsFrom(const std::string& path, std::string& report) {
+    std::wstring wp = utf8ToW(path);
+    FILE* f = _wfopen(wp.c_str(), L"rb");
+    if (!f) {
+        report = "无法打开文件：" + path;
+        return -1;
+    }
+    std::string text;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        text.append(buf, n);
+        if (text.size() > 4u * 1024 * 1024) { // 防御：配置文件不该超过 4MB
+            fclose(f);
+            report = "文件过大（>4MB），已中止";
+            return -1;
+        }
+    }
+    fclose(f);
+    // 去 UTF-8 BOM
+    if (text.size() >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB &&
+        (unsigned char)text[2] == 0xBF) {
+        text.erase(0, 3);
+    }
+
+    Json root = Json::parse(text);
+    if (!root.isObj()) {
+        report = "不是合法的设置文件（JSON 解析失败或根节点不是对象）";
+        return -1;
+    }
+
+    // 3) 兼容三种形态：settings 数组（标准）/ settings 对象 / 根对象就是 key→value（早期导出）
+    struct Pair {
+        std::string key, value;
+    };
+    std::vector<Pair> pairs;
+    const Json& arr = root["settings"];
+    if (arr.isArr()) {
+        for (size_t i = 0; i < arr.size(); i++) {
+            const Json& it = arr.at(i);
+            Pair p;
+            p.key = it["key"].asStr();
+            p.value = jsonToString(it["value"]);
+            if (!p.key.empty()) pairs.push_back(std::move(p));
+        }
+    } else if (arr.isObj()) {
+        for (auto& kv : arr.entries()) {
+            pairs.push_back({kv.first, jsonToString(kv.second)});
+        }
+    } else {
+        // 早期版本导出的就是扁平 {key: value}
+        for (auto& kv : root.entries()) {
+            if (kv.first == "format" || kv.first == "formatVersion" || kv.first == "app" ||
+                kv.first == "schema" || kv.first == "platform" || kv.first == "exportedAt" ||
+                kv.first == "exportedAtLocal" || kv.first == "settingsCount" ||
+                kv.first == "compat")
+                continue;
+            pairs.push_back({kv.first, jsonToString(kv.second)});
+        }
+    }
+    if (pairs.empty()) {
+        report = "文件里没有可导入的设置项";
+        return -1;
+    }
+
+    // 4) 逐项应用（后端负责校验/路径存在性判断）
+    int applied = 0, unknown = 0, invalid = 0, missingPath = 0;
+    std::string detail;
+    for (auto& p : pairs) {
+        int32_t rc = pt_import_setting(p.key.c_str(), p.value.c_str());
+        if (rc == 0) {
+            applied++;
+            continue;
+        }
+        std::string why(256, '\0');
+        int32_t en = pt_last_error(&why[0], (int32_t)why.size());
+        if (en > 0) {
+            why.resize((size_t)en);
+        } else {
+            why = "未提供原因";
+        }
+        const char* tag = "无效";
+        if (rc == 1) {
+            unknown++;
+            tag = "未知项";
+        } else if (rc == 2) {
+            invalid++;
+            tag = "值非法";
+        } else if (rc == 3) {
+            missingPath++;
+            tag = "路径不存在";
+        } else {
+            invalid++;
+            tag = "写入失败";
+        }
+        detail += "[" + std::string(tag) + "] " + p.key + " = " + p.value + "  // " + why + "\n";
+    }
+
+    // 5) 收尾：刷新界面/主题，写报告
+    refreshSettings();
+    refreshNav();
+    refreshSummary();
+    for (auto& g : settings.groups) {
+        for (auto& s : g.items) {
+            if (s.key == "ui.theme" && s.value == "dark") applySkin(Skin::Dark);
+            if (s.key == "ui.theme" && s.value == "light") applySkin(Skin::Light);
+        }
+    }
+
+    char head[512];
+    snprintf(head, sizeof head,
+             "导入完成：应用 %d 项；跳过 %d 项（未知 %d / 非法 %d / 路径不存在 %d）",
+             applied, unknown + invalid + missingPath, unknown, invalid, missingPath);
+    report = head;
+    std::string logText = std::string(head) + "\n源文件：" + path + "\n";
+    if (!detail.empty()) logText += "---- 跳过明细 ----\n" + detail;
+    appendImportLog(rootDir, logText);
+    return applied;
+}
+
+void App::exportSettings() {
+    wchar_t file[MAX_PATH] = L"pantrace-settings.json";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"PanTrace 设置文件\0*.json\0所有文件\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"导出设置（全版本兼容）";
+    ofn.lpstrDefExt = L"json";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    std::string path;
+    int n = WideCharToMultiByte(CP_UTF8, 0, file, -1, nullptr, 0, nullptr, nullptr);
+    path.resize((size_t)n);
+    WideCharToMultiByte(CP_UTF8, 0, file, -1, &path[0], n, nullptr, nullptr);
+    if (!path.empty() && path.back() == '\0') path.pop_back();
+
+    std::string err;
+    if (exportSettingsTo(path, err)) {
+        setToast("设置已导出：" + path);
+    } else {
+        lastError = err;
+        setToast("导出失败：" + err);
+    }
+}
+
+void App::importSettings() {
+    wchar_t file[MAX_PATH]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"PanTrace 设置文件\0*.json\0所有文件\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"导入设置（按 key 合并，未知/无效项自动跳过）";
+    ofn.lpstrDefExt = L"json";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    std::string path;
+    int n = WideCharToMultiByte(CP_UTF8, 0, file, -1, nullptr, 0, nullptr, nullptr);
+    path.resize((size_t)n);
+    WideCharToMultiByte(CP_UTF8, 0, file, -1, &path[0], n, nullptr, nullptr);
+    if (!path.empty() && path.back() == '\0') path.pop_back();
+
+    std::string report;
+    int applied = importSettingsFrom(path, report);
+    setToast(report.empty() ? std::string("导入失败") : report);
+    if (applied < 0) lastError = report;
+}
+
+void App::setSetting(const std::string& key, const std::string& value, SettingItem* item) {
+    int32_t rc = pt_set_setting(key.c_str(), value.c_str());
+    if (rc == 0) {
+        if (item) {
+            item->value = value;
+            item->error = false;
+            item->errorMsg.clear();
+        }
+        if (key == "ui.theme") {
+            if (value == "dark") applySkin(Skin::Dark);
+            else if (value == "light") applySkin(Skin::Light);
+        }
+        refreshSettings();
+    } else {
+        std::string err(512, '\0');
+        int32_t n = pt_last_error(&err[0], (int32_t)err.size());
+        if (n > 0) {
+            err.resize((size_t)n);
+            if (item) {
+                item->error = true;
+                item->errorMsg = err;
+            } else {
+                lastError = err;
+            }
+        }
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+// ════════════════════════════════════════════════
+// 定时器：扫描进度
+// ════════════════════════════════════════════════
+
+void App::tick() {
+    if (!backendReady) return;
+
+    int32_t pct = 0, state = 0;
+    pt_scan_progress(&pct, &state);
+
+    bool changed = false;
+    if (pct != summary.pct || state != summary.scanState) changed = true;
+
+    bool wasRunning = (st.scanState == ScanState::Running || st.scanState == ScanState::Paused);
+    st.scanState = (ScanState)state;
+    summary.pct = pct;
+    summary.scanState = state;
+    st.scanPct = pct;   // 顶栏扫描球直接读这个，之前从没在 tick 里同步过，永远显示 0
+
+    // 扫描进行中：只拉原子量（不碰 DB），否则每 150 ms 一次全量 summary 会
+    // 和扫描线程抢 SQLite 写锁，把扫描速度拖垮一半以上。
+    if (state == 1 || state == 2) {
+        int64_t ent = 0, uns = 0, skp = 0, el = 0;
+        char pathBuf[1024]{};
+        pt_scan_stats(&ent, &uns, &skp, &el, pathBuf, (int32_t)sizeof pathBuf);
+
+        if (ent != summary.stEntries || el != (int64_t)(summary.elapsedSec * 1000)) changed = true;
+        summary.stEntries = ent;
+        summary.stUnstable = uns;
+        summary.stSkipped = skp;
+        summary.elapsedSec = (float)el / 1000.0f;
+        if (pathBuf[0]) summary.currentPath = pathBuf;
+    }
+
+    // 扫描结束 → 联动刷新（§8 跨屏联动）
+    if (wasRunning && state == 0) {
+        refreshSummary();
+        refreshNav();
+        refreshChanges();
+        refreshBoard();
+        pt_reclaim_now(); // T1 全套回收
+        r.purgeCaches();
+        changed = true;
+    }
+
+    // 状态栏「下次扫描 mm:ss」实时倒计时。
+    //
+    // `nextScanSec` 只在 refreshSummary() 时填充，而那只在扫描结束等
+    // 少数时机调用 —— 倒计时在界面上是静止的。这里用专用的轻量 FFI
+    // 每 150 ms 读一次原子量，秒数变化时重绘。
+    {
+        int64_t left = pt_next_scan_sec();
+        if (left != summary.nextScanSec) {
+            summary.nextScanSec = left;
+            changed = true;
+        }
+    }
+
+    // 搜索框获得焦点时让光标闪烁（150ms 定时器驱动重绘）
+    //
+    // 用 FALSE：我们是全自绘（Skia 画满整个客户区），不需要系统擦背景。
+    // 用 TRUE 会让每 150 ms 都触发一次 WM_ERASEBKGND + 全窗口重绘，
+    // 在低配机器上有可感知的额外开销。
+    if (!st.searchBox.empty()) InvalidateRect(hwnd_, nullptr, FALSE);
+
+    // Toast 到期 → 清掉并重绘
+    if (!st.toast.empty() && (int64_t)GetTickCount64() >= st.toastUntil) {
+        st.toast.clear();
+        changed = true;
+    }
+
+    // 只有数值真的变了才重绘（否则 150ms 定时器会拖满 CPU）
+    if (changed) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+} // namespace pt

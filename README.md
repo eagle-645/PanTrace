@@ -1,0 +1,221 @@
+# 盘迹 PanTrace · v0.1.0
+
+> Windows 文件变更监控工具 · 单进程 · C++ Skia 软件光栅 + Rust 后端 · 零网络请求
+> **完全开源（MIT）**，欢迎贡献。
+
+---
+
+## 写在前面
+
+> 这个项目完全为 deepseek 生成，个人纯小白。因为 win 系统几乎所有程序都会把缓存等等写入 C 盘，我的愿景是这个程序可以实现原生启动，运行内存极低，并且实现监控 C 盘的文件写入，能留痕。程序卸载删除不干净，盘迹可以查到残留在哪，助力用户控制 C 盘的容量，因为个人是完全小白，说实话目前的状态我是不满意度，我也在微调，如果有大佬帮忙维护开发那就太棒了。
+
+如果你也被 C 盘膨胀、卸载残留这些问题困扰，这个工具就是为你做的。
+代码由 AI 生成，目前还有很多不完善的地方，我也在一点点微调。欢迎任何形式的贡献 —— 提 Issue、提 PR，或者直接接管维护，我都非常欢迎。
+
+---
+
+![变更概览](docs/01-overview.jpg)
+
+---
+
+## 它做什么
+
+盘迹在软件根目录旁建一个 SQLite 索引，记录"哪些文件在什么时候发生过什么变化"。
+它不上传任何数据，不弹广告，不依赖 .NET / Electron / WebView2，
+双击即用，卸载 = 删目录。
+
+**当前默认扫描范围是 5 个常用目录**（桌面 / 文档 / 下载 / 图片 / Temp）——
+这是绝大多数真实变更发生的地方。实测约 378 条、首轮 2 秒、库仅 0.28 MB。
+需要整盘监控时，在设置页把「扫描根」改成 `C:\` 即可。
+
+![设置](docs/03-settings.jpg)
+
+---
+
+## 特性
+
+- **原生启动、极低占用**：空闲私有提交约 **9.9 MB**（任务管理器「内存」列约 4.0 MB），
+  扫描峰值约 **48.9 MB**；扫描结束自动 `EmptyWorkingSet` 把物理页还给系统
+- **监控驱动更新**：`ReadDirectoryChangesW` 递归监听，文件一变就自动排一次扫描
+  （3 秒静默窗口 + 5 秒最小间隔防抖）；缓冲区溢出会立即安排重扫，不静默漏变化
+- **定时自动扫描**：按 `scan.interval_sec` 周期触发；基线为空时启动即扫
+- **流式差异**：按 `path` 双指针归并，内存与文件数解耦；分块落库让 34 万条变更的峰值从 254 MB 降到 48.9 MB
+- **风险判定**：规则表 + 黑名单（`*` 通配）+ 高危扩展名 + 可选 Authenticode 验签；
+  首轮建基线不产生告警（避免把整个 C 盘当"新增"）
+- **待复核工作流**：卡片可选中、批量确认 / 批量忽略、按风险或时间排序、配额与滚动
+- **判定学习**：同一模式被人工复核 3 次后沉淀为规则；已复核条目自动归档（不删记录）
+- **数据保留**：`data.retention_days` 清理历史与墓碑，`data.max_db_mb` 限制索引库体积
+- **哈希策略**：关闭 / 仅变化文件 / 全量；大文件首尾采样；`hash.keep_days` 到期重算
+- **多盘 / 多路径**：扫描根支持多行配置；盘符下拉显示剩余空间，快满时标红
+- ** portable 部署**：`exe` / `config.json` / `data\` / `log\` 同层，零网络请求
+
+![待复核](docs/02-review.jpg)
+
+报表页展示 14 天趋势、判定分布与索引占用，全部来自本地真实查询：
+
+![统计报表](docs/04-report.jpg)
+
+---
+
+## 快速开始
+
+1. 到 Releases 下载 `PanTrace-exe.zip` 并解压（或直接自己构建）
+2. 双击 `PanTrace.exe` —— 首次启动会自动建立基线，几秒内完成
+3. 左侧是导航；顶栏「立即扫描」可手动触发；设置页可改扫描根、哈希、保留策略
+4. 想把范围扩大到整个 C 盘：设置 → 扫描与频率 → 扫描根 → 填 `C:\`
+
+> 想恢复默认的小范围？把扫描根清空即可，程序会自动用 catalog 里的 5 个常用目录。
+
+---
+
+## 架构
+
+```
+┌──────────────────── 单个进程 ────────────────────┐
+│  C++ 主线程                                      │
+│   ├─ Win32 窗口 / 消息循环                       │
+│   ├─ Skia（静态链接，CPU 光栅）绘制全部 UI       │
+│   ├─ DirectWrite 字体                            │
+│   └─ 命中测试 → FFI → 重绘                       │
+│              │ extern "C"（42 个导出，双侧零差异）│
+│  Rust 静态库 ▼                                   │
+│   ├─ 扫描 / 调度 / 监控 / 流式 diff              │
+│   ├─ 哈希 / 规则判定 / 判定学习 / 自动归档       │
+│   ├─ SQLite（rusqlite bundled, WAL + 索引）      │
+│   └─ 数据保留 / 内存回收 / 崩溃诊断              │
+└──────────────────────────────────────────────────┘
+```
+
+**为什么 C++ + Rust**：Skia / DirectWrite / Win32 都是 C++ 血缘，零绑定成本；
+后端要处理不可信路径与哈希，Rust 的内存安全是硬优势。两者同进程，无 IPC、无序列化开销。
+
+---
+
+## 构建
+
+### 前置
+
+| 组件 | 版本 | 说明 |
+|---|---|---|
+| Visual Studio 2022 | 含「使用 C++ 的桌面开发」 | cl.exe / link.exe / Windows SDK |
+| Windows SDK | 10.0.19041+ | DirectWrite、Shell COM |
+| Rust | 1.75+（`x86_64-pc-windows-msvc`） | 后端 staticlib |
+| Python | 3.8+ | 仅编 Skia 时脚本需要 |
+| CMake | 3.20+ | |
+| Ninja | 任意 | VS 自带即可 |
+
+### 步骤
+
+```powershell
+# 1) 首次编译 Skia（40–90 分钟，只需一次）
+.\scripts\build-skia.ps1
+
+# 2) Rust 后端 + CMake 一键链接出 exe（已有 skia.lib 时）
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
+```
+
+> **重要**：改了 `cpp/*.h`（尤其 `app.h` 的结构体）后**必须删掉 `build/` 全量重编**。
+> Ninja 增量构建会漏掉依赖它的旧 `.obj`，导致结构体布局不一致、启动即 `0xC0000005`。
+
+### 字体（可选）
+
+界面使用思源黑体（Noto Sans CJK）。用现成脚本拉三档字体：
+
+```powershell
+python scripts\fetch_assets.py --fonts
+```
+
+不装字体也能用，会回退到系统「微软雅黑」（字宽差 5–8%）。
+**不要手动把全字库塞进 `fonts/`**（各 16 MB）——仓库不收，且没必要。
+
+---
+
+## GitHub Actions
+
+推送到 `main` 或手动触发 `workflow_dispatch` 即自动编译并产出 `PanTrace-exe.zip`。
+Skia 首次编译约 60 分钟，之后走缓存只需几分钟。
+产物在 Actions → 对应 run → Artifacts → `PanTrace-exe`。
+
+---
+
+## 落盘规范（代码中已强制）
+
+| # | 规则 |
+|---|---|
+| 1 | `exe` / `config.json` / `data/` / `log/` 必须在软件根同一层，不允许 `bin/` `dist/` |
+| 2 | 数据库默认 `<软件根>\data\index.db`，禁止写 C 盘，除非手动指定 |
+| 3 | 所有运行时缓存（含 SQLite 临时文件）落软件根 |
+| 4 | 日志落 `<软件根>\log`，按天滚动，总量默认 20 MB |
+
+路径优先级：`--db 命令行` > `config.json` > 数据库 `settings` 表 > 软件根默认值。
+切换扫描根时会自动清空旧基线并压缩库，避免把范围外的文件误判为「已删除」。
+
+---
+
+## 配置
+
+`config.json` 允许 `//` 注释与尾逗号，解析失败不阻断启动：
+
+```jsonc
+{
+  "database": "",      // 空 = <软件根>\data\index.db
+  "logDirectory": "",  // 空 = <软件根>\log
+  "logEnabled": true,
+  "logMaxSize": 20,
+  "logSizeUnit": "MB"
+}
+```
+
+55 项完整配置在设置页管理（`int` / `path` / `string` 字段可点击内联编辑）。
+
+---
+
+## 目录结构
+
+```
+PanTrace/
+├── README.md / LICENSE / BUILD.md
+├── 云端开发交接手册.md / 开发进度与完成度总结.md
+├── CMakeLists.txt / config.json / rust-toolchain.toml
+├── cpp/                    C++ UI（19 文件）
+├── rust/                   Rust 后端
+│   ├── Cargo.toml / Cargo.lock
+│   ├── .cargo/config.toml
+│   └── src/                ffi / scan / scheduler / monitor / repo /
+│                           rules / learning / retention / hasher / ...（23 文件）
+├── scripts/                build.ps1 / build-skia.ps1 / fetch_assets.py / monitor_soak.py
+├── tools/                  iconmatch.py / imgdiff.py
+├── .github/workflows/      build.yml
+├── docs/                   截图（README 配图）
+├── data/ log/              运行时生成，不进仓库
+└── ui-state.json           本地 UI 状态，不进仓库
+```
+
+---
+
+## 已知限制
+
+- 仅 Windows 10/11 与 Server with Desktop Experience（Server Core 跑不起来）
+- 单实例：`Global\PanTrace.SingleInstance` 是全局命名空间，多会话下后启动者会退出
+- 扫描为单线程（`scan.max_concurrent` 锁定为 1）：SQLite 单写者，并发无收益
+- 哈希算法固定 SHA-256；`sync.*` 为占位项，锁定关闭，不发起任何网络请求
+- `ui.font_scale` 放大后部分固定宽度控件仍会文字截断（设置页已适配，其它页未逐一处理）
+- 默认扫描范围较窄是为了响应速度；整盘监控请手动把扫描根设为 `C:\`
+
+---
+
+## 贡献
+
+本项目完全开源。**如果你是能看懂 C++/Rust 的大佬，非常欢迎你参与维护**：
+
+- 提 Issue：报 bug、提想法、讨论设计都行
+- 提 PR：修 bug、补测试、做打磨项（见 `开发进度与完成度总结.md` 的待办清单）
+- 代码约定：`cargo test --lib --release` 与 `cargo clippy` 必须干净；改 `app.h` 后全量重编
+
+开发者视角的架构、FFI、schema、踩坑记录都在 [云端开发交接手册.md](云端开发交接手册.md)。
+
+---
+
+## 许可证
+
+[MIT](LICENSE) —— 可自由使用、修改、分发，商用亦可，保留版权声明即可。

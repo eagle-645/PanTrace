@@ -1,0 +1,8 @@
+# Static CRT for the MSVC target.
+#
+# Skia is built with extra_cflags=["/MT"] and the C++ side sets
+# MSVC_RUNTIME_LIBRARY=MultiThreaded. Rust defaults to the dynamic CRT
+# (/MD), which produces LNK2038 "RuntimeLibrary mismatch" or duplicated
+# CRT symbols at link time. Forcing +crt-static makes all three agree.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,505 @@
+// 应用状态与主窗口
+#pragma once
+#include <windows.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "ui.h"
+
+namespace pt {
+
+// ════════════════════════════════════════════════
+// 数据模型（与后端 JSON 字段一一对应）
+// ════════════════════════════════════════════════
+
+struct Summary {
+    int addSeries[9]{};
+    int modSeries[9]{};
+    int delSeries[9]{};
+    int64_t prevAdd = 0, prevMod = 0, prevDel = 0;
+    int64_t renamed = 0;
+    int64_t reviewTotal = 0, reviewHigh = 0, reviewMid = 0;
+    int64_t baseline = 0, lastScanMs = 0, lastScanTs = 0, skippedRounds = 0, nextScanMin = 5;
+    /// 距下次定时扫描剩余秒数（后端调度器真实值）。-1 = 定时扫描已关闭。
+    /// 状态栏「下次扫描 mm:ss」用它渲染，不再写死字符串。
+    int64_t nextScanSec = -1;
+    /// 调度器累计自动扫描次数 / 待处理监控事件数（诊断用，可显示在状态栏 tooltip）
+    int64_t autoScanCount = 0, pendingEvents = 0;
+    // 状态栏真实计数（后端查询得出，不写死）
+    int64_t hashCount = 0, hashBytes = 0, whitelistCount = 0;
+    // scan
+    int pct = 0, scanState = 0;
+    std::string currentPath;
+    int64_t stEntries = 0, stUnstable = 0, stSkipped = 0, stHashed = 0;
+    int stepNow = 0, stepTotal = 3;
+    float elapsedSec = 0;
+    int64_t total() const { return prevAdd + prevMod + prevDel; }
+};
+
+struct ChangeRow {
+    int64_t fileId = 0;
+    std::string name;
+    std::string kind; // added / modified / deleted / renamed
+    uint64_t size = 0;
+    int64_t sizeDelta = 0;
+    bool hasDelta = false;
+    int64_t mtime = 0;
+    std::string verdict;
+    /// 该行是否命中白名单（后端 `white` 字段），用于「逐条展开」放行判断
+    bool whiteHit = false;
+    // 以下为基准图直接给出的展示文本（有则优先用，避免二次格式化产生偏差）
+    std::string sizeText;
+    std::string timeText;
+    std::string tag;   // 行内角标：新/可执行、扩展名不符…
+};
+
+struct ChangeGroup {
+    int64_t dirKey = 0;
+    std::string path;
+    int count = 0;
+    int addCount = 0, modCount = 0, delCount = 0;   // 分组徽标用；为 0 时按 rows 统计
+    int64_t lastTs = 0;
+    bool alert = false;
+    std::vector<ChangeRow> rows;
+    bool collapsed = false;
+};
+
+struct ReviewCard {
+    std::string id, level, title, path, entryType, source;
+    int64_t ts = 0;
+    uint64_t size = 0;
+    bool signed_ = false;
+    // 基准图卡片第 3 行是"标签 + 值"的多列元数据，不是一句话
+    std::string sizeText;      // "1.2 MB" / "512 KB +48 KB"
+    std::string typeText;      // "sys 类型"
+    std::string signText;      // "无签名"
+    std::string srcText;       // "来源 重扫比对"
+};
+
+struct ArchiveRow {
+    std::string dot, text, verdict;
+    int64_t ts = 0;
+};
+
+struct Board {
+    int high = 0, mid = 0, ignored = 0;
+    std::vector<ReviewCard> cards;
+    std::vector<ArchiveRow> archive, folded;
+    int trend14[14]{};
+    int quotaCap = 4, quotaUsed = 0, quotaPct = 0;
+    int oldestHours = 0;
+    std::vector<std::string> rules;
+};
+
+struct SettingItem {
+    std::string key, title, desc, type, value, effect;
+    std::string defaultValue;   // 来自 catalog，重置用
+    int64_t min = 0, max = 0;
+    std::vector<std::string> options;
+    bool hardLocked = false, dangerous = false;
+    // 编辑态
+    bool focused = false;
+    bool error = false;
+    std::string errorMsg;
+    std::string editBuf;
+};
+
+struct SettingGroup {
+    std::string uiGroup;
+    std::vector<SettingItem> items;
+};
+
+struct NavSumRow {
+    std::string k, v;
+};
+
+struct Settings {
+    std::vector<SettingGroup> groups;
+    std::vector<NavSumRow> navsum;
+    int progressPct = 0;
+};
+
+struct FileDetail {
+    bool valid = false;
+    int64_t fileId = 0;
+    std::string path, name, entryType, verdict, reason;
+    uint64_t size = 0;
+    int64_t sizeDelta = 0;
+    int64_t mtime = 0;
+    int64_t firstSeen = 0;
+    uint32_t attrs = 0;
+    bool watched = false;
+    std::string hashValue, hashAlgo;
+    bool hashOk = false;
+    uint64_t hashSize = 0;
+    int64_t hashMtime = 0;
+    std::string signStatus;    // signed / unsigned / invalid / unknown
+    std::string signText;      // "签名有效" / "无签名" / ...（真实 WinVerifyTrust 结果）
+    std::string signPath;      // 已验签的路径，避免同一文件重复验签
+    struct TL { int64_t ts; std::string kind, text; };
+    std::vector<TL> timeline;
+};
+
+struct NavCounts {
+    int64_t review = 0, watchlist = 0, rules = 0, indexMb = 0, timeline = 0;
+    int64_t whitelist = 0; // 白名单条目数（watch_list 真实行数）
+    int64_t recent = 0;    // 近 7 天变更数（统计报表角标）
+};
+
+struct LogRow {
+    int64_t ts = 0;
+    std::string tag, text;
+};
+
+// ════════════════════════════════════════════════
+// UI 状态（《控件契约表》§1）
+// ════════════════════════════════════════════════
+
+// 列表页（侧栏「监控名单 / 判定规则 / 索引库」共用一套渲染）
+struct ListRowUI {
+    int64_t id = 0;
+    std::string a, b, c;
+    int enabled = -1; // -1 = 该行不适用开关；0/1 = 规则启用状态
+};
+
+// 统计报表（屏 05）
+struct ReportData {
+    int trend14[14]{};
+    int64_t kinds[4]{}; // 近 N 天：新增 / 修改 / 删除 / 改名
+    std::vector<std::pair<std::string, int64_t>> verdicts;
+    int64_t dbMb = 0, baseline = 0, changes = 0, hashCount = 0, hashBytes = 0;
+    int days = 7;
+};
+
+enum class Screen { Overview, Review, Settings, Scan, List, Report };
+enum class ScanState { Idle = 0, Running = 1, Paused = 2, Cancelled = 3 };
+enum class FilterKind { All = 0, Added = 1, Modified = 2, Deleted = 3, Renamed = 4, Untracked = 5 };
+enum class ViewMode { List, Timeline };
+enum class ThemeMode { System, Light, Dark };
+
+struct AppState {
+    Screen screen = Screen::Overview;
+    bool dark = false;
+    ThemeMode themeMode = ThemeMode::Light;
+    Skin skin = Skin::Light;      // 用户选择（可能是 System）
+    bool osDark = false;          // 系统当前深浅，供 System 解析
+    bool ballMenuOpen = false;
+    bool skinMenuOpen = false;    // 皮肤下拉菜单
+
+    ScanState scanState = ScanState::Idle;
+    int scanPct = 0;
+    std::string curPath;
+
+    FilterKind filter = FilterKind::All;
+    ViewMode viewMode = ViewMode::List;
+    int navSel = 0;              // 侧栏选中：0概览 1变更流 2时间轴 3待复核 4-7 其它
+    int64_t selFileId = 0;
+    float listScroll = 0;
+    float inspScroll = 0;
+    float listContentH = 0;      // 列表内容总高（drawList 每帧写回）
+    float inspContentH = 0;      // 检查器内容总高（drawInspector 每帧写回）
+    int dragScroll = 0;          // 1=正在拖列表滚动条
+    float dragScrollY = 0;
+    float dragScrollVal = 0;
+    bool scrollbarHot = false;
+    std::string searchText;
+
+    // ── 搜索与筛选（真实可用：输入 + 关键词过滤 + 判定/时间下拉）
+    std::string searchBox;      // 当前获得焦点的搜索框："top" / "review" / "settings"；空 = 无焦点
+    int searchCaret = 0;        // 光标在 searchText 里的字节位置（UTF-8 边界）
+    bool searchSelAll = false;  // Ctrl+A 全选态：下一次输入/退格直接替换全部
+    /// 鼠标拖选：按下时的字节位置（-1 = 没在拖）。与 searchCaret 组成选区。
+    int searchDragAnchor = -1;
+    /// 拖选产生的选区 (from, to)，字节位置；from == to 表示无选区。
+    /// 与 searchSelAll 互斥：拖选时 searchSelAll 置 false。
+    int searchSelFrom = 0;
+    int searchSelTo = 0;
+    int filterVerdict = 0;      // 0 全部 / 1 高危 / 2 提醒 / 3 轻微 / 4 白名单
+    int filterRange = 0;        // 0 全部 / 1 今天 / 2 近 7 天
+    bool verdictMenuOpen = false;
+    bool rangeMenuOpen = false;
+    // 白名单折叠（默认开）：命中 watch_list 目标的变更行不显示
+    bool hideWhite = true;
+    int64_t foldedCount = 0;
+    /// 白名单折叠的「逐条展开」：记录被用户单独放出来的路径。
+    ///
+    /// 背景：折叠原本只有一个整批开关（点工具条切换），用户想看被折叠的
+    /// 某一两条时必须整体关掉折叠 —— 结果列表里瞬间混进成百上千条噪音。
+    /// 现在保留整批开关，另外允许把某条路径加入"例外"，它就会单独显示。
+    ///
+    /// 存的是完整路径（大小写不敏感比较），前端过滤，不改 SQL 语义。
+    std::vector<std::string> whitePeek;
+    // 盘符下拉（设置页「扫描根」用，数据来自 pt_list_volumes）
+    bool volMenuOpen = false;
+    float volMenuX = 0, volMenuY = 0;
+
+    // ── 设置页字段内联编辑（int / path / string）
+    //
+    // 【背景】以前设置页只有 bool（开关）和 enum（分段按钮）能操作。
+    // `int`（扫描间隔、深度上限、CPU 上限…）、`path`（数据库/日志目录）、
+    // `string`（黑名单路径、高危扩展名…）的输入框只画出来，**没有任何
+    // 点击入口** —— 用户根本改不了这些配置，只能手动改数据库。
+    // `Act::SetInt` / `Act::SetPath` 两个枚举值定义了却全项目零使用，
+    // 正是这个功能规划过但从未实现的证据。
+    //
+    // 实现方式是"内联编辑"：点字段 → 该字段进入编辑态并接管键盘输入，
+    // 回车/失焦提交，Esc 放弃。不引入弹窗，避免多一层状态机。
+    /// 正在编辑的配置 key（空 = 无字段在编辑）
+    std::string setEditKey;
+    /// 编辑中的文本缓冲（提交前不影响真实配置）
+    std::string setEditBuf;
+    /// 编辑光标（字节位置）
+    int setEditCaret = 0;
+    /// 最近一次提交失败的提示（显示在字段下方，直到用户再次编辑）
+    std::string setEditError;
+    std::vector<std::string> volumes;
+    /// 每个盘的可读剩余空间（与 `volumes` 同下标），如 "剩余 42.3 GB / 共 238 GB"
+    std::vector<std::string> volumeFreeText;
+    /// 每个盘的剩余比例（0..1），用于"快满了"标红提示
+    std::vector<float> volumeFreeRatio;
+    // 轻提示（Toast）：动作反馈，2.5 秒后自动消失
+    std::string toast;
+    int64_t toastUntil = 0;
+    // 索引库页的内存统计（pt_mem_stats）
+    int64_t memCommitMb = 0, memWorkingMb = 0;
+
+    // ── 界面配置（ui.* 六项，此前只有 catalog 条目、没有任何执行方）
+    // ui.font_scale：字体缩放百分比（80–150，100 = 原始）
+    int uiFontScale = 100;
+    // ui.scrollbar_width：列表滚动条宽度（像素，4–16）
+    int uiScrollbarWidth = 8;
+    // ui.animations：界面动效开关（关闭后 Toast/环进度不做渐入）
+    bool uiAnimations = true;
+    // ui.group_expanded：列表分组是否默认展开
+    bool uiGroupExpanded = false;
+    // ui.group_preview_count：折叠状态下预览的行数
+    int uiGroupPreview = 6;
+    // ui.language：界面语言（当前仅 zh-CN）
+    std::string uiLanguage = "zh-CN";
+    // 下拉菜单锚点（drawTools 每帧写入，菜单层在列表之后绘制，保证不被盖住）
+    float vdMenuX = 0, vdMenuY = 0, rgMenuX = 0, rgMenuY = 0;
+
+    // ── 列表页（监控名单 / 判定规则 / 索引库）
+    int listKind = 0;           // 0 名单 / 1 规则 / 2 归档 / 3 索引库统计
+    int listOffset = 0;
+    float listScrollY = 0;
+
+    std::string selReviewId;
+    /// 待复核列表滚动偏移与内容总高
+    ///
+    /// 以前待复核页硬编码只画 4 张卡、不支持滚动，而 `rule.max_cards`
+    /// 允许最多 50 张 —— 超过 4 张的部分用户永远看不到。
+    float revScroll = 0;
+    float revContentH = 0;
+    /// 待复核「按风险/按时间」排序下拉是否展开
+    bool reviewSortMenuOpen = false;
+    int reviewSort = 0; // 0 risk, 1 time
+    int reviewFilter = -1;
+
+    std::string setGroup = "扫描与频率";
+    float setScroll = 0;
+
+    // 交互反馈
+    float mouseX = 0, mouseY = 0;
+    bool mouseDown = false;
+
+    // 分隔条拖动（0=无，1=侧栏，2=检查器）
+    int dragPane = 0;
+    float dragStartX = 0, dragStartW = 0;
+    bool hoveringSplitter = false;
+};
+
+// ════════════════════════════════════════════════
+// 命中区域（立即模式：绘制时登记，点击时匹配）
+// 这样能保证"按键 → 函数 → 参数"三者永不脱节
+// ════════════════════════════════════════════════
+
+enum class Act {
+    None,
+    // 导航
+    NavOverview, NavStream, NavTimeline, NavReview, NavWatchlist, NavRules, NavIndex, NavReport,
+    // 顶栏 / 扫描
+    StartScan, PauseScan, CancelScan, BallMenu, MenuPause, MenuCancel, MenuExpand,
+    Theme, OpenSettings, CollapseScan,
+    SkinPick, SkinMenu,
+    // 列表
+    Filter, ViewToggle, SelectRow, ToggleGroup, MetricCard, ScrollList,
+    // 搜索 / 筛选（顶栏搜索框 + 判定/时间下拉）
+    SearchFocus, SearchClear, VerdictMenu, RangeMenu, MenuPick, ArchiveOpen,
+    // 白名单折叠 / 盘符下拉
+    ToggleFold, VolMenu, VolPick,
+    /// 白名单「逐条展开」：把某条被折叠的路径单独放行 / 收回。
+    /// sarg 是完整路径（size > 16 时走字符串参数，见 HitItem::sarg）。
+    WhitePeek, WhiteUnpeek,
+    // 列表页（名单 / 规则 / 归档 / 索引库）
+    ListAction, ListPage, ReclaimNow,
+    // 判定
+    Verdict, Whitelist, Watch, Locate, Export, CopyPath,
+    // 设置
+    SetGroup, SetBool, SetEnum, SetInt, SetPath, Browse, SetHeadReset, ExportSettings, ImportSettings,
+    /// 设置页字段内联编辑：点击字段进入编辑态（sarg = 配置 key）
+    SetEditBegin, SetEditCommit, SetEditCancel,
+    /// 待复核卡片点击 → 选中（sarg = 卡片 id）
+    RevSelect, ReviewSortMenu, ReviewSortPick,
+    /// 待复核批量操作：全部确认 / 批量忽略
+    BatchConfirm, BatchIgnore,
+    /// 点击检查器哈希框 → 复制完整 SHA-256（sarg = 原始哈希值）
+    CopyHash,
+};
+
+struct HitItem {
+    std::string id;
+    float x = 0, y = 0, w = 0, h = 0;
+    Act act = Act::None;
+    int64_t arg = 0;
+    std::string sarg;
+    bool alive = true;
+
+    bool contains(float px, float py) const {
+        return alive && px >= x && px < x + w && py >= y && py < y + h;
+    }
+};
+
+// ════════════════════════════════════════════════
+// App
+// ════════════════════════════════════════════════
+
+class App {
+public:
+    bool create(HINSTANCE inst, const std::wstring& root);
+    int run();
+
+    // 数据
+    Summary summary;
+    Board board;
+    Settings settings;
+    FileDetail detail;
+    NavCounts nav;
+    std::vector<ChangeGroup> groups;
+    std::vector<LogRow> logs;
+    int64_t changesTotal = 0;
+
+    // 列表页 / 报表数据
+    std::vector<ListRowUI> listRows;
+    int64_t listTotal = 0;
+    ReportData report;
+
+    AppState st;
+    Renderer r;
+    std::wstring rootDir;
+    std::wstring exeDir;
+    std::string dbOverride; // 由 main 解析 --db 后填入
+    int winW = 0, winH = 0; // --size：强制客户区逻辑尺寸（0 = 1440×900）
+    std::string lastError;
+    bool needRedraw = true;
+    bool backendReady = false;
+
+    // 本帧的可点击区域（每帧 clear 后由绘制代码登记）
+    std::vector<HitItem> hits;
+    void hit(const char* id, float x, float y, float w, float h, Act a, int64_t arg = 0,
+             const std::string& sarg = std::string());
+
+    // 刷新（拉 FFI）
+    void refreshSummary();
+    void refreshNav();
+    void refreshChanges();
+    void refreshBoard();
+    void refreshSettings();
+    void syncTitlebarTheme();
+    void applySkin(Skin s);
+    void onOsThemeChanged();
+    void persistUiState();
+    void persistPaneWidths();
+    void loadPaneWidths();
+    void refreshLogs();
+    void refreshDetail(int64_t fileId);
+    void refreshList();
+    void refreshReport();
+    void openList(int kind);
+    void handleTextChar(wchar_t ch);
+    void setToast(const std::string& msg);
+    void applyTheme(bool dark);
+
+    // 动作
+    void startScan();
+    void pauseScan();
+    void cancelScan();
+    void setVerdict(const std::string& id, const std::string& v);
+    void addWhitelist(const std::string& path);
+    void toggleWatch(const std::string& path, bool on);
+    void locate(const std::string& path);
+    void exportReport();
+    void setSetting(const std::string& key, const std::string& value, SettingItem* item);
+    /// 读取并应用 ui.* 六项（字体缩放 / 滚动条宽度 / 动效 / 分组展开 / 预览行数 / 语言）
+    void applyUiSettings();
+    /// 点在搜索框里的 x 坐标 → searchText 字节位置（点哪停哪 + 拖选）
+    /// 参数是搜索框的 (x, w) 而不是 HitItem，避免依赖 hits 容器的迭代器类型。
+    int caretFromClickOnSearch(float boxX, float boxW, float x);
+
+    // ── 设置页字段内联编辑（int / path / string）
+    /// 进入某字段的编辑态（预填当前值，光标置末尾）
+    void beginSetEdit(const std::string& key, const std::string& curValue);
+    /// 提交编辑：走校验矩阵，失败则保留编辑态并显示原因
+    void commitSetEdit();
+    /// 放弃编辑
+    void cancelSetEdit();
+    /// 编辑态下处理字符输入（返回 true 表示已消费）
+    bool setEditHandleChar(wchar_t ch);
+    /// 编辑态下处理按键（返回 true 表示已消费）
+    bool setEditHandleKey(int vk, bool ctrl);
+    // group 为空 = 全部恢复默认；返回实际写入的项数
+    int resetSettings(const std::string& group);
+    void exportSettings();
+    // 配置导出/导入（无对话框版本，供 CLI 验收与文件对话框共用）
+    // 返回 true 成功；失败时 err 给出原因。
+    bool exportSettingsTo(const std::string& path, std::string& err);
+    // 返回已应用项数；<0 表示整体失败（文件不存在/非法 JSON）。report 为人类可读摘要。
+    int importSettingsFrom(const std::string& path, std::string& report);
+    void importSettings();
+
+    // 命中测试与事件
+    void onMouseMove(float x, float y);
+    void onMouseDown(float x, float y);
+    void onMouseUp(float x, float y);
+    void onMouseWheel(float x, float y, int delta);
+    void onKey(int vk, bool ctrl);
+    void onClick(float x, float y);
+
+    void draw();
+    void tick(); // 150 ms 定时器
+
+    // --demo：用设计稿数据填充界面，便于和基准图逐像素比对（不写数据库）
+    void loadDemo();
+
+    HWND hwnd() const { return hwnd_; }
+
+private:
+    HWND hwnd_ = nullptr;
+    HINSTANCE inst_ = nullptr;
+    HDC hdc_ = nullptr;
+
+    void layoutClient();
+    static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
+};
+
+// 屏幕绘制
+void drawSidebar(App& a);
+void drawTopbar(App& a);
+void drawOverview(App& a);
+void drawReview(App& a);
+void drawSettings(App& a);
+void drawScan(App& a);
+void drawList(App& a);
+void drawReport(App& a);
+void drawScannerInspector(App& a);
+void drawInspector(App& a);
+
+// 工具
+std::string fmtInt(int64_t v);
+std::string fmtSize(uint64_t bytes);
+std::string fmtDelta(int64_t d);
+std::string fmtTime(int64_t unixMs);
+std::string fmtAgo(int64_t unixMs);
+
+} // namespace pt

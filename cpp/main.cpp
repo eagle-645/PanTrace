@@ -1,0 +1,382 @@
+// 入口
+#include <windows.h>
+#include <shellapi.h>
+#include <string>
+
+#include "app.h"
+#include "diag.h"
+#include "ffi.h"
+#include "json_lite.h"
+
+#pragma comment(lib, "shell32.lib")
+
+// UTF-8 窄字符串 → 宽
+static std::wstring widen(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static std::string narrow(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // ── 软件根 = exe 所在目录
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring exeFull(exePath);
+    size_t slash = exeFull.find_last_of(L"\\/");
+    std::wstring root = (slash == std::wstring::npos) ? L"." : exeFull.substr(0, slash);
+
+    // ── 解析 --db（规范 2 的救急口；Rust 拿不到 argv，必须由这里解析）
+    std::string dbOverride;
+    std::wstring shotPath;   // --shot <file.bmp|jpg>：渲染一帧后退出（自检对齐基准图）
+    bool demo = false;       // --demo：用设计稿数据填充，便于比对
+    int screenNo = 0;        // --screen N：截图时切到指定屏（0/1/2/3）
+    bool skinMenu = false;   // --skinmenu：截图时展开皮肤下拉，便于自检
+    pt::Skin skinOverride = pt::Skin::Light;
+    bool hasSkinArg = false;
+    int paneSide = 0;        // --panes <侧栏宽> <检查器宽>：验证可拖动布局
+    int paneInsp = 0;
+    unsigned int rangeStart = 0xE700, rangeCount = 0;
+    std::wstring iconOut;    // --iconcheck <out.bmp>：渲染图标码位对照表
+    std::wstring rangeOut;   // --iconrange <out.bmp> <startHex> <count>
+    int autoScanSec = 0;     // --autoscan N：启动即扫描，N 秒后截图退出（验收用）
+    bool timelineView = false;  // --timeline：截图时切到时间轴视图（验收用）
+    int listScrollY = 0;        // --scroll N：截图时把列表滚到 N 像素（验收裁剪用）
+    bool doReset = false;       // --reset <组名|all>：启动时恢复默认（验收用）
+    std::wstring resetGroup;
+    int expandGroups = 0;       // --expand N：截图时展开前 N 组（验收卡片样式）
+    int sizeW = 0, sizeH = 0;   // --size WxH：强制客户区尺寸，验收缩放布局
+    std::wstring exportPath;    // --export <out.csv>：全量导出后退出（验收用）
+    int exportKind = 0;         // 0 = CSV，1 = JSON（--exportjson）
+    int listKindArg = 0;        // --listkind N：列表页类型 0名单 1规则 2归档 3索引
+    std::string searchArg;      // --search <关键词>：启动时预填搜索框（验收用）
+    int vdArg = -1, rgArg = -1; // --verdict N / --range N：预选判定 / 时间范围下拉
+    bool showMenu = false;      // --menu：截图时展开「判定」下拉（验收菜单渲染）
+    std::string focusBox;       // --focus top|review|settings：让搜索框获得焦点（验收光标）
+    int caretArg = -1;          // --caret N：把光标放到第 N 个字节（验收光标位置）
+    bool showVolMenu = false;   // --volmenu：展开设置页「盘符▾」下拉（验收卷枚举）
+    std::string toastArg;       // --toast <文本>：截图时显示一条轻提示（验收 Toast 渲染）
+    std::string exportSettingsPath; // --export-settings <path>：导出全部设置后退出
+    std::string importSettingsPath; // --import-settings <path>：导入设置后退出
+    std::string batchArg;           // --batch confirm|ignore：批量处理待复核后退出
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        for (int i = 1; i < argc; i++) {
+            std::wstring a(argv[i]);
+            if (a == L"--db" && i + 1 < argc) {
+                dbOverride = narrow(argv[++i]);
+            } else if (a.rfind(L"--db=", 0) == 0) {
+                dbOverride = narrow(a.substr(5));
+            } else if (a == L"--demo") {
+                demo = true;
+            } else if (a == L"--screen" && i + 1 < argc) {
+                screenNo = _wtoi(argv[++i]);
+            } else if (a == L"--iconcheck" && i + 1 < argc) {
+                iconOut = argv[++i];
+            } else if (a == L"--iconrange" && i + 3 < argc) {
+                rangeOut = argv[++i];
+                rangeStart = (unsigned int)wcstoul(argv[++i], nullptr, 16);
+                rangeCount = (unsigned int)wcstoul(argv[++i], nullptr, 10);
+            } else if (a == L"--skinmenu") {
+                skinMenu = true;
+            } else if (a == L"--skin" && i + 1 < argc) {
+                std::wstring v(argv[++i]);
+                pt::Skin sk = pt::Skin::Light;
+                if (v == L"dark") sk = pt::Skin::Dark;
+                else if (v == L"navy") sk = pt::Skin::Navy;
+                else if (v == L"sand") sk = pt::Skin::Sand;
+                else if (v == L"system") sk = pt::Skin::System;
+                skinOverride = sk;
+                hasSkinArg = true;
+            } else if (a == L"--panes" && i + 2 < argc) {
+                paneSide = _wtoi(argv[++i]);
+                paneInsp = _wtoi(argv[++i]);
+            } else if (a == L"--shot" && i + 1 < argc) {
+                shotPath = argv[++i];
+            } else if (a.rfind(L"--shot=", 0) == 0) {
+                shotPath = a.substr(7);
+            } else if (a == L"--autoscan" && i + 1 < argc) {
+                autoScanSec = _wtoi(argv[++i]);
+            } else if (a == L"--timeline") {
+                timelineView = true;
+            } else if (a == L"--scroll" && i + 1 < argc) {
+                listScrollY = _wtoi(argv[++i]);
+            } else if (a == L"--reset" && i + 1 < argc) {
+                resetGroup = argv[++i];
+                doReset = true;
+            } else if (a == L"--expand" && i + 1 < argc) {
+                expandGroups = _wtoi(argv[++i]);
+            } else if (a == L"--size" && i + 1 < argc) {
+                std::wstring v(argv[++i]);
+                size_t x = v.find(L'x');
+                if (x != std::wstring::npos) {
+                    sizeW = _wtoi(v.substr(0, x).c_str());
+                    sizeH = _wtoi(v.substr(x + 1).c_str());
+                }
+            } else if (a == L"--export" && i + 1 < argc) {
+                exportPath = argv[++i];
+                exportKind = 0;
+            } else if (a == L"--exportjson" && i + 1 < argc) {
+                exportPath = argv[++i];
+                exportKind = 1;
+            } else if (a == L"--listkind" && i + 1 < argc) {
+                listKindArg = _wtoi(argv[++i]);
+            } else if (a == L"--search" && i + 1 < argc) {
+                searchArg = narrow(argv[++i]);
+            } else if (a == L"--verdict" && i + 1 < argc) {
+                vdArg = _wtoi(argv[++i]);
+            } else if (a == L"--range" && i + 1 < argc) {
+                rgArg = _wtoi(argv[++i]);
+            } else if (a == L"--menu") {
+                showMenu = true;
+            } else if (a == L"--focus" && i + 1 < argc) {
+                focusBox = narrow(argv[++i]);
+            } else if (a == L"--caret" && i + 1 < argc) {
+                caretArg = _wtoi(argv[++i]);
+            } else if (a == L"--volmenu") {
+                showVolMenu = true;
+            } else if (a == L"--toast" && i + 1 < argc) {
+                toastArg = narrow(argv[++i]);
+            } else if (a == L"--export-settings" && i + 1 < argc) {
+                exportSettingsPath = narrow(argv[++i]);
+            } else if (a == L"--import-settings" && i + 1 < argc) {
+                importSettingsPath = narrow(argv[++i]);
+            } else if (a == L"--batch" && i + 1 < argc) {
+                // --batch confirm|ignore：对待复核执行一次批量确认/忽略后退出。
+                // 验收用（UI 上的「全部确认/批量忽略」走的是同一段后端逻辑）。
+                batchArg = narrow(argv[++i]);
+            }
+        }
+        LocalFree(argv);
+    }
+
+    pt::App app;
+    app.dbOverride = dbOverride;
+    app.winW = sizeW;
+    app.winH = sizeH;
+
+    // 崩溃诊断：先装过滤器，再进 UI
+    pt::diag::init(root);
+    pt::diag::installFilter();
+    pt::diag::stage("main:enter");
+
+    if (!app.create(inst, root)) {
+        pt::diag::stage("main:create-false");
+        return 0; // 已在 create 里提示（可能是双实例）
+    }
+    pt::diag::stage("main:create-ok");
+
+    if (hasSkinArg) {
+        app.applySkin(skinOverride);
+        // applySkin 里改了 st.skin，同步给状态，避免后续绘制读到旧值
+        app.st.skin = skinOverride;
+    }
+    if (skinMenu) app.st.skinMenuOpen = true;
+
+    if (paneSide > 0) {
+        pt::layout::SideW = (float)paneSide;
+        pt::layout::InspW = paneInsp > 0 ? (float)paneInsp : pt::layout::InspW;
+        pt::layout::recalc();
+        InvalidateRect(app.hwnd(), nullptr, FALSE);
+    }
+
+    if (!rangeOut.empty()) {
+        bool ok = pt::renderIconRange(app.r, rangeOut, rangeStart, rangeCount);
+        return ok ? 0 : 5;
+    }
+
+    // --export / --exportjson：全量导出后退出（不依赖点击，便于验收与 CI）
+    if (!exportPath.empty()) {
+        std::string p = narrow(exportPath);
+        int32_t rc = pt_export_report(p.c_str(), exportKind);
+        pt::diag::stage(rc == 0 ? "main:export-ok" : "main:export-FAIL");
+        pt_shutdown();
+        return rc == 0 ? 0 : 6;
+    }
+
+    if (!iconOut.empty()) {
+        bool ok = pt::renderIconSheet(app.r, iconOut);
+        return ok ? 0 : 4;
+    }
+
+    if (demo) app.loadDemo();
+    if (timelineView) {
+        app.st.screen = pt::Screen::Overview;
+        app.st.viewMode = pt::ViewMode::Timeline;
+        app.st.navSel = 2;
+    }
+    if (listScrollY > 0) app.st.listScroll = (float)listScrollY;
+    if (doReset) {
+        std::string g = narrow(resetGroup);
+        app.resetSettings(g == "all" ? std::string() : g);
+    }
+    for (int i = 0; i < expandGroups && i < (int)app.groups.size(); i++) {
+        app.groups[(size_t)i].collapsed = false;
+    }
+    // 与基准图编号对齐：01 概览 / 02 待复核 / 03 设置 / 04 扫描
+    if (screenNo == 2) app.st.screen = pt::Screen::Review;  // 不拉后端，保留 --demo 数据
+    if (screenNo == 3) {
+        app.st.screen = pt::Screen::Settings;
+        if (!demo) app.refreshSettings();   // demo 模式下别用真实数据覆盖设计稿数据
+    }
+    if (screenNo == 4) app.st.screen = pt::Screen::Scan;
+    if (screenNo == 5) app.openList(listKindArg);
+    if (screenNo == 6) {
+        app.st.screen = pt::Screen::Report;
+        app.st.navSel = 7;
+        app.refreshReport();
+    }
+    // --search：预填搜索框（验收搜索/过滤，不用手敲）
+    if (!searchArg.empty()) {
+        app.st.searchText = searchArg;
+        if (app.st.screen == pt::Screen::Overview) app.refreshChanges();
+    }
+    // --verdict / --range：预选判定 / 时间范围下拉（验收后端过滤）
+    if (vdArg >= 0) {
+        app.st.filterVerdict = vdArg;
+        app.refreshChanges();
+    }
+    if (rgArg >= 0) {
+        app.st.filterRange = rgArg;
+        app.refreshChanges();
+    }
+    if (showMenu) app.st.verdictMenuOpen = true;
+    // --focus / --caret：搜索框聚焦 + 指定光标位置（验收输入框与光标渲染）
+    if (!focusBox.empty()) {
+        app.st.searchBox = focusBox;
+        app.st.searchCaret = (caretArg >= 0) ? caretArg : (int)app.st.searchText.size();
+        if (app.st.searchCaret > (int)app.st.searchText.size())
+            app.st.searchCaret = (int)app.st.searchText.size();
+    }
+    // --volmenu：填入真实卷列表并展开「盘符▾」下拉
+    if (showVolMenu) {
+        std::string vjs(1024, '\0');
+        int32_t vn = pt_list_volumes(&vjs[0], (int32_t)vjs.size());
+        if (vn > 0) {
+            vjs.resize((size_t)vn);
+            pt::Json vj = pt::Json::parse(vjs);
+            const pt::Json& dr = vj["drives"];
+            for (size_t k = 0; k < dr.size(); k++) app.st.volumes.push_back(dr.at(k).asStr());
+            // 剩余空间（截图验收用，与交互路径保持一致）
+            const pt::Json& vols = vj["volumes"];
+            for (size_t k = 0; k < vols.size(); k++) {
+                const pt::Json& v = vols.at(k);
+                std::string f = v["free_text"].asStr();
+                std::string t = v["total_text"].asStr();
+                char line[128];
+                if (!f.empty() && !t.empty())
+                    snprintf(line, sizeof line, "剩余 %s / 共 %s", f.c_str(), t.c_str());
+                else
+                    snprintf(line, sizeof line, "容量未知");
+                app.st.volumeFreeText.push_back(line);
+                double tot = v["total"].asNum();
+                double fr = v["free"].asNum();
+                app.st.volumeFreeRatio.push_back(tot > 0 ? (float)(fr / tot) : 0.0f);
+            }
+        }
+        app.st.volMenuOpen = true;
+        app.st.volMenuX =
+            pt::layout::MainX + pt::layout::SetNavW + pt::layout::SetMainW - 18 - 268 - 64;
+        app.st.volMenuY = 102 + 36 + 44;
+    }
+    // --toast：直接显示一条轻提示（验收 Toast 渲染/超时）
+    if (!toastArg.empty()) app.setToast(toastArg);
+
+    // --export-settings / --import-settings：无对话框的配置导出/导入（验收 & 迁移脚本用）
+    if (!exportSettingsPath.empty()) {
+        std::string err;
+        bool ok = app.exportSettingsTo(exportSettingsPath, err);
+        pt::diag::stage(ok ? "main:export-settings-ok" : "main:export-settings-FAIL");
+        pt_shutdown();
+        return ok ? 0 : 8;
+    }
+    if (!importSettingsPath.empty()) {
+        std::string report;
+        int applied = app.importSettingsFrom(importSettingsPath, report);
+        pt::diag::stage(applied >= 0 ? "main:import-settings-ok" : "main:import-settings-FAIL");
+        pt_shutdown();
+        return applied >= 0 ? 0 : 9;
+    }
+
+    // --batch confirm|ignore：对待复核执行一次批量处理后退出（验收用）。
+    // 与 UI 上的「全部确认 / 批量忽略」走同一段后端逻辑（pt_set_verdict 逐条）。
+    if (!batchArg.empty()) {
+        const bool confirm = (batchArg == "confirm");
+        if (batchArg != "confirm" && batchArg != "ignore") {
+            pt_shutdown();
+            return 10;
+        }
+        app.refreshBoard();
+        const char* target = confirm ? "confirmed" : "ignored";
+        int okN = 0, failN = 0;
+        // 拷一份 id：pt_set_verdict 会改库，但 board 是内存快照，拷一份更安全
+        std::vector<std::string> ids;
+        for (const auto& c : app.board.cards) ids.push_back(c.id);
+        for (const auto& id : ids) {
+            if (pt_set_verdict(id.c_str(), target) == 0)
+                okN++;
+            else
+                failN++;
+        }
+        char buf[256];
+        snprintf(buf, sizeof buf, "batch: %s ok=%d fail=%d", target, okN, failN);
+        pt::diag::stage(buf);
+        pt_shutdown();
+        return (okN > 0) ? 0 : 11;
+    }
+
+    // --autoscan N：启动即开扫，N 秒后（若给了 --shot 则先截图）退出。
+    // 纯验收用：用来确认扫描真的能扫出文件、进度真的会动。
+    if (autoScanSec > 0) {
+        app.startScan();
+        DWORD until = GetTickCount() + (DWORD)autoScanSec * 1000;
+        MSG msg;
+        while (GetTickCount() < until) {
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            app.tick();
+            app.draw();
+            Sleep(50);
+        }
+        if (!shotPath.empty()) {
+            app.draw();
+            std::wstring ext;
+            if (shotPath.size() >= 4) ext = shotPath.substr(shotPath.size() - 4);
+            for (auto& ch : ext) ch = (wchar_t)towlower(ch);
+            const bool jpg = (ext == L".jpg") || (ext == L"jpeg");
+            jpg ? app.r.saveJpg(shotPath) : app.r.saveBmp(shotPath);
+        }
+        pt_shutdown();
+        return 0;
+    }
+
+    if (!shotPath.empty()) {
+        // 自检模式：画一帧存图后退出，不进入消息循环
+        app.draw();
+        std::wstring ext;
+        if (shotPath.size() >= 4) ext = shotPath.substr(shotPath.size() - 4);
+        for (auto& ch : ext) ch = (wchar_t)towlower(ch);
+        const bool jpg = (ext == L".jpg") || (ext == L"jpeg");
+        bool ok = jpg ? app.r.saveJpg(shotPath) : app.r.saveBmp(shotPath);
+        pt::diag::stage(ok ? "main:shot-ok" : "main:shot-FAIL");
+        return ok ? 0 : 3;
+    }
+
+    int rc = app.run();
+    pt::diag::stage("main:run-return");
+    return rc;
+}

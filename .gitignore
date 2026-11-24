@@ -1,0 +1,56 @@
+# ── 构建产物
+/rust/target/
+/build/
+/out/
+*.exe
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.vcxproj*
+*.sln
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+
+# ── 运行时数据（规范 1/2/3：这些是用户机器上的，绝不能进仓库）
+/data/
+/log/
+*.db
+*.db-wal
+*.db-shm
+config.json.bak
+*.bak
+
+# ── 第三方（Skia 太大，用脚本拉，不进仓库）
+/third_party/
+
+# ── 字体（各 16 MB 全字库，不进仓库；见 README 说明）
+/fonts/
+*.otf
+*.ttf
+!cpp/fonts/README.md
+
+# ── 设计稿与截图 ──
+# /docs/ 里是 README 用的小截图（4 张，共约 0.4 MB），**要进仓库**，
+# 否则 GitHub 首页的图片链接会失效。
+# 真正大的设计稿（UI概念稿-v2/截图/）不在这里，也不随仓库分发。
+/design/截图/
+
+# ── 系统
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ── 临时
+*.tmp
+*.log.tmp
+.pt_write_probe

@@ -1,0 +1,141 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      skip_skia:
+        description: '跳过 Skia 编译（仅调试，需已有缓存）'
+        type: boolean
+        default: false
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    env:
+      SKIA_VERSION: m130
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: 缓存 Skia 构建产物
+        id: skia-cache
+        if: ${{ !inputs.skip_skia }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/skia
+          key: skia-${{ env.SKIA_VERSION }}-${{ runner.os }}-v2
+
+      - name: 编译 Skia
+        if: ${{ !inputs.skip_skia && steps.skia-cache.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: |
+          Write-Host "缓存未命中，开始编译 Skia（约 40-90 分钟）"
+          ./scripts/build-skia.ps1
+
+      - name: 使用缓存的 Skia
+        if: ${{ !inputs.skip_skia && steps.skia-cache.outputs.cache-hit == 'true' }}
+        shell: pwsh
+        run: |
+          Write-Host "Skia 缓存命中，跳过编译"
+          if (!(Test-Path "third_party/skia/out/Release/skia.lib")) {
+            Write-Error "缓存命中但找不到 skia.lib，请清理缓存重试"
+            exit 1
+          }
+
+      - name: 编译 Rust 后端
+        working-directory: rust
+        run: cargo build --release --locked
+
+      - name: Rust 单元测试
+        working-directory: rust
+        run: cargo test --lib --release
+
+      - name: 配置 CMake
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DSKIA_ROOT="${{ github.workspace }}/third_party/skia"
+
+      - name: 编译 C++
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: 校验产物
+        shell: pwsh
+        run: |
+          if (!(Test-Path "PanTrace.exe")) { Write-Error "未生成 PanTrace.exe"; exit 1 }
+          $sz = [math]::Round((Get-Item PanTrace.exe).Length / 1MB, 1)
+          Write-Host "PanTrace.exe 生成成功，大小 $sz MB"
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item PanTrace.exe dist/
+          Copy-Item config.json dist/
+          Copy-Item README.md dist/
+          Copy-Item LICENSE dist/ -ErrorAction SilentlyContinue
+          # 字体（如果仓库里有子集字体）
+          if (Test-Path "fonts") { Copy-Item fonts dist/fonts -Recurse }
+          # 保留空目录结构，方便用户解压即用
+          New-Item -ItemType Directory -Force -Path dist/data | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/log | Out-Null
+          Compress-Archive -Path dist/* -DestinationPath PanTrace-exe.zip -Force
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: PanTrace-exe
+          path: PanTrace-exe.zip
+          retention-days: 30
+
+      - name: 构建摘要
+        if: always()
+        shell: pwsh
+        run: |
+          @"
+          ## 构建结果
+
+          | 项 | 值 |
+          |---|---|
+          | 提交 | `${{ github.sha }}` |
+          | Skia | ${{ env.SKIA_VERSION }}（缓存 ${{ steps.skia-cache.outputs.cache-hit == 'true' && '命中' || '未命中' }}） |
+          | 产物 | PanTrace-exe.zip |
+
+          解压后目录结构（便携式，无需安装）：
+
+          ```
+          PanTrace.exe
+          config.json
+          data\
+          log\
+          ```
+          "@ >> $env:GITHUB_STEP_SUMMARY
