@@ -279,13 +279,14 @@ pub fn review_board_json(
             let title = q(&c.title);
             format!(
                 concat!(
-                    "{{\"id\":{},\"level\":{},\"title\":{},",
+                    "{{\"id\":{},\"level\":{},\"verdict\":{},\"title\":{},",
                     "\"ts\":{},\"path\":{},",
                     "\"meta\":{{\"size\":{},\"entry_type\":{},\"source\":{},\"signed\":{}}},",
                     "\"actions\":{{\"primary\":\"加白名单\",\"secondary\":[\"标记可疑\",\"定位\"],\"quiet\":\"忽略\"}}}}"
                 ),
                 q(&c.id),
                 q(c.risk.as_str()),
+                q(&c.verdict),
                 title,
                 c.ts,
                 q(&c.path),

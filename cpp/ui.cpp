@@ -183,6 +183,15 @@ void Renderer::setHiDpiEnabled(bool on) {
     applyScale();
 }
 
+void Renderer::setFontScale(float scale) {
+    const float s = std::clamp(scale, 0.8f, 1.5f);
+    if (std::fabs(s - fontScale_) < 0.001f) return;
+    fontScale_ = s;
+    // 直接改 fontScale_ 不会重排布局，必须再走一次 resize：
+    // 它会用新的 fit_（= DPI × 字体缩放）重算 layout::W/H。
+    resize(pxW_, pxH_);
+}
+
 void Renderer::applyScale() {
     // 高 DPI 开关关闭 → 逻辑单位直接等于设备像素（= 100%），
     // 高分屏上界面会显得小，但一屏能看到更多内容。
@@ -196,13 +205,17 @@ void Renderer::applyScale() {
 bool Renderer::resize(int pxW, int pxH) {
     if (pxW <= 0 || pxH <= 0) return false;
 
-    // ── 先更新「逻辑尺寸 = 客户区像素 ÷ DPI 比例」
+    // ── 先更新「逻辑尺寸 = 客户区像素 ÷ 生效比例」
     //
     // 关键改动：以前 fit_ = min(pxW/1440, pxH/900)，逻辑坐标恒为 1440×900，
     // 窗口拉大只是整体放大并居中（四周留白），控件一个像素都不变。
-    // 现在 fit_ 就是 DPI 比例：1 逻辑单位 = 1 个（缩放后的）像素，
+    // 现在 fit_ 就是「DPI 比例 × 字体缩放」：1 逻辑单位 = fit_ 个设备像素，
     // 逻辑尺寸跟着窗口走，布局按真实尺寸重排。
-    fit_ = (scale_ > 0.05f) ? scale_ : 1.0f;
+    //
+    // `ui.font_scale` 走的就是这一条：字号和控件尺寸共用同一个系数，
+    // 所以 150% 下文字变大、控件同步变大，不会互相压住。
+    fit_ = (scale_ > 0.05f ? scale_ : 1.0f) * fontScale_;
+    if (fit_ < 0.05f) fit_ = 1.0f;
     offX_ = 0;
     offY_ = 0;
     layout::setSize((float)pxW / fit_, (float)pxH / fit_);
@@ -268,6 +281,16 @@ void Renderer::saveClip(float x, float y, float w, float h) {
 }
 
 void Renderer::restoreClip() {
+    if (canvas_) canvas_->restore();
+}
+
+void Renderer::pushTranslate(float dx, float dy) {
+    if (!canvas_) return;
+    canvas_->save();
+    canvas_->translate(dx, dy);
+}
+
+void Renderer::popTranslate() {
     if (canvas_) canvas_->restore();
 }
 
@@ -535,7 +558,7 @@ static float measureDevice(const char* s, SkFont& font, float trackingPx) {
 
 float Renderer::textWidth(const char* s, float size, FW w, float tracking) const {
     const float fs = fit_ > 0 ? fit_ : 1.0f;
-    SkFont font(fonts_.face(w), size * fs * fontScale_);
+    SkFont font(fonts_.face(w), size * fs);
     font.setSubpixel(true);
     return measureDevice(s, font, tracking * fs) / fs;
 }
@@ -546,7 +569,7 @@ void Renderer::text(const char* s, float x, float y, float size, SkColor c, FW w
     size_t len = strlen(s);
 
     const float fs = fit_ > 0 ? fit_ : 1.0f;
-    SkFont font(fonts_.face(w), size * fs * fontScale_);
+    SkFont font(fonts_.face(w), size * fs);
     font.setEdging(SkFont::Edging::kSubpixelAntiAlias);
     font.setSubpixel(true);
     font.setHinting(SkFontHinting::kSlight);

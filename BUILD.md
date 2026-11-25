@@ -341,6 +341,12 @@ Remove-Item third_party -Recurse -Force -ErrorAction SilentlyContinue
 # 配置导出 / 导入（全 56 项；跨版本、跨系统兼容）
 .\PanTrace.exe --export-settings D:\Temp\pt\settings.json
 .\PanTrace.exe --import-settings D:\Temp\pt\settings.json   # 跳过明细见 log\settings-import.log
+
+# 导出本帧所有命中区（验收"这个按钮到底能不能点"）
+# 每行格式：命中区 id / x / y / w / h / act 枚举值 / 参数
+# 判据：① 有命中区且 act != 0（0 = Act::None，死按钮）
+#       ② 没有被后登记的更大命中区整块盖住（逆序匹配、命中一个就 return）
+.\PanTrace.exe --screen 2 --click 1,1 --dump-hits D:\Temp\pt\hits.txt
 ```
 
 `--db` 指向的库里先插一条 `settings(key='scan.root')` 就能把扫描根改到小目录，
@@ -469,7 +475,8 @@ C:\Program Files (x86)\Internet Explorer\zh-CN\iexplore.exe.mui file_id=0x000100
 
 ### schema 版本
 
-`SCHEMA_VERSION = 4`。从 v3 升级时会自动 `DROP` baseline/changes/scan_log
+`SCHEMA_VERSION = 6`（历史：v4 改 baseline 主键为 path；v5/v6 调分组折叠默认值）。
+从 v3 升级时会自动 `DROP` baseline/changes/scan_log
 重建（纯缓存表，代价只是重扫一次）。`settings` / `rules` / `watch_list`
 是用户配置，**任何时候都不动**。
 

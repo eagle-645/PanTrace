@@ -68,6 +68,12 @@ struct ChangeGroup {
 
 struct ReviewCard {
     std::string id, level, title, path, entryType, source;
+    /// 后端原始判定值（high / mid / ignored）。
+    ///
+    /// `level` 只有 high/mid/low 三档，而「已忽略」chip 里的卡片本身是
+    /// `verdict='ignored'`、`level` 会被后端归成 low；只看 level 会把它们
+    /// 显示成"轻微"。徽标文案用这个字段判断。
+    std::string verdict;
     int64_t ts = 0;
     uint64_t size = 0;
     bool signed_ = false;
@@ -272,12 +278,11 @@ struct AppState {
     int uiScrollbarWidth = 8;
     // ui.animations：界面动效开关（关闭后 Toast/环进度不做渐入）
     bool uiAnimations = true;
-    // ui.group_expanded：列表分组是否默认展开。默认**展开**（一进来就能看到
-    // 有哪些文件，不用先点一下），配合 uiGroupPreview=0，点「折叠」会立刻
-    // 把行收掉、再点又全部放出来 —— 状态和画面始终一致。
-    bool uiGroupExpanded = true;
-    // ui.group_preview_count：折叠状态下仍预览的行数（0 = 完全收起）
-    int uiGroupPreview = 0;
+    // ui.group_expanded：列表分组是否默认展开。默认**收起**，列表紧凑。
+    bool uiGroupExpanded = false;
+    // ui.group_preview_count：收起时预览几行（默认 6），其余行用卡片底部的
+    // 「显示更多 N 项」展开。0 = 收起时一行都不显示。
+    int uiGroupPreview = 6;
     // ui.language：界面语言（当前仅 zh-CN）
     std::string uiLanguage = "zh-CN";
     // ui.hidpi：是否跟随系统 DPI 缩放（默认开启）。
@@ -318,7 +323,27 @@ struct AppState {
     /// 待复核「按风险/按时间」排序下拉是否展开
     bool reviewSortMenuOpen = false;
     int reviewSort = 0; // 0 risk, 1 time
+    /// 待复核 chips 筛选：-1 全部（高危+提醒）/ 0 高危 / 1 提醒 / 2 已忽略。
+    ///
+    /// 这个值会作为 `level` 传给 `pt_get_review_board_ex`，**由 SQL 过滤**。
+    /// 以前 chips 的 hit 是 `Act::None`（纯装饰），搜索也只在前端过滤
+    /// 已加载的 ≤20 张卡，库里有几万条时等于搜不到。
     int reviewFilter = -1;
+    /// 「稍后处理」暂缓的卡片 id：本次运行内不再显示，可一键恢复。
+    ///
+    /// 之所以做成会话级而不是写库：`changes` 表没有"暂缓到什么时候"的字段，
+    /// 加字段要动 schema + 迁移 + 到期扫描，收益远大于成本。会话级已经能
+    /// 解决"这张卡我现在不想看、但也不想给它定性"的真实需求。
+    std::vector<std::string> revDeferred;
+    /// 批量确认/忽略的二次确认状态：0 未武装 / 1 已武装"全部确认" / 2 已武装"批量忽略"。
+    ///
+    /// 以前点一下就把**全库**待复核（可能上万条）一次性定性，且没有撤销，
+    /// 误点一次代价极高。现在第一次点击只是"武装"，按钮变成红色确认态，
+    /// 10 秒内再点一次才真正执行。
+    int batchArm = 0;
+    int64_t batchArmUntil = 0;
+    /// 页面切换动画起始时间（GetTickCount64，0 = 没有正在进行的动画）
+    int64_t navAnimStart = 0;
 
     std::string setGroup = "扫描与频率";
     float setScroll = 0;
@@ -365,7 +390,14 @@ enum class Act {
     SetEditBegin, SetEditCommit, SetEditCancel,
     /// 待复核卡片点击 → 选中（sarg = 卡片 id）
     RevSelect, ReviewSortMenu, ReviewSortPick,
-    /// 待复核批量操作：全部确认 / 批量忽略
+    /// 待复核 chips 筛选（arg = -1 全部 / 0 高危 / 1 提醒 / 2 已忽略）。
+    /// 以前三个 chip 的 hit 是 `Act::None`，点了完全没反应，纯装饰。
+    ReviewChip,
+    /// 「稍后处理」：把某张卡暂缓到本次运行结束（sarg = 卡片 id）。
+    ReviewDefer,
+    /// 恢复全部暂缓的卡片
+    ReviewUndefer,
+    /// 待复核批量操作：全部确认 / 批量忽略（第一次点击只是"武装"，第二次才执行）
     BatchConfirm, BatchIgnore,
     /// 点击检查器哈希框 → 复制完整 SHA-256（sarg = 原始哈希值）
     CopyHash,
@@ -422,6 +454,11 @@ public:
 
     // 本帧的可点击区域（每帧 clear 后由绘制代码登记）
     std::vector<HitItem> hits;
+    /// 本帧主区绘制时的横向平移（页面切换动画）。
+    ///
+    /// 只有**主区**的绘制被平移了，侧栏 / 顶栏不动，所以命中区也必须只对
+    /// 主区补偿：`draw()` 在画主区前置为实际偏移、画完清零，`hit()` 读它。
+    float pageOffset_ = 0.0f;
     void hit(const char* id, float x, float y, float w, float h, Act a, int64_t arg = 0,
              const std::string& sarg = std::string());
 
@@ -458,6 +495,16 @@ public:
     void setSetting(const std::string& key, const std::string& value, SettingItem* item);
     /// 读取并应用 ui.* 六项（字体缩放 / 滚动条宽度 / 动效 / 分组展开 / 预览行数 / 语言）
     void applyUiSettings();
+    /// 页面切换动画：当前主区横向偏移（未开启动效 / 无动画时为 0）
+    float pageSlide() const;
+    /// 开始一次页面切换动画（切屏时调用；`ui.animations` 关闭时什么都不做）
+    void beginNavAnim();
+    /// 字体缩放后，如果客户区小于"最小逻辑尺寸 × 生效比例"，把窗口放大到够用。
+    ///
+    /// 字体缩放做的是整体缩放（和 DPI 缩放同一条路径），因此 150% 时
+    /// 需要 1.5 倍的像素宽度才能排下同样的布局。窗口不够大时界面会被挤坏，
+    /// 这里按显示器工作区上限自动补足。
+    void ensureMinWindowForZoom();
     /// 点在搜索框里的 x 坐标 → searchText 字节位置（点哪停哪 + 拖选）
     /// 参数是搜索框的 (x, w) 而不是 HitItem，避免依赖 hits 容器的迭代器类型。
     int caretFromClickOnSearch(float boxX, float boxW, float x);
@@ -493,6 +540,8 @@ public:
 
     void draw();
     void tick(); // 150 ms 定时器
+    /// 页面切换动画帧（动画期间由 16 ms 定时器驱动；结束后自行 KillTimer）
+    void tickAnim();
 
     // --demo：用设计稿数据填充界面，便于和基准图逐像素比对（不写数据库）
     void loadDemo();

@@ -76,6 +76,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     std::string exportSettingsPath; // --export-settings <path>：导出全部设置后退出
     std::string importSettingsPath; // --import-settings <path>：导入设置后退出
     std::string batchArg;           // --batch confirm|ignore：批量处理待复核后退出
+    std::string dumpHitsPath;       // --dump-hits <file>：导出本帧所有命中区（验收可点性）
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
@@ -182,6 +183,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                 // --batch confirm|ignore：对待复核执行一次批量确认/忽略后退出。
                 // 验收用（UI 上的「全部确认/批量忽略」走的是同一段后端逻辑）。
                 batchArg = narrow(argv[++i]);
+            } else if (a == L"--dump-hits" && i + 1 < argc) {
+                // --dump-hits <file>：把本帧登记的所有命中区导出成文本。
+                //
+                // 验收"某个按钮是不是死按钮"最可靠的办法就是看它到底有没有
+                // 命中区、act 是不是 Act::None —— 靠肉眼看截图试坐标太慢。
+                dumpHitsPath = narrow(argv[++i]);
             }
         }
         LocalFree(argv);
@@ -268,6 +275,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     if (!searchArg.empty()) {
         app.st.searchText = searchArg;
         if (app.st.screen == pt::Screen::Overview) app.refreshChanges();
+        // 待复核页的关键词同样是服务端过滤，要重新拉一次看板
+        if (app.st.screen == pt::Screen::Review) app.refreshBoard();
     }
     // --verdict / --range：预选判定 / 时间范围下拉（验收后端过滤）
     if (vdArg >= 0) {
@@ -327,6 +336,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     // 传入的是逻辑坐标（与设计稿同一套坐标），可多次传入做连点。
     if (!clickPts.empty()) {
         app.draw();                       // ① 先跑一帧，把 hits 填好
+        if (!dumpHitsPath.empty()) {
+            // 点在命中区画好之后、真正点击之前导出，看到的就是"用户能点到什么"
+            FILE* f = nullptr;
+            fopen_s(&f, dumpHitsPath.c_str(), "wb");
+            if (f) {
+                char line[256];
+                for (const auto& h : app.hits) {
+                    snprintf(line, sizeof line, "%s\t%.0f\t%.0f\t%.0f\t%.0f\tact=%d\targ=%lld\n",
+                             h.id.c_str(), (double)h.x, (double)h.y, (double)h.w, (double)h.h,
+                             (int)h.act, (long long)h.arg);
+                    fputs(line, f);
+                }
+                fclose(f);
+                pt::diag::stage("main:dump-hits-ok");
+            }
+        }
         for (const auto& pt : clickPts) {
             app.onMouseDown(pt.first, pt.second);
             app.onMouseUp(pt.first, pt.second);
@@ -394,6 +419,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             Sleep(50);
         }
         if (!shotPath.empty()) {
+            // 截图前把页面切换动效直接"结算"掉：--click 之后紧接着截图时，
+            // 动的第一帧主区还带着 20 多像素的横向偏移（动画刚开始），
+            // 截出来会是一张错位的图。验收图必须是稳定后的版面。
+            app.st.navAnimStart = 0;
             app.draw();
             std::wstring ext;
             if (shotPath.size() >= 4) ext = shotPath.substr(shotPath.size() - 4);
@@ -407,6 +436,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     if (!shotPath.empty()) {
         // 自检模式：画一帧存图后退出，不进入消息循环
+        app.st.navAnimStart = 0;   // 同上：截图要的是稳定版面，不是动画第一帧
         app.draw();
         std::wstring ext;
         if (shotPath.size() >= 4) ext = shotPath.substr(shotPath.size() - 4);

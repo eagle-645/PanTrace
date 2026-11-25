@@ -327,8 +327,23 @@ fn reset_baseline_for_new_scope(key: &str, value: &str) {
         ),
     );
 
-    let freed = {
+    // ── 第一步：持锁只做「清表 + checkpoint」（毫秒级）
+    //
+    // 【为什么 VACUUM 挪出去了】以前 DELETE + VACUUM 全在 `ctx().lock()` 里跑。
+    // 45 万行的库 VACUUM 要几秒到几十秒，而 `ctx()` 是 UI 线程每帧都要拿的
+    // 那把全局锁（pt_get_summary / pt_get_changes_page …），于是"改一下扫描根"
+    // 就把界面冻住同等时长，用户以为程序死了。
+    //
+    // 现在锁内只做删表（很快），VACUUM 用**另一条独立连接**在锁外做：
+    // WAL 模式下允许第二个连接写，主连接此刻空闲，不会再阻塞 UI。
+    let (before, db_path, temp_dir) = {
         let Ok(mut c) = ctx().lock() else { return };
+        let db_path = c.paths.as_ref().map(|p| p.db.clone());
+        let temp_dir = c
+            .paths
+            .as_ref()
+            .map(|p| p.temp_dir())
+            .unwrap_or_else(std::path::PathBuf::new);
         let Some(db) = c.db.as_mut() else { return };
         // 三张表都是纯缓存：baseline 是快照、changes 是变更流水、
         // scan_log 是历史统计。清掉不影响 settings / rules / watch_list。
@@ -348,15 +363,53 @@ fn reset_baseline_for_new_scope(key: &str, value: &str) {
             );
             return;
         }
-        // 清完立刻压缩，把空间还给文件系统（290 MB → 几 MB）
         let before = db.db_file_size() / (1024 * 1024);
         let _ = db.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        let vacuum_ok = db.conn.execute_batch("VACUUM;").is_ok();
-        let after = db.db_file_size() / (1024 * 1024);
-        (before, after, vacuum_ok)
+        (before, db_path, temp_dir)
     };
 
-    let (before, after, vacuum_ok) = freed;
+    // ── 第二步：锁外 VACUUM（把 freelist 里的页还给文件系统，290 MB → 几 MB）
+    let (after, vacuum_ok) = match &db_path {
+        Some(p) => match rusqlite::Connection::open(p) {
+            Ok(conn) => {
+                let _ = conn.execute_batch("PRAGMA busy_timeout=8000;");
+                // 临时文件必须落在软件根，别把几 GB 的临时页写进 C 盘 temp
+                if !temp_dir.as_os_str().is_empty() {
+                    let t = temp_dir.display().to_string().replace('\'', "''");
+                    let _ = conn.execute_batch(&format!("PRAGMA temp_store_directory='{}';", t));
+                }
+                let ok = match conn.execute_batch("VACUUM;") {
+                    Ok(()) => true,
+                    Err(e) => {
+                        // 常见原因：主连接上还有活跃语句（busy）。压缩失败不影响
+                        // 正确性，只是文件暂时不缩小，下次扫描结束还会再补。
+                        logger::log(
+                            logger::Level::Warn,
+                            "config",
+                            format!("VACUUM 未完成（库可能仍偏大）：{}", e),
+                        );
+                        false
+                    }
+                };
+                let pages: i64 = conn
+                    .query_row("PRAGMA page_count", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let psz: i64 = conn
+                    .query_row("PRAGMA page_size", [], |r| r.get(0))
+                    .unwrap_or(0);
+                (pages * psz / (1024 * 1024), ok)
+            }
+            Err(e) => {
+                logger::log(
+                    logger::Level::Warn,
+                    "config",
+                    format!("打开独立连接做 VACUUM 失败：{}", e),
+                );
+                (-1, false)
+            }
+        },
+        None => (-1, false),
+    };
     logger::log(
         logger::Level::Info,
         "config",
@@ -1715,8 +1768,39 @@ pub extern "C" fn pt_get_file_detail(file_id: i64, buf: *mut c_char, cap: i32) -
 
 // ───────────────────────── 待复核 ─────────────────────────
 
+/// 待复核看板（兼容旧签名：无关键词、全部级别）。
 #[no_mangle]
 pub extern "C" fn pt_get_review_board(buf: *mut c_char, cap: i32) -> i32 {
+    review_board_impl("", -1, buf, cap)
+}
+
+/// 待复核看板（带**服务端过滤**）。
+///
+/// `query`：关键词，非空时在 SQL 里按 `new_path` 过滤（NULL = 不筛）。
+/// `level` ：-1 全部（高危+提醒）/ 0 高危 / 1 提醒 / 2 已忽略。
+///
+/// 【为什么要有这个函数】以前搜索框和顶部三个 chips 都只在前端过滤
+/// `board.cards` —— 而后端按 `rule.max_cards` 最多只返回 20 张卡。
+/// 库里有 25,121 条待复核时，搜关键词只在这 20 张里找，等于搜不到东西；
+/// chips 也没有点击行为（`Act::None`），纯装饰。
+/// 现在把过滤条件下推给 SQL，搜的是全库、chips 也是真筛选。
+#[no_mangle]
+pub extern "C" fn pt_get_review_board_ex(
+    query: *const c_char,
+    level: i32,
+    buf: *mut c_char,
+    cap: i32,
+) -> i32 {
+    // NULL 指针 = 不筛；空串也当不筛
+    let q = if query.is_null() {
+        String::new()
+    } else {
+        cstr_to_string(query)
+    };
+    review_board_impl(&q, level, buf, cap)
+}
+
+fn review_board_impl(query: &str, level: i32, buf: *mut c_char, cap: i32) -> i32 {
     guard(|| {
         let Ok(c) = ctx().lock() else { return -99 };
         let Some(db) = c.db.as_ref() else { return -2 };
@@ -1734,7 +1818,8 @@ pub extern "C" fn pt_get_review_board(buf: *mut c_char, cap: i32) -> i32 {
             .cloned()
             .unwrap_or_else(|| "risk".to_string());
 
-        let cards = repo::load_review_cards_sorted(&db.conn, limit, &sort).unwrap_or_default();
+        let cards =
+            repo::load_review_cards_q(&db.conn, limit, &sort, query, level).unwrap_or_default();
         let archive = repo::load_archive(&db.conn, 8).unwrap_or_default();
         let folded = repo::load_folded(&db.conn, 8).unwrap_or_default();
         let trend = repo::trend14(&db.conn);

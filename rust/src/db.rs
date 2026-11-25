@@ -13,7 +13,9 @@ use rusqlite::Connection;
 use crate::log_warn;
 
 /// 4：baseline 主键 file_id → path（目录联接导致 FileId 重复）
-pub const SCHEMA_VERSION: i32 = 5;
+/// 5：分组折叠默认值（true + 0）
+/// 6：分组折叠默认值改用「收起 + 预览 6 行」，配合「显示更多」按钮
+pub const SCHEMA_VERSION: i32 = 6;
 
 /// 稳态 / 扫描期两档页缓存（单位 KB，负值表示 KB）
 ///
@@ -144,27 +146,30 @@ impl Db {
             }
         }
 
-        // ── 版本 4 → 5：修正分组折叠的两个"默认值"
+        // ── 版本 5 → 6：分组折叠默认值回到「收起 + 预览 6 行」
         //
-        // 老默认是 `ui.group_expanded=false`（默认收起）+ `ui.group_preview_count=6`
-        // （折叠时仍预览前 6 行）。两者叠加的后果：列表里绝大多数组只有 1–2 行，
-        // 「折叠」和「展开」在视觉上完全一样，只有右上角的小字在 展开/折叠 之间
-        // 翻动 —— 用户看到的就是"这栏点了没反应、收不起来"。
+        // 版本历史（这块反复过两次，记录下来免得再来回改）：
+        //   v4：false + 6 —— 默认收起并预览 6 行，但折叠时多出来的行**没有
+        //        任何入口**，用户以为数据丢了，于是报"点了不能展开"。
+        //   v5：true + 0  —— 干脆默认全展开、折叠即全收。结果列表太长，
+        //        且用户本意是"收起但能预览几行"。
+        //   v6：false + 6 —— 回到 v4 的值，但**补上了卡片底部的「显示更多」**，
+        //        v4 真正缺的是那个按钮，不是默认值。
         //
-        // 新默认：默认展开 + 折叠即完全收起（预览 0 行）。
-        // 只重置**仍然是旧默认值**的行：用户如果自己改过这两项，保留他的选择。
-        if cur > 0 && cur < 5 {
+        // 只翻 v5 留下的旧值（true / 0）：v4 库本来就已经是 false + 6，
+        // 不需要动；用户若在 v5 里自己改过也就不再等于这两个默认值。
+        if cur > 0 && cur < 6 {
             let _ = self.conn.execute(
-                "UPDATE settings SET value='true'
-                   WHERE key='ui.group_expanded' AND value='false'",
+                "UPDATE settings SET value='false'
+                   WHERE key='ui.group_expanded' AND value='true'",
                 [],
             );
             let _ = self.conn.execute(
-                "UPDATE settings SET value='0'
-                   WHERE key='ui.group_preview_count' AND value='6'",
+                "UPDATE settings SET value='6'
+                   WHERE key='ui.group_preview_count' AND value='0'",
                 [],
             );
-            log_warn!("db", "分组折叠默认值升级（默认展开 + 折叠不预览）");
+            log_warn!("db", "分组折叠默认值升级（默认收起 + 预览 6 行 + 显示更多）");
         }
 
         self.conn

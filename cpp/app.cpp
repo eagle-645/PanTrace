@@ -6,6 +6,7 @@
 #include <commdlg.h>
 #include <shlobj.h>
 #include <dbt.h>   // WM_DEVICECHANGE / DEV_BROADCAST_VOLUME（P1-3 卷插拔）
+#include <psapi.h> // EnumProcessModules：WM_CLOSE 诊断里列出已加载模块
 
 #include <algorithm>
 #include <cmath>
@@ -259,6 +260,14 @@ int App::run() {
 }
 
 LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    // 本次关闭请求是否来自"用户的关闭意图"（标题栏 ✕ / Alt+F4 / 任务栏
+    // 「关闭窗口」/ 系统关机）。只有走过 WM_SYSCOMMAND(SC_CLOSE) 或
+    // WM_QUERYENDSESSION 才置位 —— 直接收到的 WM_CLOSE 一律当杂散消息忽略。
+    //
+    // 用文件级静态量而不是 App 成员：单实例程序（有全局互斥量），
+    // 不需要按窗口区分；也避免了改 app.h 后必须全量重编。
+    static bool g_closingFromUser = false;
+
     App* self = nullptr;
     if (m == WM_NCCREATE) {
         auto* cs = (CREATESTRUCTW*)l;
@@ -293,14 +302,20 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_GETMINMAXINFO: {
             // 低于这个尺寸界面就没法排了（主区 + 侧栏 + 检查器挤不开）。
             // 以前没有这条，用户可以拖到 200×100，整个界面被裁掉一半。
+            //
+            // 注意要同时乘字体缩放：`ui.font_scale` 是整体缩放（150% 时布局
+            // 需要的像素宽度也是 1.5 倍），只乘 DPI 会让窗口能拖到比布局还小。
             auto* mmi = reinterpret_cast<MINMAXINFO*>(l);
             if (mmi) {
                 UINT dpi = GetDpiForWindow(h);
                 float s = (float)(dpi ? dpi : 96) / 96.0f;
+                // 字体缩放同样乘进去（与 hidpi 开关无关：fit_ = 比例 × fontScale）
+                float fs = self->r.fontScale();
+                if (fs < 1.0f) fs = 1.0f;   // 缩小字号不需要把窗口限制得更小
                 mmi->ptMinTrackSize.x =
-                    (LONG)std::lround(layout::MinW * s);
+                    (LONG)std::lround(layout::MinW * s * fs);
                 mmi->ptMinTrackSize.y =
-                    (LONG)std::lround(layout::MinH * s);
+                    (LONG)std::lround(layout::MinH * s * fs);
             }
             return 0;
         }
@@ -375,6 +390,7 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         case WM_TIMER:
             if (w == 1) self->tick();
+            else if (w == 2) self->tickAnim();   // 页面切换动画帧（仅动画期间存在）
             return 0;
         // 系统切深浅色时会广播 WM_SETTINGCHANGE，lParam 指向 "ImmersiveColorSet"。
         // 只有当前选的是"跟随系统"才需要重绘，否则用户的自选皮肤不该被系统改掉。
@@ -423,8 +439,74 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return DefWindowProcW(h, m, w, l);
         }
         case WM_DESTROY:
+            // 诊断：退出路径留痕。曾经遇到"程序自己退出（exit=0）"，
+            // 只有记下 WM_CLOSE / 会话结束 / WM_DESTROY 谁先到才能定位。
+            diag::stage("win:destroy");
             PostQuitMessage(0);
             return 0;
+        case WM_QUERYENDSESSION:
+            // 系统关机/注销：这是合法的关闭意图
+            g_closingFromUser = true;
+            diag::stage("win:queryendsession");
+            return TRUE;
+        case WM_ENDSESSION:
+            diag::stage(w ? "win:endsession-true" : "win:endsession-false");
+            return 0;
+        case WM_SYSCOMMAND:
+            // 只有经过**系统菜单**的关闭才算"用户真的要关"：
+            // 标题栏 ✕、Alt+F4、任务栏右键「关闭窗口」都会先发
+            // WM_SYSCOMMAND(SC_CLOSE)，再转成 WM_CLOSE。
+            //
+            // 为什么要这么绕：2026-11-25 挂机验收抓到一个真实现象 ——
+            // 第三方输入法（Chatterfly）的 TSF 组件注进本进程后，会在
+            // 某些时刻**直接发一个 WM_CLOSE**，程序就"自己退出（exit=0）"了。
+            // diag 里 `win:close` 前一刻加载的模块正是
+            // `ChatterflyTSF.ime` / `voice_input_bundle64.dll` / `d2d1.dll`。
+            // 用户体感就是"程序莫名其妙没了"。
+            //
+            // 现在：WM_SYSCOMMAND(SC_CLOSE) → 标记后再放行到 WM_CLOSE；
+            // 直接来的 WM_CLOSE 一律忽略并留痕。
+            if ((w & 0xFFF0) == SC_CLOSE) {
+                g_closingFromUser = true;
+                diag::stage("win:sysclose");
+            }
+            return DefWindowProcW(h, m, w, l);
+        case WM_CLOSE: {
+            // 不是用户意图（没经过系统菜单）→ 忽略这次关闭请求。
+            //
+            // 这类杂散 WM_CLOSE 常见来源：注入到本进程的第三方 IME/安全软件
+            // 组件、Restart Manager、以及 `taskkill`（不带 /F）。
+            // 直接退出会让用户以为程序崩了，所以这里只留痕、不关窗。
+            if (!g_closingFromUser) {
+                diag::stage("win:close-ignored");
+                return 0;
+            }
+            g_closingFromUser = false;
+
+            // 诊断：**谁让我们关的**（把当时加载的模块名全记下来）。
+            // 正常只有 PanTrace.exe + 系统 DLL ≈ 38 个；多出一批陌生 DLL
+            // （输入法 / 安全软件 / WER）时一眼能看出是谁。
+            diag::stage("win:close");
+            HMODULE mods[256];
+            {
+                DWORD need = 0;
+                if (EnumProcessModules(GetCurrentProcess(), mods, (DWORD)sizeof mods, &need)) {
+                    const DWORD n = need / sizeof(HMODULE);
+                    char line[160];
+                    snprintf(line, sizeof line, "close:modules=%lu", (unsigned long)n);
+                    diag::stage(line);
+                    for (DWORD i = 0; i < n && i < 256; i++) {
+                        wchar_t full[MAX_PATH]{};
+                        if (!GetModuleFileNameW(mods[i], full, MAX_PATH)) continue;
+                        char u8[MAX_PATH * 3]{};
+                        int cn = WideCharToMultiByte(CP_UTF8, 0, full, -1, u8,
+                                                     (int)sizeof u8 - 1, nullptr, nullptr);
+                        if (cn > 0) diag::stage(u8);
+                    }
+                }
+            }
+            return DefWindowProcW(h, m, w, l);
+        }
         default:
             return DefWindowProcW(h, m, w, l);
     }
@@ -568,14 +650,15 @@ void App::loadDemo() {
         };
 
         mkG("扫描与频率");
-        mkI("scan.mode", "扫描模式", "分级：核心目录每轮全扫，其余目录按修改时间轮转，兼顾及时性与低负载。",
-            "enum", "分级", {"全链", "分级", "仅名单"});
-        mkI("scan.interval", "扫描间隔", "两次扫描之间的等待时间。间隔越短越及时，磁盘负载越高。", "int",
-            "5");
-        mkI("scan.maxDepth", "扫描深度上限", "超过该层级的目录只记录目录本身，不展开文件。", "int",
-            "12");
-        mkI("trigger.boot", "开机后自动扫描一次", "登录后延迟 90 秒启动，避开开机时的磁盘高峰。", "bool",
-            "true");
+        // 和真实 catalog 的「扫描与频率」组保持同构（7 项、同标题同顺序），
+        // 否则 README 里的设置页截图会显示成"只有 5 项配置"，与实际的 56 项不符。
+        mkI("scan.interval_sec", "扫描间隔", "两次全量扫描之间的等待时间（秒）", "int", "600");
+        mkI("scan.tiered", "分级扫描", "常用目录高频扫描，其余低频", "bool", "true");
+        mkI("scan.mem_soft_mb", "扫描内存软上限", "扫描期间允许突破的私有提交上限", "int", "150");
+        mkI("scan.depth_limit", "深度上限", "目录递归最大深度", "int", "20");
+        mkI("scan.round_timeout_sec", "单轮上限",
+            "单轮扫描最长耗时（秒），超时提前结束遍历但已扫内容仍落库", "int", "300");
+        mkI("scan.cpu_limit_pct", "CPU 上限", "扫描线程占用上限（百分比）", "int", "15");
         // 侧栏的「扫描范围」读的是 settings 里的 scan.root；demo 模式不拉后端，
         // 不给一条演示值的话侧栏会显示「扫描范围未设置」。
         mkI("scan.root", "扫描根", "默认只扫常用目录（可多行）；填 C:\\ 可整盘扫描。", "dir",
@@ -604,12 +687,20 @@ void App::loadDemo() {
         mkG("主题与界面");
         mkI("ui.theme", "配色", "明亮 / 暗黑 / 跟随系统。", "enum", "明亮",
             {"明亮", "暗黑", "系统"});
-        mkI("ui.font_scale", "字体缩放", "百分比，100 为原始大小。", "int", "100");
+        mkI("ui.font_scale", "界面缩放", "整体缩放（文字与控件同比例），100 为原始大小", "int",
+            "100");
         mkI("ui.hidpi", "高 DPI 支持",
             "跟随系统缩放；关闭则强制 100%（界面变小、显示更多内容）。", "bool", "true");
 
         mkG("通知");
         mkI("notify.desktop", "桌面通知", "高危变更弹系统通知。", "bool", "true");
+
+        // 左下「当前配置」摘要（真实数据来自后端 navsum；demo 模式自己填一份，
+        // 否则 README 截图里那块是空白，看起来像没做完）
+        settings.navsum = {
+            {"扫描间隔", "10 分钟"}, {"扫描模式", "全量"},  {"深度上限", "20 层"},
+            {"CPU 上限", "15%"},    {"单轮上限", "300 秒"}, {"预估单轮耗时", "0.1 秒"},
+        };
     }
 
 
@@ -654,13 +745,21 @@ void App::loadDemo() {
         groups[gi].rows.push_back(r);
     };
 
-    size_t g1 = mkGroup("C:\\Users\\demo\\Documents\\示例科技", 342, 0, false, false);
+    // 第一组按当前「默认展开分组」设置决定初始状态：默认收起（预览 6 行 +
+    // 「显示更多」），这样 demo 与真实数据路径的表现一致。
+    size_t g1 = mkGroup("C:\\Users\\demo\\Documents\\示例科技", 342, 0, false,
+                        !st.uiGroupExpanded);
     addRow(g1, 101, "2026Q4_物料备货清单.xlsx", "added", "", "24.6 KB", "09:32", "灰");
     addRow(g1, 102, "门店SI定稿.ai", "added", "", "18.2 MB", "09:28", "灰");
     addRow(g1, 103, "供应商_华东区.xlsx", "modified", "", "512 KB", "09:21", "黑");
     addRow(g1, 104, "会议纪要-03月第1周.docx", "added", "", "31.4 KB", "08:57", "灰");
     addRow(g1, 105, "经销商名单_合肥.xlsx", "added", "", "64 KB", "08:51", "灰");
     addRow(g1, 106, "历史报价单.pdf", "deleted", "", "—", "08:40", "—");
+    // 超过折叠预览条数（默认 6）的行：用来演示卡片底部的「显示更多 N 项」
+    addRow(g1, 107, "门店SI定稿_v2.ai", "added", "", "18.4 MB", "08:38", "灰");
+    addRow(g1, 108, "供应商_华南区.xlsx", "added", "", "486 KB", "08:35", "灰");
+    addRow(g1, 109, "年度预算_2027.xlsx", "added", "", "1.2 MB", "08:31", "灰");
+    addRow(g1, 110, "会议纪要-02月第4周.docx", "added", "", "29.8 KB", "08:28", "灰");
 
     groups[g1].addCount = 342;
     groups[g1].modCount = 38;
@@ -755,13 +854,39 @@ void App::draw() {
     hits.clear();
 
     if (st.screen == Screen::Scan) {
+        // 扫描页是全屏接管（自带侧栏/顶栏），动画时整体滑入
+        const float pdxs = pageSlide();
+        if (pdxs > 0.05f) {
+            r.saveClip(layout::MainX, 0, std::max(0.0f, layout::W - layout::MainX), layout::H);
+            r.pushTranslate(pdxs, 0);
+            pageOffset_ = pdxs;
+        }
         drawScan(*this);
+        pageOffset_ = 0.0f;
+        if (pdxs > 0.05f) {
+            r.popTranslate();
+            r.restoreClip();
+        }
         if (trace) diag::stage("draw:scan-ok");
     } else {
         drawSidebar(*this);
         if (trace) diag::stage("draw:sidebar-ok");
         drawTopbar(*this);
         if (trace) diag::stage("draw:topbar-ok");
+
+        // ── 页面切换动效（`ui.animations`）
+        //
+        // 之前这个开关只作用于 Toast：切屏、切页是瞬变，观感生硬。
+        // 这里让**主区内容**（不含侧栏/顶栏，那两块是不动的骨架）从右侧
+        // 滑入 22px。偏移量由 tick() 驱动重绘衰减到 0，纯绘制层实现，
+        // 不需要保存上一帧的图像，也就没有额外内存/合成开销。
+        const float pdx = pageSlide();
+        if (pdx > 0.05f) {
+            r.saveClip(layout::MainX, layout::TopH, layout::MainW,
+                       std::max(0.0f, layout::H - layout::TopH));
+            r.pushTranslate(pdx, 0);
+        }
+        pageOffset_ = pdx > 0.05f ? pdx : 0.0f;   // hit() 用它补偿主区命中区
 
         switch (st.screen) {
             case Screen::Overview: drawOverview(*this); break;
@@ -770,6 +895,11 @@ void App::draw() {
             case Screen::List: drawList(*this); break;
             case Screen::Report: drawReport(*this); break;
             default: break;
+        }
+        pageOffset_ = 0.0f;
+        if (pdx > 0.05f) {
+            r.popTranslate();
+            r.restoreClip();
         }
         if (trace) diag::stage("draw:screen-ok");
     }
@@ -815,7 +945,9 @@ void App::hit(const char* id, float x, float y, float w, float h, Act a, int64_t
               const std::string& sarg) {
     HitItem it;
     it.id = id;
-    it.x = x;
+    // 页面切换动画期间主区整体平移了 pageOffset_，命中区必须跟着一起移，
+    // 否则 190 ms 的动画窗口里点击会偏 20 多像素（侧栏/顶栏不动，所以为 0）。
+    it.x = x + pageOffset_;
     it.y = y;
     it.w = w;
     it.h = h;
@@ -1147,6 +1279,11 @@ void App::onKey(int vk, bool ctrl) {
             if (st.searchCaret > (int)st.searchText.size())
                 st.searchCaret = (int)st.searchText.size();
             if (st.screen == Screen::Overview) refreshChanges();
+            // 待复核页：关键词同样要作用于列表（下推到 SQL），否则输入了没反应
+            if (st.screen == Screen::Review) {
+                st.revScroll = 0;
+                refreshBoard();
+            }
             InvalidateRect(hwnd_, nullptr, FALSE);
         };
         auto prevChar = [&](int pos) {
@@ -1409,6 +1546,10 @@ void App::handleTextChar(wchar_t ch) {
     st.searchCaret += n;
 
     if (st.screen == Screen::Overview) refreshChanges();
+    if (st.screen == Screen::Review) {
+        st.revScroll = 0;
+        refreshBoard();
+    }
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -1707,6 +1848,14 @@ void App::refreshReport() {
 }
 
 void App::onClick(float x, float y) {
+    // ── 批量确认/忽略的二次确认状态机
+    //
+    // 先把当前武装态取快照并清掉：只有"这一次点击正好落在同一个批量按钮上
+    // 且没超时"才算确认，点任何其它地方都会自然解除武装（不用额外遍历）。
+    const int armedBefore = st.batchArm;
+    const bool armedFresh = armedBefore != 0 && (int64_t)GetTickCount64() < st.batchArmUntil;
+    st.batchArm = 0;
+
     // 判定 / 时间 / 盘符 下拉：点菜单外关闭
     if (st.verdictMenuOpen || st.rangeMenuOpen || st.volMenuOpen) {
         bool inside = false;
@@ -1777,6 +1926,7 @@ void App::onClick(float x, float y) {
                 st.navSel = 0;
                 st.viewMode = ViewMode::List;
                 st.listScroll = 0;
+                beginNavAnim();
                 refreshChanges();
                 break;
             case Act::NavStream:
@@ -1786,6 +1936,7 @@ void App::onClick(float x, float y) {
                 st.filter = FilterKind::All;
                 st.viewMode = ViewMode::List;
                 st.listScroll = 0;
+                beginNavAnim();
                 refreshChanges();
                 break;
             case Act::NavTimeline:
@@ -1802,6 +1953,7 @@ void App::onClick(float x, float y) {
                 // 进入待复核页时把滚动归零（否则从别处切回来会停在半页位置）
                 st.revScroll = 0;
                 st.reviewSortMenuOpen = false;
+                beginNavAnim();
                 refreshBoard();
                 break;
             case Act::NavWatchlist:
@@ -1816,6 +1968,7 @@ void App::onClick(float x, float y) {
             case Act::NavReport:
                 st.navSel = 7;
                 st.screen = Screen::Report;
+                beginNavAnim();
                 refreshReport();
                 break;
 
@@ -1830,6 +1983,7 @@ void App::onClick(float x, float y) {
             case Act::MenuExpand:
                 st.screen = Screen::Scan;
                 st.ballMenuOpen = false;
+                beginNavAnim();
                 refreshLogs();
                 break;
             case Act::Theme:
@@ -1850,6 +2004,7 @@ void App::onClick(float x, float y) {
             }
             case Act::OpenSettings:
                 st.screen = Screen::Settings;
+                beginNavAnim();
                 refreshSettings();
                 // 从侧栏「扫描范围」块点进来的：直接定位到扫描根所在分组
                 if (it->sarg == "scan") {
@@ -1859,6 +2014,7 @@ void App::onClick(float x, float y) {
                 break;
             case Act::CollapseScan:
                 st.screen = Screen::Overview;
+                beginNavAnim();
                 if (st.scanState == ScanState::Idle) refreshSummary();
                 break;
 
@@ -1900,6 +2056,7 @@ void App::onClick(float x, float y) {
             case Act::MetricCard:
                 if (it->arg == 99) {
                     st.screen = Screen::Review;
+                    beginNavAnim();
                     refreshBoard();
                 } else {
                     st.filter = (FilterKind)it->arg;
@@ -2001,19 +2158,68 @@ void App::onClick(float x, float y) {
                 refreshBoard();
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 break;
+            case Act::ReviewChip: {
+                // chips 真筛选：arg = -1 全部 / 0 高危 / 1 提醒 / 2 已忽略。
+                // 再点一次当前已选中的 chip = 取消筛选（回到"全部"）。
+                const int want = (int)it->arg;
+                st.reviewFilter = (st.reviewFilter == want) ? -1 : want;
+                st.revScroll = 0;
+                refreshBoard();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            }
+            case Act::ReviewDefer: {
+                // 「稍后处理」：本次运行内不再显示这张卡（可一键恢复）。
+                // 以前这个按钮的 act 是 Act::None，点了完全没反应。
+                if (!it->sarg.empty()) {
+                    bool dup = false;
+                    for (const auto& d : st.revDeferred)
+                        if (d == it->sarg) dup = true;
+                    if (!dup) st.revDeferred.push_back(it->sarg);
+                    if (st.selReviewId == it->sarg) st.selReviewId.clear();
+                    refreshBoard();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    setToast("已暂缓 " + std::to_string((int)st.revDeferred.size()) +
+                             " 项（本次运行内不显示，可点「已暂缓」恢复）");
+                }
+                break;
+            }
+            case Act::ReviewUndefer: {
+                const int n = (int)st.revDeferred.size();
+                st.revDeferred.clear();
+                refreshBoard();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                setToast("已恢复 " + std::to_string(n) + " 项暂缓的待复核");
+                break;
+            }
             case Act::BatchConfirm:
             case Act::BatchIgnore: {
-                // 批量处理当前所有待复核卡片。
+                // 批量处理当前所有待复核卡片 —— **两段式确认**。
                 //
-                // 这两个按钮以前是 `Act::None`（点了没反应），而待复核
-                // 动辄上万条 —— 逐张点卡片的模型在真实数据量下不可行。
+                // 这两个按钮以前是 `Act::None`（点了没反应）；补上实现后又
+                // 变成"点一下就立刻对全库几万条定性、且无法撤销"，误点代价
+                // 极高（把一堆高危当成正常、或全部丢进忽略）。
                 //
-                // 语义：
-                // - 全部确认 → verdict='confirmed'（"这些是正常变更"）
-                // - 批量忽略 → verdict='ignored'（"这些不用管"）
-                // 两者都会让卡片离开待复核（load_review_cards 只查 high/mid）
-                // 并进入归档，**不删除 changes 记录**（保留审计线索）。
+                // 现在：第一次点击只是"武装"，按钮转为红色确认态并给出
+                // N 项的数量提示，10 秒内再点同一个按钮才真正执行；
+                // 点任何其它地方都会自动解除武装（见 onClick 开头）。
                 const bool confirm = (it->act == Act::BatchConfirm);
+                const int wantArm = confirm ? 1 : 2;
+                if (!(armedFresh && armedBefore == wantArm)) {
+                    // 拷贝一份 id 只为计数（真正执行时再取一次）
+                    const int n = (int)board.cards.size();
+                    if (n == 0) {
+                        setToast("当前没有待复核项");
+                        break;
+                    }
+                    st.batchArm = wantArm;
+                    st.batchArmUntil = (int64_t)GetTickCount64() + 10000;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    setToast(std::string("再点一次「") + (confirm ? "全部确认" : "批量忽略") +
+                             "」以处理 " + std::to_string(n) + " 项（10 秒内有效）");
+                    break;
+                }
+
                 const char* target = confirm ? "confirmed" : "ignored";
                 int okN = 0, failN = 0;
                 // 先拷一份 id：setVerdict 会 refreshBoard，不能边遍历边改容器
@@ -2067,6 +2273,7 @@ void App::onClick(float x, float y) {
                 st.searchCaret = 0;
                 st.searchSelAll = false;
                 if (st.screen == Screen::Overview) refreshChanges();
+                if (st.screen == Screen::Review) refreshBoard();
                 break;
             case Act::ToggleFold:
                 st.hideWhite = !st.hideWhite;
@@ -2553,7 +2760,29 @@ void App::refreshChanges() {
 }
 
 void App::refreshBoard() {
-    std::string js = fetchFixed(pt_get_review_board, 64 * 1024);
+    // 搜索关键词与 chips 筛选**下推给 SQL**（pt_get_review_board_ex）。
+    //
+    // 以前这里调的是无参版本，然后 `drawReview` 在前端过滤已加载的卡片：
+    // 后端按 `rule.max_cards`（默认 20）取回卡片，库里 25,121 条待复核时
+    // 搜索只在 20 张里找，等于搜不到；chips 更是 `Act::None` 纯装饰。
+    //
+    // 关键词只在待复核页生效（其它页的用户也可能在顶栏输入过词），
+    // 切到待复核页时按当前输入框内容过滤，符合同一个搜索框的直觉。
+    const std::string q = (st.screen == Screen::Review) ? st.searchText : std::string();
+    std::string js;
+    {
+        // 固定 64 KB 缓冲：一次调用拿不到就扩容重试（与 fetchFixed 同策略）
+        for (int attempt = 0; attempt < 3; attempt++) {
+            size_t cap = (size_t)64 * 1024 * ((size_t)1 << attempt);
+            js.assign(cap, '\0');
+            int32_t got = pt_get_review_board_ex(q.c_str(), st.reviewFilter, &js[0], (int32_t)js.size());
+            if (got >= 0 && (size_t)got < cap) {
+                js.resize((size_t)got);
+                break;
+            }
+            js.clear();
+        }
+    }
     if (js.empty()) return;
     Json j = Json::parse(js);
 
@@ -2568,6 +2797,7 @@ void App::refreshBoard() {
         ReviewCard rc;
         rc.id = c["id"].asStr();
         rc.level = c["level"].asStr();
+        rc.verdict = c["verdict"].asStr();
         rc.title = c["title"].asStr();
         rc.ts = c["ts"].asInt();
         rc.path = c["path"].asStr();
@@ -2576,6 +2806,17 @@ void App::refreshBoard() {
         rc.source = c["meta"]["source"].asStr();
         rc.signed_ = c["meta"]["signed"].asBool();
         board.cards.push_back(std::move(rc));
+    }
+    // 「稍后处理」暂缓：会话级过滤（后端不知道这个概念，也没必要为它加 schema）
+    if (!st.revDeferred.empty()) {
+        board.cards.erase(
+            std::remove_if(board.cards.begin(), board.cards.end(),
+                           [this](const ReviewCard& c) {
+                               for (const auto& d : st.revDeferred)
+                                   if (d == c.id) return true;
+                               return false;
+                           }),
+            board.cards.end());
     }
 
     board.archive.clear();
@@ -2705,9 +2946,11 @@ void App::applyUiSettings() {
         }
     }
 
-    // 字体缩放必须落到 Renderer 上：所有文字都在设备空间按 fontScale_ 绘制，
-    // 只改 AppState 不会让任何文字变大变小。
+    // 字体缩放落到 Renderer 上：它改变的是"整体缩放"（fit_ = DPI × 字体缩放），
+    // 字号与控件尺寸共用同一个系数，所以 150% 下不会出现文字撑破控件。
     r.setFontScale((float)st.uiFontScale / 100.0f);
+    // 放大后同样的布局需要更多像素，窗口太小就补足（见函数注释）
+    ensureMinWindowForZoom();
 
     // 高 DPI 开关同样必须落到 Renderer：关掉就强制 1.0（100%），
     // 打开则回到当前窗口所在显示器的真实比例。
@@ -2715,6 +2958,55 @@ void App::applyUiSettings() {
     // `--dpi` 只影响"模拟的显示器 DPI"，不覆盖开关本身 —— 验收时要能
     // 同时测「200% 显示器 + 开关关闭」这种组合。
     r.setHiDpiEnabled(st.uiHiDpi);
+}
+
+float App::pageSlide() const {
+    if (!st.uiAnimations || st.navAnimStart == 0) return 0.0f;
+    const int64_t dur = 190;   // ms
+    int64_t el = (int64_t)GetTickCount64() - st.navAnimStart;
+    if (el < 0 || el >= dur) return 0.0f;
+    float k = (float)el / (float)dur;          // 0 → 1
+    // ease-out：开头快、结尾慢，观感上比线性"稳"
+    float e = 1.0f - (1.0f - k) * (1.0f - k);
+    return (1.0f - e) * 22.0f;                 // 从右侧 22px 滑入
+}
+
+void App::beginNavAnim() {
+    if (!st.uiAnimations || !hwnd_) return;
+    st.navAnimStart = (int64_t)GetTickCount64();
+    // 16 ms 的动画帧定时器（id=2），tickAnim 结束时 KillTimer
+    SetTimer(hwnd_, 2, 16, nullptr);
+}
+
+void App::ensureMinWindowForZoom() {
+    if (!hwnd_) return;
+    // `--size` 是验收用参数（强制客户区尺寸截基准图），不能被自动放大破坏
+    if (winW > 0 || winH > 0) return;
+    const float fit = r.scale();   // 1 逻辑单位多少设备像素（含字体缩放）
+    if (fit <= 0.05f) return;
+    const int needW = (int)std::lround(layout::MinW * fit);
+    const int needH = (int)std::lround(layout::MinH * fit);
+    RECT crc{};
+    if (!GetClientRect(hwnd_, &crc)) return;
+    int cw = crc.right - crc.left, ch = crc.bottom - crc.top;
+    if (cw >= needW && ch >= needH) return;
+
+    // 不能超过显示器工作区，否则窗口跑到屏幕外
+    int wantW = std::max(cw, needW), wantH = std::max(ch, needH);
+    RECT outer{0, 0, wantW, wantH};
+    AdjustWindowRect(&outer, WS_OVERLAPPEDWINDOW, FALSE);
+    int ow = outer.right - outer.left, oh = outer.bottom - outer.top;
+
+    HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    if (mon) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof mi;
+        if (GetMonitorInfoW(mon, &mi)) {
+            ow = std::min(ow, (int)(mi.rcWork.right - mi.rcWork.left));
+            oh = std::min(oh, (int)(mi.rcWork.bottom - mi.rcWork.top));
+        }
+    }
+    SetWindowPos(hwnd_, nullptr, 0, 0, ow, oh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void App::refreshLogs() {
@@ -3383,6 +3675,12 @@ void App::tick() {
     // 在低配机器上有可感知的额外开销。
     if (!st.searchBox.empty()) InvalidateRect(hwnd_, nullptr, FALSE);
 
+    // 批量确认的武装态超时（10 秒）→ 按钮回到普通态
+    if (st.batchArm != 0 && (int64_t)GetTickCount64() >= st.batchArmUntil) {
+        st.batchArm = 0;
+        changed = true;
+    }
+
     // Toast 到期 → 清掉并重绘
     if (!st.toast.empty() && (int64_t)GetTickCount64() >= st.toastUntil) {
         st.toast.clear();
@@ -3391,6 +3689,25 @@ void App::tick() {
 
     // 只有数值真的变了才重绘（否则 150ms 定时器会拖满 CPU）
     if (changed) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+// 页面切换动画帧：动画期间用 16 ms 的独立定时器驱动重绘。
+//
+// 为什么不挂在 150 ms 的主定时器上：那样 190 ms 的动画只有 1~2 帧，
+// 看起来像"闪一下"而不是滑动。这里只在切换后的 ~200 ms 内临时开一个
+// 高频定时器，结束立刻 KillTimer —— 稳态下没有任何额外开销。
+void App::tickAnim() {
+    if (st.navAnimStart == 0) {
+        KillTimer(hwnd_, 2);
+        return;
+    }
+    const int64_t el = (int64_t)GetTickCount64() - st.navAnimStart;
+    if (el >= 190) {
+        st.navAnimStart = 0;
+        KillTimer(hwnd_, 2);
+    }
+    // 动画最后一帧也要重绘：偏移归 0、命中区归位
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 } // namespace pt

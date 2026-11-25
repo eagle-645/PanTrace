@@ -333,18 +333,30 @@ where
     }
     let multi = watchers.len() > 1;
 
-    // 每个 watcher 配一个"收到 stop 就 CancelIoEx"的守卫线程，
-    // 否则 read_batch 会永远阻塞在 ReadDirectoryChangesW 上。
-    for (_, _, raw_handle, ct) in &watchers {
+    // ── 全局唯一的"停止守卫"线程
+    //
+    // 每个 `read_batch` 都阻塞在 ReadDirectoryChangesW 上，退出时必须有人
+    // 调 CancelIoEx 打断，否则进程永远关不掉。
+    //
+    // 【为什么只有 1 个】以前是"每个目录各开一个守卫线程"：默认 5 个监控目录
+    // = 5 个 `pt-mon-cancel` 线程，每个每 100 ms 醒一次空转（用户要求常驻
+    // 内存尽量低、线程越少越好）。句柄本来就都在同一个函数里可见，
+    // 合并成一个线程一次遍历全部句柄即可：线程数 -4、空转唤醒次数 ÷5。
+    {
+        let handles: Vec<usize> = watchers.iter().map(|(_, _, raw, _)| *raw).collect();
+        let cancels: Vec<Arc<AtomicBool>> =
+            watchers.iter().map(|(_, _, _, ct)| ct.clone()).collect();
         let stop_for_cancel = stop.clone();
-        let ct = ct.clone();
-        let raw = *raw_handle;
         std::thread::Builder::new()
             .name("pt-mon-cancel".into())
+            .stack_size(64 * 1024)
             .spawn(move || loop {
-                if stop_for_cancel.load(Ordering::Relaxed) || ct.load(Ordering::Relaxed) {
-                    unsafe {
-                        CancelIoEx(raw as HANDLE, std::ptr::null_mut());
+                let any_cancel = cancels.iter().any(|c| c.load(Ordering::Relaxed));
+                if stop_for_cancel.load(Ordering::Relaxed) || any_cancel {
+                    for raw in &handles {
+                        unsafe {
+                            CancelIoEx(*raw as HANDLE, std::ptr::null_mut());
+                        }
                     }
                     break;
                 }
@@ -424,88 +436,4 @@ where
         "监控已停止{}",
         if multi { "（多目录）" } else { "" }
     );
-}
-
-/// 单目录监控循环（保留给需要精确控制单个目录的场景）。
-///
-/// 这是旧实现的完整保留版本，`run_monitor` 现在走多目录路径。
-/// 单目录语义下它与 `run_monitor` 行为一致。
-#[allow(dead_code)]
-pub fn run_monitor_single<F>(root: &str, stop: Arc<AtomicBool>, mut on_event: F)
-where
-    F: FnMut(MonitorEvent),
-{
-    let watcher = match DirWatcher::open(root) {
-        Ok(w) => w,
-        Err(e) => {
-            log_warn!("monitor", "{}", e);
-            on_event(MonitorEvent {
-                kind: EventKind::Fatal,
-                path: root.to_string(),
-                old_path: None,
-                ts: now_ms(),
-            });
-            return;
-        }
-    };
-
-    // 独立线程负责"收到 stop 就 CancelIoEx"，否则这里会永远阻塞
-    let cancel_target = Arc::new(AtomicBool::new(false));
-    let ct = cancel_target.clone();
-
-    log_info!("monitor", "开始监控 {}", root);
-    let mut pairer = RenamePairer::new();
-    // 裸指针不能跨线程，转成 usize 传递（句柄值本身是进程内唯一地址）
-    let raw_handle = watcher.handle as usize;
-
-    // 用一个守卫线程轮询 stop，然后打断 IO
-    let stop_for_cancel = stop.clone();
-    std::thread::Builder::new()
-        .name("pt-mon-cancel".into()).stack_size(256 * 1024)
-        .spawn(move || loop {
-            if stop_for_cancel.load(Ordering::Relaxed) || ct.load(Ordering::Relaxed) {
-                let h = raw_handle as HANDLE;
-                unsafe {
-                    CancelIoEx(h, std::ptr::null_mut());
-                }
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        })
-        .ok();
-
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        match watcher.read_batch(root) {
-            Ok(raw) => {
-                let paired = pairer.feed(raw);
-                for ev in paired {
-                    if ev.kind == EventKind::Overflow {
-                        log_warn!("monitor", "缓冲区溢出，事件可能丢失，将触发重扫");
-                    }
-                    on_event(ev);
-                }
-                if let Some(ev) = pairer.flush_stale(now_ms()) {
-                    on_event(ev);
-                }
-            }
-            Err(e) => {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                log_warn!("monitor", "读取失败：{}", e);
-                on_event(MonitorEvent {
-                    kind: EventKind::Fatal,
-                    path: root.to_string(),
-                    old_path: None,
-                    ts: now_ms(),
-                });
-                break;
-            }
-        }
-    }
-    cancel_target.store(true, Ordering::Relaxed);
-    log_info!("monitor", "监控已停止 {}", root);
 }

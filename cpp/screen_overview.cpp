@@ -426,9 +426,14 @@ void drawTopbar(App& a) {
     const Theme& t = r.t();
 
     // 列表页 / 报表页自带标题行（标题 + 副标题 + 右侧动作），顶栏只留背景与分隔线
+    //
+    // 这两屏没有右侧检查器，页面按**整宽**排版（表宽 = W - MainX - 16）。
+    // 所以背景也必须铺到 W，不能用 MainW —— 否则右侧会留下一条没刷到的
+    // 灰带（实测 1440 宽下 1068..1424 这段与页面主体颜色不一致）。
     if (a.st.screen == Screen::List || a.st.screen == Screen::Report) {
-        r.fill(layout::MainX, 0, layout::MainW, layout::TopH, t.dark ? t.Side : t.Card);
-        r.hline(layout::MainX, layout::TopH - 0.5f, layout::MainW, t.Line2);
+        const float fullW = layout::W - layout::MainX;
+        r.fill(layout::MainX, 0, fullW, layout::TopH, t.dark ? t.Side : t.Card);
+        r.hline(layout::MainX, layout::TopH - 0.5f, fullW, t.Line2);
         return;
     }
 
@@ -460,24 +465,46 @@ void drawTopbar(App& a) {
         // 右侧：搜索框（窄）+ 批量忽略 + 全部确认
         float rx2 = layout::InspX - 16;
         {
+            // 二次确认的武装态：按钮变红并显示"确认？"，10 秒内再点才执行
+            const bool armed = (a.st.batchArm == 1);
             float bw = kApproveBw;
             rx2 -= bw;
             bool hov = (a.st.mouseX >= rx2 && a.st.mouseX < rx2 + bw && a.st.mouseY >= 13 &&
                         a.st.mouseY < 45);
-            drawBtnPrimary(r, rx2, 13, bw, 32, "", hov);
-            std::vector<SkPoint> ck = {SkPoint::Make(rx2 + 16, 29.5f),
-                                       SkPoint::Make(rx2 + 19.5f, 33),
-                                       SkPoint::Make(rx2 + 25, 24)};
-            r.polyline(ck, r.dark() ? t.OnCoral : (SkColor)0xFF1B2200, 1.6f);
-            r.text("全部确认", rx2 + 31, 34, 13, r.dark() ? t.OnCoral : (SkColor)0xFF1B2200,
-                   FW::Medium);
-            a.hit("rev-approve-all", rx2, 13, bw, 32, Act::BatchConfirm);
+            if (armed) {
+                // 武装态用珊瑚红实心按钮 + "确认全部 N 项？"
+                char buf[40];
+                snprintf(buf, sizeof buf, "确认全部 %d 项？", (int)a.board.cards.size());
+                float aw2 = r.textWidth(buf, 12, FW::Medium) + 30.0f;
+                bw = std::max(bw, aw2);
+                rx2 = layout::InspX - 16 - bw;
+                r.fill(rx2, 13, bw, 32, t.Coral, 8);
+                r.text(buf, rx2 + bw * 0.5f, 34, 12, t.OnCoral, FW::Medium, Align::Center);
+                a.hit("rev-approve-all", rx2, 13, bw, 32, Act::BatchConfirm);
+            } else {
+                drawBtnPrimary(r, rx2, 13, bw, 32, "", hov);
+                std::vector<SkPoint> ck = {SkPoint::Make(rx2 + 16, 29.5f),
+                                           SkPoint::Make(rx2 + 19.5f, 33),
+                                           SkPoint::Make(rx2 + 25, 24)};
+                r.polyline(ck, r.dark() ? t.OnCoral : (SkColor)0xFF1B2200, 1.6f);
+                r.text("全部确认", rx2 + 31, 34, 13, r.dark() ? t.OnCoral : (SkColor)0xFF1B2200,
+                       FW::Medium);
+                a.hit("rev-approve-all", rx2, 13, bw, 32, Act::BatchConfirm);
+            }
             rx2 -= 10;
         }
         {
-            float bw = kIgnoreBw;
+            const bool armed = (a.st.batchArm == 2);
+            char buf[40];
+            snprintf(buf, sizeof buf, "确认忽略 %d 项？", (int)a.board.cards.size());
+            float bw = armed ? (r.textWidth(buf, 12, FW::Medium) + 30.0f) : kIgnoreBw;
             rx2 -= bw;
-            drawBtnSecondary(r, rx2, 15, bw, 32, "批量忽略", false);
+            if (armed) {
+                r.fill(rx2, 15, bw, 32, t.Coral, 8);
+                r.text(buf, rx2 + bw * 0.5f, 36, 12, t.OnCoral, FW::Medium, Align::Center);
+            } else {
+                drawBtnSecondary(r, rx2, 15, bw, 32, "批量忽略", false);
+            }
             a.hit("rev-ignore-all", rx2, 15, bw, 32, Act::BatchIgnore);
             rx2 -= 10;
         }
@@ -1224,8 +1251,13 @@ static void drawList(App& a) {
         const int previewN =
             g.collapsed ? std::min((int)g.rows.size(), std::max(0, a.st.uiGroupPreview)) : 0;
         const int shownRows = g.collapsed ? previewN : (int)g.rows.size();
+        // 折叠且还有未显示的行 → 卡片底部追加一行「显示更多 N 项」。
+        // 以前这些行是凭空消失的：用户点「折叠」后只能看到前 6 行，
+        // 剩下的行没有任何入口，看起来像数据丢了。
+        const bool needMore = g.collapsed && shownRows < (int)g.rows.size();
+        const float moreH = needMore ? 30.0f : 0.0f;
         const float bodyH = (float)shownRows * rowH0;
-        const float cardH = gh + bodyH + (g.collapsed ? 0.0f : 5.0f);
+        const float cardH = gh + bodyH + moreH + (g.collapsed ? 0.0f : 5.0f);
 
         // 每组是一张完整卡片：白底 + 极淡描边 + 10 圆角。
         // 组头和它展开的文件行属于同一张卡，不再是散开的独立行。
@@ -1349,12 +1381,17 @@ static void drawList(App& a) {
                 a.hit("grp-locate", lx2, y + 6, lw, 19, Act::Locate, g.dirKey);
             }
 
-            r.hline(padX + 1, y + gh, w - 2, t.Line2);
+            // 组头整行可点 → 折叠/展开。
+            //
+            // 【必须最先登记】命中区是逆序匹配、命中一个就返回，后登记的在上层。
+            // 这条以前放在组头末尾，把「定位」按钮整个盖住了（点定位 = 折叠）。
             a.hit("grp-dir", padX, y, w - 140, gh, Act::ToggleGroup, g.dirKey);
+
+            r.hline(padX + 1, y + gh, w - 2, t.Line2);
         }
         y += gh;
 
-        if (g.collapsed && previewN == 0) {
+        if (g.collapsed && previewN == 0 && !needMore) {
             y += 9;
             continue;
         }
@@ -1467,6 +1504,10 @@ static void drawList(App& a) {
                 // 「收起此项」，让用户能把单独放出来的那条再按回去。
                 // 这是整批开关之外的补充 —— 以前要看某一条必须整体关掉折叠，
                 // 列表瞬间混进成百上千条噪音。
+                //
+                // 注意顺序：整行命中区（row-file）先登记，按钮后登记。
+                // 反过来的话整行会把「收起此项」盖住（逆序命中，一个就返回）。
+                a.hit("row-file", padX, y, w, rowH, Act::SelectRow, row.fileId);
                 if (row.whiteHit) {
                     const float bw2 = 66;
                     const float bx2 = cardR + 8 - bw2;
@@ -1482,11 +1523,41 @@ static void drawList(App& a) {
                     full += row.name;
                     a.hit("row-unpeek", bx2, y + 7, bw2, rowH - 14, Act::WhiteUnpeek, 0, full);
                 }
-
-                a.hit("row-file", padX, y, w, rowH, Act::SelectRow, row.fileId);
             }
             y += rowH;
         }
+
+        // ── 「显示更多 N 项」：折叠态下把剩下的行一次展开
+        //
+        // 折叠时只预览前 6 行（ui.group_preview_count），其余行以前**没有任何
+        // 入口**：用户想看完一组的 300 个文件，只能把整组展开再把所有组一起
+        // 展开，列表瞬间变成几千行。现在每组底部给一个明确的、只针对本组的
+        // 展开按钮，点它 = 把这一组的 collapsed 置 false。
+        if (needMore) {
+            const int hidden = (int)g.rows.size() - shownRows;
+            if (y + moreH > layout::ListY && y < layout::StatusY) {
+                const bool hov = (a.st.mouseX >= padX && a.st.mouseX < padX + w &&
+                                  a.st.mouseY >= y && a.st.mouseY < y + moreH);
+                r.fill(padX + 1, y, w - 2, moreH, hov ? t.Hover : t.Card, 0);
+                r.hline(padX + 1, y, w - 2, hex(0xF1F3F5));
+                // 文案：显示更多 294 项（总行数 - 已显示）
+                char buf[64];
+                snprintf(buf, sizeof buf, "显示更多 %d 项", hidden);
+                const float tx2 = padX + (w - r.textWidth(buf, 11, FW::Regular)) * 0.5f;
+                r.text(buf, tx2, y + 19, 11, hov ? t.LimeInk : t.Ink3, FW::Regular);
+                // 向下小箭头，暗示"还能往下展开"
+                {
+                    const float ax = tx2 + r.textWidth(buf, 11, FW::Regular) + 9;
+                    std::vector<SkPoint> chv = {
+                        SkPoint::Make(ax - 3.2f, y + 12.5f), SkPoint::Make(ax, y + 16.0f),
+                        SkPoint::Make(ax + 3.2f, y + 12.5f)};
+                    r.polyline(chv, hov ? t.LimeInk : t.Muted, 1.3f);
+                }
+                a.hit("grp-more", padX, y, w, moreH, Act::ToggleGroup, g.dirKey);
+            }
+            y += moreH;
+        }
+
         y += 5;   // 卡片底部留白，让下圆角露出来
         y += 9;   // 组间距
     }

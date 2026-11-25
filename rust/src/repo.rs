@@ -504,44 +504,122 @@ pub fn load_review_cards_sorted(
     limit: i32,
     sort: &str,
 ) -> rusqlite::Result<Vec<ReviewCard>> {
-    // 归档过的（source='archived'）不再进待复核
+    load_review_cards_q(conn, limit, sort, "", -1)
+}
+
+/// 单行 → `ReviewCard`。两个查询入口共用，避免映射逻辑写两遍。
+fn card_from_row(r: &rusqlite::Row) -> rusqlite::Result<ReviewCard> {
+    let id: i64 = r.get(0)?;
+    let v: String = r.get(2)?;
+    let path: String = r.get(3)?;
+    let size: i64 = r.get(4)?;
+    let source: String = r.get(5)?;
+    let kind: i32 = r.get(6)?;
+    Ok(ReviewCard {
+        id: format!("r-{}", id),
+        risk: match v.as_str() {
+            "high" => Risk::High,
+            "mid" => Risk::Mid,
+            _ => Risk::Low,
+        },
+        title: title_for(&v, kind),
+        ts: r.get(1)?,
+        path: path.clone(),
+        size: size.max(0) as u64,
+        entry_type: entry_type_str(false, &path),
+        source,
+        signed: false,
+        verdict: v,
+    })
+}
+
+/// 待复核卡片（带排序策略 + 关键词 + 级别过滤）。
+///
+/// `level`：-1 = 高危 + 提醒（默认待复核队列）；0 = 只看高危；1 = 只看提醒；
+/// 2 = 只看已忽略。
+///
+/// `query`：非空时在**数据库里**按路径过滤。
+///
+/// 【为什么过滤必须下推到 SQL】以前待复核页的搜索框只在前端过滤
+/// `board.cards`（最多 `rule.max_cards` = 20 张），用户库里有 25,121 条
+/// 待复核时，搜"chrome"只会在这 20 张里找出结果，命中率不到千分之一，
+/// 表现为"搜索框形同虚设"。现在由 SQL 负责，搜的是全库。
+pub fn load_review_cards_q(
+    conn: &Connection,
+    limit: i32,
+    sort: &str,
+    query: &str,
+    level: i32,
+) -> rusqlite::Result<Vec<ReviewCard>> {
+    // 归档过的（source='archived'）不再进待复核；
+    // 「已忽略」本身就是终态，不再套这条（ignored 的 source 就是它自己）。
     let order = if sort == "time" {
         "ts DESC"
     } else {
         "CASE verdict WHEN 'high' THEN 0 ELSE 1 END, ts DESC"
     };
+    let (vfilt, drawn) = match level {
+        0 => ("verdict='high'", " AND source<>'archived'"),
+        1 => ("verdict='mid'", " AND source<>'archived'"),
+        2 => ("verdict='ignored'", ""),
+        _ => ("verdict IN ('high','mid')", " AND source<>'archived'"),
+    };
+    const COLS: &str = "SELECT id,ts,verdict,new_path,size,source,kind FROM changes";
+
+    if query.is_empty() {
+        let sql = format!("{COLS} WHERE {vfilt}{drawn} ORDER BY {order} LIMIT ?1");
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map([limit], card_from_row)?;
+        return rows.collect();
+    }
+
+    // LIKE 的通配符要转义，否则用户搜 "100%" 会变成"以 100 开头"。
+    // 反斜杠必须最先替换，否则会给后面插入的转义符再转一次。
+    let esc = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let like = format!("%{}%", esc);
     let sql = format!(
-        "SELECT id,ts,verdict,new_path,size,source,kind FROM changes
-         WHERE verdict IN ('high','mid') AND source<>'archived'
-         ORDER BY {} LIMIT ?1",
-        order
+        "{COLS} WHERE {vfilt}{drawn} AND new_path LIKE ?2 ESCAPE '\\' ORDER BY {order} LIMIT ?1"
     );
     let mut st = conn.prepare(&sql)?;
-    let rows = st.query_map([limit], |r| {
-        let id: i64 = r.get(0)?;
-        let v: String = r.get(2)?;
-        let path: String = r.get(3)?;
-        let size: i64 = r.get(4)?;
-        let source: String = r.get(5)?;
-        let kind: i32 = r.get(6)?;
-        Ok(ReviewCard {
-            id: format!("r-{}", id),
-            risk: match v.as_str() {
-                "high" => Risk::High,
-                "mid" => Risk::Mid,
-                _ => Risk::Low,
-            },
-            title: title_for(&v, kind),
-            ts: r.get(1)?,
-            path: path.clone(),
-            size: size.max(0) as u64,
-            entry_type: entry_type_str(false, &path),
-            source,
-            signed: false,
-            verdict: v,
-        })
-    })?;
+    let rows = st.query_map(rusqlite::params![limit, like], card_from_row)?;
     rows.collect()
+}
+
+/// 待复核条数（按关键词 + 级别统计）。
+///
+/// 目前只用于测试与后续「共命中 N 条」文案；`#[allow(dead_code)]` 是因为
+/// release 构建里暂时没有调用点，但语义上它是查询层的公共 API。
+#[allow(dead_code)]
+pub fn review_count_q(conn: &Connection, query: &str, level: i32) -> i64 {
+    let (vfilt, drawn) = match level {
+        0 => ("verdict='high'", " AND source<>'archived'"),
+        1 => ("verdict='mid'", " AND source<>'archived'"),
+        2 => ("verdict='ignored'", ""),
+        _ => ("verdict IN ('high','mid')", " AND source<>'archived'"),
+    };
+    if query.is_empty() {
+        return conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM changes WHERE {vfilt}{drawn}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+    }
+    let esc = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let like = format!("%{}%", esc);
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM changes WHERE {vfilt}{drawn} AND new_path LIKE ?1 ESCAPE '\\'"),
+        [like],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
 }
 
 fn title_for(verdict: &str, kind: i32) -> String {
@@ -1330,5 +1408,59 @@ mod tests {
         assert_eq!(rule_total(&c), 1);
         delete_rule(&c, id).unwrap();
         assert_eq!(rule_total(&c), 0);
+    }
+
+    /// 待复核看板：关键词与级别过滤必须下推到 SQL。
+    ///
+    /// 这是"搜索框只在前端过滤 20 张卡"那个 bug 的回归测试：库里放 8 条、
+    /// `rule.max_cards` 只取 2 条时，按关键词搜索仍应能命中第 7 条。
+    #[test]
+    fn review_query_filters_in_sql() {
+        let mut c = mem();
+        let rows: Vec<Change> = [
+            ("C:\\Windows\\a.dll", "high"),
+            ("C:\\Windows\\b.dll", "high"),
+            ("C:\\Users\\me\\chrome.exe", "mid"),
+            ("C:\\Users\\me\\notes.txt", "mid"),
+            ("C:\\Users\\me\\chrome_cache.dat", "ignored"),
+            ("C:\\Program Files\\chrome\\app.dll", "high"),
+            ("C:\\Windows\\System32\\chrome.dll", "mid"),
+            ("C:\\Temp\\x.log", "low"),
+        ]
+        .iter()
+        .map(|(p, v)| {
+            let mut ch = ch(p);
+            ch.verdict = v.to_string();
+            ch
+        })
+        .collect();
+        insert_changes_batch(&mut c, &rows).unwrap();
+
+        // 无过滤：只取 2 条（limit 生效）
+        let all = load_review_cards_q(&c, 2, "risk", "", -1).unwrap();
+        assert_eq!(all.len(), 2);
+        // 高危优先：limit=2 时两条都该是 high
+        assert!(all.iter().all(|c| c.verdict == "high"));
+
+        // 关键词搜索：全库命中 3 条 chrome（1 条 ignored 不在待复核队列里）
+        let hit = load_review_cards_q(&c, 20, "risk", "chrome", -1).unwrap();
+        assert_eq!(hit.len(), 3, "关键词必须搜全库，而不是只搜已加载的 20 张卡");
+        assert!(hit.iter().all(|c| c.path.to_lowercase().contains("chrome")));
+
+        // 级别过滤：高危 + 关键词 = 1 条（`Program Files\chrome\app.dll`）
+        let high = load_review_cards_q(&c, 20, "risk", "chrome", 0).unwrap();
+        assert_eq!(high.len(), 1);
+        // 已忽略 + 关键词 = 1 条（且 ignored 不套 source<>'archived'）
+        let ign = load_review_cards_q(&c, 20, "risk", "chrome", 2).unwrap();
+        assert_eq!(ign.len(), 1);
+        assert_eq!(ign[0].verdict, "ignored");
+
+        // 计数与查询结果一致
+        assert_eq!(review_count_q(&c, "chrome", -1), 3);
+        assert_eq!(review_count_q(&c, "chrome", 0), 1);
+        assert_eq!(review_count_q(&c, "", -1), 6); // high×3 + mid×3（不含 low / ignored）
+        // LIKE 通配符必须转义：搜 `%` 不能返回全部
+        assert_eq!(load_review_cards_q(&c, 20, "risk", "%", -1).unwrap().len(), 0);
+        assert_eq!(load_review_cards_q(&c, 20, "risk", "_", -1).unwrap().len(), 0);
     }
 }

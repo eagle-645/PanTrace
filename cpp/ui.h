@@ -74,9 +74,17 @@ public:
     const Theme& t() const { return theme_; }
     FontBank& fonts() { return fonts_; }
 
-    /// 字体缩放（`ui.font_scale`，0.8–1.5）。所有文字在设备空间绘制，
-    /// 字号必须在这里统一乘一次，否则改了设置只有部分文字变化。
-    void setFontScale(float scale) { fontScale_ = std::clamp(scale, 0.8f, 1.5f); }
+    /// 字体缩放（`ui.font_scale`，0.8–1.5）。
+    ///
+    /// **实现方式是"整体缩放"而不是"只放大字号"**：它和 DPI 缩放走同一条
+    /// 路径（一起乘进 `fit_`），所以字号、控件、间距、行高同步放大，逻辑
+    /// 画布相应变小（布局按更小的逻辑尺寸重排）。
+    ///
+    /// 【为什么不能只放大字号】以前 `fontScale_` 只乘在 SkFont 上：文字变大、
+    /// 而所有坐标和控件尺寸不变。设成 150% 时实测侧栏品牌名被截成
+    /// 「盘迹 PanT…」、顶栏"上次扫描"被搜索框压住、检查器 chips 互相重叠。
+    /// 文字和布局必须用同一个缩放系数，否则必然会撞。
+    void setFontScale(float scale);
     float fontScale() const { return fontScale_; }
 
     float scale() const { return fit_; }
@@ -85,6 +93,9 @@ public:
     // 裁剪（成对使用，必须 save/restore，避免逐段判断影响性能）
     void saveClip(float x, float y, float w, float h);
     void restoreClip();
+    /// 临时平移（逻辑坐标），成对使用：页面切换动画用
+    void pushTranslate(float dx, float dy);
+    void popTranslate();
     // 发丝线半像素对齐（§3.2.1）
     float hairX(float x) const;
     float hairY(float y) const;

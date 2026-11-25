@@ -67,6 +67,10 @@ int32_t pt_get_report_size(void);
 // 旧的 pt_get_reviews / _size、pt_get_review_detail、pt_get_review_board_size、
 // pt_get_archive 已于 2026-11-18 删除（长期零调用，避免误导后续开发）。
 int32_t pt_get_review_board(char* buf, int32_t cap);
+// 待复核看板（服务端过滤版）：query = 关键词（NULL/空 = 不筛），
+// level = -1 全部 / 0 高危 / 1 提醒 / 2 已忽略。
+// 旧签名保留给"无筛选"场景，内部等价于 ex("", -1)。
+int32_t pt_get_review_board_ex(const char* query, int32_t level, char* buf, int32_t cap);
 
 // ── 判定 / 白名单 / 监控
 int32_t pt_set_verdict(const char* id, const char* verdict);

@@ -80,7 +80,7 @@
 │   ├─ Skia（静态链接，CPU 光栅）绘制全部 UI       │
 │   ├─ DirectWrite 字体                            │
 │   └─ 命中测试 → FFI → 重绘                       │
-│              │ extern "C"（42 个导出，双侧零差异）│
+│              │ extern "C"（43 个导出，双侧零差异）│
 │  Rust 静态库 ▼                                   │
 │   ├─ 扫描 / 调度 / 监控 / 流式 diff              │
 │   ├─ 哈希 / 规则判定 / 判定学习 / 自动归档       │
@@ -220,7 +220,7 @@ PanTrace/
 - 提 PR：修 bug、补测试、做打磨项（见 `开发进度与完成度总结.md` 的待办清单）
 - 代码约定：`cargo test --lib --release` 与 `cargo clippy` 必须干净；改 `app.h` 后全量重编
 
-开发者视角的架构、FFI 边界（42 个导出，`cpp/ffi.h` ↔ `rust/src/ffi.rs` 必须同改）、
+开发者视角的架构、FFI 边界（43 个导出，`cpp/ffi.h` ↔ `rust/src/ffi.rs` 必须同改）、
 SQLite schema 与历史踩坑记录都在 [云端开发交接手册.md](云端开发交接手册.md)，
 构建细节见 [BUILD.md](BUILD.md)。
 

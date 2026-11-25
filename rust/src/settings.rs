@@ -231,7 +231,10 @@ static CATALOG: [SettingDefinition; 56] = [
     dr!("data.retention_days", G_STORE, Some(UI_STORE), 1, "记录保留天数", "墓碑与历史记录的保留时长", "90", 7, 3650),
     dr!("data.max_db_mb", G_STORE, Some(UI_STORE), 2, "索引库上限", "超过后自动清理最旧记录（MB）", "2048", 64, 65536),
     de!("ui.theme", G_STORE, Some(UI_UI), 1, "主题", "跟随系统 / 明亮 / 深色", "system", &["system", "light", "dark"], Immediate),
-    dr!("ui.font_scale", G_STORE, Some(UI_UI), 2, "字体缩放", "百分比，100 为原始大小", "100", 80, 150),
+    // 【语义】"整体缩放"而不是"只放大字号"：字号与控件/间距用同一个系数，
+    // 否则 150% 时文字会撑破控件（实测截断、重叠）。实现见 Renderer::resize
+    // 里的 `fit_ = DPI 比例 × font_scale`。
+    dr!("ui.font_scale", G_STORE, Some(UI_UI), 2, "界面缩放", "整体缩放（文字与控件同比例），100 为原始大小", "100", 80, 150),
     // 高 DPI 开关（默认开启）。
     //
     // 开启：跟随显示器缩放（125%/150%/200% 下界面等比放大，字迹清晰不模糊）。
@@ -239,17 +242,21 @@ static CATALOG: [SettingDefinition; 56] = [
     //       更多行。这是给"高分屏但嫌字太大"的用户留的退路，也是排查
     //       "某些显卡驱动下 DPI 缩放异常"的开关。
     d!("ui.hidpi", G_STORE, Some(UI_UI), 3, "高 DPI 支持", "跟随系统缩放；关闭则强制 100%（界面变小、显示更多内容）", SettingKind::Bool, "true", Immediate),
-    // 折叠状态的两个默认值（2026-11-24 修正）：
+    // 折叠状态的默认值（2026-11-25 定稿）：
     //
-    //   group_expanded = true  → 默认**展开**，一进来就看到有哪些文件
-    //   group_preview_count = 0 → 「折叠」就真的把行藏掉，不留预览
+    //   group_expanded     = false → 列表默认**收起**，一眼看到所有分组
+    //   group_preview_count = 6    → 收起时**预览前 6 行**，下面接「显示更多」
     //
-    // 以前是 false + 6：默认收起，但收起时仍会预览前 6 行。绝大多数组只有
-    // 1–2 行，于是"收起"和"展开"长得一模一样，只有组头小字在 展开/折叠
-    // 之间翻，用户反馈就是"这些栏点了不能收起、也不能展开"。
-    d!("ui.group_expanded", G_STORE, None, 0, "默认展开分组", "列表分组是否默认展开", SettingKind::Bool, "true", Immediate),
-    // 0 = 折叠即完全收起；1..20 = 折叠时仍预览几行
-    dr!("ui.group_preview_count", G_STORE, None, 0, "折叠预览条数", "折叠状态下显示几行（0 = 全部收起）", "0", 0, 20),
+    // 这套组合的意义：分组默认是收起的（列表紧凑、一屏能看到更多组），
+    // 但收起不等于什么都不显示 —— 每组露出前 6 行让你判断这组要不要展开，
+    // 剩下的行用卡片底部的「显示更多 N 项」一次性展开。
+    //
+    // 历史：v4 是 false + 6（但折叠不显示"显示更多"，多余的行凭空消失，
+    // 看起来像丢数据）；v5 改成 true + 0（默认全展开，列表太长）。现在
+    // 回到 v4 的默认值，并补上「显示更多」这个真正缺的东西。
+    d!("ui.group_expanded", G_STORE, None, 0, "默认展开分组", "列表分组是否默认展开", SettingKind::Bool, "false", Immediate),
+    // 0 = 折叠即完全收起（不预览）；1..20 = 折叠时预览几行，余下用「显示更多」
+    dr!("ui.group_preview_count", G_STORE, None, 0, "折叠预览条数", "折叠状态下预览几行，其余用「显示更多」展开", "6", 0, 20),
     dr!("ui.scrollbar_width", G_STORE, None, 0, "滚动条宽度", "像素", "8", 4, 16),
     d!("ui.animations", G_STORE, None, 0, "界面动效", "关闭可降低 CPU 占用", SettingKind::Bool, "true", Immediate),
     d!("ui.language", G_STORE, None, 0, "界面语言", "目前仅 zh-CN", SettingKind::Str, "zh-CN", Restart),

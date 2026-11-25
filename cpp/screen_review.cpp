@@ -14,6 +14,7 @@ static inline float kPanelX() { return layout::InspX; }  // 右栏=检查器位�
 static SkColor levelBar(const Theme& t, const std::string& lv) {
     if (lv == "high") return t.Coral;
     if (lv == "mid") return t.Amber;
+    if (lv == "ignored") return t.Line3;
     return t.Blue;
 }
 static SkColor levelBg(const Theme& t, const std::string& lv) {
@@ -24,30 +25,29 @@ static SkColor levelBg(const Theme& t, const std::string& lv) {
 static const char* levelLabel(const std::string& lv) {
     if (lv == "high") return "高危";
     if (lv == "mid") return "提醒";
+    if (lv == "ignored") return "已忽略";
     return "轻微";
+}
+/// 卡片左侧徽标用哪一档：`verdict='ignored'` 的卡片 level 会被后端归成 low，
+/// 只看 level 会显示成"轻微"，所以优先用 verdict。
+static inline const std::string& cardLevel(const ReviewCard& c) {
+    return (c.verdict == "ignored") ? c.verdict : c.level;
 }
 
 void drawReview(App& a) {
     Renderer& r = a.r;
     const Theme& t = r.t();
 
-    // 搜索框过滤（顶栏「在待复核中检索」）：路径或标题包含关键词才显示
-    auto lower = [](std::string s) {
-        for (auto& ch : s) ch = (char)tolower((unsigned char)ch);
-        return s;
-    };
+    // 卡片列表直接用后端返回的结果。
+    //
+    // 【历史问题】这里以前自己再过滤一遍 `a.board.cards`（按搜索关键词匹配
+    // 路径/标题）。但 cards 最多只有 `rule.max_cards`（默认 20）张 ——
+    // 库里 25,121 条待复核时，搜索只是在这 20 张里找，命中率不到千分之一。
+    // 现在关键词和 chips 级别都由 `pt_get_review_board_ex` 在 SQL 里过滤，
+    // 前端只负责画。
     std::vector<const ReviewCard*> shown;
-    for (auto& c : a.board.cards) {
-        if (a.st.searchText.empty()) {
-            shown.push_back(&c);
-            continue;
-        }
-        const std::string q = lower(a.st.searchText);
-        if (lower(c.path).find(q) != std::string::npos ||
-            lower(c.title).find(q) != std::string::npos) {
-            shown.push_back(&c);
-        }
-    }
+    shown.reserve(a.board.cards.size());
+    for (auto& c : a.board.cards) shown.push_back(&c);
 
     // ── 告警头（y=58, h=38）
     r.fill(layout::MainX, 58, layout::MainW, layout::AheadH, t.Bg);
@@ -81,26 +81,52 @@ void drawReview(App& a) {
         x += lw + 16;
     }
 
+    // chips 是**真筛选**（之前 hit 是 Act::None，点了完全没反应）。
+    //
+    // 语义与后端 `level` 参数对齐：
+    //   全部（默认，= 高危+提醒） / 高危 / 提醒 / 已忽略
+    // 点击已选中的 chip 再点一次 = 取消筛选回到"全部"，省一个"全部"按钮。
     struct Chip {
         const char* label;
         int count;
-        SkColor bg, fg;
-        bool on;
+        int level;   // -1 / 0 / 1 / 2
     } chips[3] = {
-        {"高危", a.board.high, t.CoralBg, t.CoralText, true},
-        {"提醒", a.board.mid, t.AmberBg, t.AmberText, false},
-        {"已忽略", a.board.ignored, t.Card3, t.Muted, false},
+        {"高危", a.board.high, 0},
+        {"提醒", a.board.mid, 1},
+        {"已忽略", a.board.ignored, 2},
     };
     for (int i = 0; i < 3; i++) {
+        const bool on = (a.st.reviewFilter == chips[i].level);
         char buf[32];
         snprintf(buf, sizeof buf, "%s %d", chips[i].label, chips[i].count);
-        float cw = r.textWidth(buf, 10.5f, FW::Medium) + 18;
-        r.fill(x, 68, cw, 20, chips[i].on ? chips[i].bg : t.Card3, 4);
-        r.text(buf, x + cw * 0.5f, 81, 10.5f, chips[i].on ? chips[i].fg : t.Muted, FW::Medium,
+        float cw2 = r.textWidth(buf, 10.5f, FW::Medium) + 18;
+        SkColor bg = t.Card3, fg = t.Muted;
+        if (on) {
+            bg = (i == 0) ? t.CoralBg : (i == 1 ? t.AmberBg : t.Card2);
+            fg = (i == 0) ? t.CoralText : (i == 1 ? t.AmberText : t.Ink2);
+        }
+        const bool hov = (a.st.mouseX >= x && a.st.mouseX < x + cw2 && a.st.mouseY >= 68 &&
+                          a.st.mouseY < 88);
+        if (hov && !on) bg = t.Hover;
+        r.fill(x, 68, cw2, 20, bg, 4);
+        r.text(buf, x + cw2 * 0.5f, 81, 10.5f, on ? fg : (hov ? t.Ink3 : t.Muted), FW::Medium,
                Align::Center);
-        a.hit(i == 0 ? "rev-chip-high" : (i == 1 ? "rev-chip-mid" : "rev-chip-ignored"), x, 68, cw,
-              20, Act::None);
-        x += cw + 6;
+        a.hit(i == 0 ? "rev-chip-high" : (i == 1 ? "rev-chip-mid" : "rev-chip-ignored"), x, 68, cw2,
+              20, Act::ReviewChip, chips[i].level);
+        x += cw2 + 6;
+    }
+    // 「已暂缓 N 项 ↺」：有暂缓时才出现，点一下全部恢复。
+    // 这是「稍后处理」按钮的配套出口 —— 否则暂缓的卡片就再也找不回来了。
+    if (!a.st.revDeferred.empty()) {
+        char dbuf[48];
+        snprintf(dbuf, sizeof dbuf, "已暂缓 %d ↺", (int)a.st.revDeferred.size());
+        float dw = r.textWidth(dbuf, 10.5f, FW::Medium) + 18;
+        const bool hov = (a.st.mouseX >= x && a.st.mouseX < x + dw && a.st.mouseY >= 68 &&
+                          a.st.mouseY < 88);
+        r.fill(x, 68, dw, 20, hov ? t.Hover : t.Card3, 4);
+        r.text(dbuf, x + dw * 0.5f, 81, 10.5f, hov ? t.Ink2 : t.Ink3, FW::Medium, Align::Center);
+        a.hit("rev-undefer", x, 68, dw, 20, Act::ReviewUndefer);
+        x += dw + 6;
     }
 
     r.text("复核完成后自动归档至时间轴", kPanelX() - 18, 80, 10.5f, t.Faint, FW::Regular,
@@ -136,20 +162,33 @@ void drawReview(App& a) {
         }
         const ReviewCard& c = *shown[i];
         bool sel = (a.st.selReviewId == c.id);
+        const std::string& lv = cardLevel(c);
 
-        r.fill(cx, cy, cw, layout::RevCardH, levelBg(t, c.level), 12);
+        r.fill(cx, cy, cw, layout::RevCardH, levelBg(t, lv), 12);
         r.stroke(cx, cy, cw, layout::RevCardH,
-                 sel ? t.Lime : (c.level == "high" ? t.CoralBg : t.Line), 12, 1);
+                 sel ? t.Lime : (lv == "high" ? t.CoralBg : t.Line), 12, 1);
         // 左侧条
-        r.fill(cx, cy + 6, 3, layout::RevCardH - 12, levelBar(t, c.level), 2);
+        r.fill(cx, cy + 6, 3, layout::RevCardH - 12, levelBar(t, lv), 2);
+
+        // 卡片本体可点击 → 选中。
+        //
+        // 【必须最先登记】`onClick` 按命中区**逆序**匹配、命中一个就 return，
+        // 也就是"后登记的在上层"。卡片本体覆盖整张卡，如果放在按钮后面登记，
+        // 就会把「确认正确 / 加入白名单 / 打开位置 / 稍后处理」全部吃掉 ——
+        // 实测点「稍后处理」只会选中卡片，按钮毫无反应。所以本体的 hit 放在
+        // 这里（画完背景立刻登记），按钮在它之后登记、优先级更高。
+        a.hit("rev-card", cx, cy, cw, layout::RevCardH, Act::RevSelect, 0, c.id);
 
         // 第一行：级别徽标 + 标题 + 时间
         float lx = cx + 14;
         {
-            float bw = r.textWidth(levelLabel(c.level), 10, FW::Medium) + 16;
-            r.fill(lx, cy + 10, bw, 18, levelBar(t, c.level), 4);
-            r.text(levelLabel(c.level), lx + bw * 0.5f, cy + 23, 10,
-                   c.level == "high" ? t.OnCoral : (c.level == "mid" ? t.OnAmber : t.OnBlue),
+            float bw = r.textWidth(levelLabel(lv), 10, FW::Medium) + 16;
+            r.fill(lx, cy + 10, bw, 18, levelBar(t, lv), 4);
+            r.text(levelLabel(lv), lx + bw * 0.5f, cy + 23, 10,
+                   lv == "high"   ? t.OnCoral
+                   : lv == "mid"  ? t.OnAmber
+                   : lv == "ignored" ? t.Muted
+                                    : t.OnBlue,
                    FW::Medium, Align::Center);
             lx += bw + 10;
         }
@@ -200,45 +239,61 @@ void drawReview(App& a) {
             bx += pw2 + 7;
         }
         {
+            // 「稍后处理」：以前 act 是 Act::None（死按钮）。现在真的把这张卡
+            // 暂缓到本次运行结束，点 chips 后面的「已暂缓 N ↺」可一键恢复。
             struct SB {
                 const char* label;
                 const char* id;
                 Act act;
             } sbs[3] = {{"加入白名单", "rev-card-white", Act::Whitelist},
                         {"打开位置", "rev-card-locate", Act::Locate},
-                        {"稍后处理", "rev-card-later", Act::None}};
+                        {"稍后处理", "rev-card-later", Act::ReviewDefer}};
             for (int k = 0; k < 3; k++) {
                 float bw = r.textWidth(sbs[k].label, 10.5f, FW::Regular) + 34;
                 if (k < 2) {
                     r.fill(bx, by, bw, 24, t.Card, 5);
                     r.stroke(bx, by, bw, 24, t.Line, 5, 1);
+                } else {
+                    // 第三个也做成可见按钮（原来是"纯文字"，看着就不像能点）
+                    const bool hov = (a.st.mouseX >= bx && a.st.mouseX < bx + bw &&
+                                      a.st.mouseY >= by && a.st.mouseY < by + 24);
+                    r.fill(bx, by, bw, 24, hov ? t.Hover : t.Card3, 5);
+                    r.stroke(bx, by, bw, 24, hov ? t.Line3 : t.Line2, 5, 1);
                 }
-                // 前两个带小图标（+ 和 外链），第三个纯文字
+                // 前两个带小图标（+ 和 外链），第三个是"时钟"三点
                 if (k == 0) {
                     r.line(bx + 11, by + 12, bx + 15, by + 12, t.Ink3, 1.2f);
                     r.line(bx + 13, by + 10, bx + 13, by + 14, t.Ink3, 1.2f);
                 } else if (k == 1) {
                     r.stroke(bx + 10, by + 9, 6, 6, t.Ink3, 1.6f, 1.0f);
                     r.line(bx + 16, by + 9, bx + 18, by + 7, t.Ink3, 1.1f);
+                } else {
+                    r.ring(bx + 13, by + 12, 4, t.Muted, 1.2f);
+                    r.line(bx + 13, by + 12, bx + 13, by + 9.5f, t.Muted, 1.2f);
+                    r.line(bx + 13, by + 12, bx + 15, by + 13.5f, t.Muted, 1.2f);
                 }
                 SkColor tc = k < 2 ? t.Ink3 : t.Muted;
-                r.text(sbs[k].label, bx + (k < 2 ? 26 : 12), by + 16.5f, 10.5f, tc, FW::Regular);
+                r.text(sbs[k].label, bx + (k < 2 ? 26 : 22), by + 16.5f, 10.5f, tc, FW::Regular);
                 a.hit(sbs[k].id, bx, by, bw, 24, sbs[k].act, 0,
                       k == 1 ? c.path : c.id);
                 bx += bw + 7;
             }
         }
 
-        // 卡片本体可点击 → 选中（以前是 Act::None，点了没有任何反馈）
-        a.hit("rev-card", cx, cy, cw, layout::RevCardH, Act::RevSelect, 0, c.id);
+        // 卡片本体命中区已在画完背景后登记（见上），这里不再重复登记
+
         cy += cardStride;
     }
     r.restoreClip();   // 结束卡片可视区裁剪
 
-    // 空态：没有需要复核的变更时给明确说明，别留一片空白
+    // 空态：没有需要复核的变更时给明确说明，别留一片空白。
+    //
+    // 过滤条件下（关键词 / chips）cards 本来就可能是空的，但库里未必没有
+    // 待复核项 —— 用后端返回的全量计数区分"真没有"和"筛掉了"。
     if (shown.empty()) {
         const float ex = cx + cw * 0.5f;
-        const bool noMatch = !a.board.cards.empty();
+        const bool filterActive = !a.st.searchText.empty() || a.st.reviewFilter >= 0;
+        const bool noMatch = filterActive && (a.board.high + a.board.mid + a.board.ignored) > 0;
         r.circle(ex, 168, 21, t.Card3);
         if (!noMatch) {
             // 勾图标
@@ -254,10 +309,17 @@ void drawReview(App& a) {
         r.text(noMatch ? "没有匹配的条目" : "没有待复核项", ex, 214, 14, t.Ink2, FW::Medium,
                Align::Center);
         if (noMatch) {
-            std::string m = "没有路径或标题包含「" + a.st.searchText + "」的待复核项。";
-            r.text(m.c_str(), ex, 236, 11.5f, t.Muted, FW::Regular, Align::Center);
-            r.text("清空搜索框（×）可恢复全部条目。", ex, 256, 11.5f, t.Faint, FW::Regular,
-                   Align::Center);
+            if (!a.st.searchText.empty()) {
+                std::string m = "没有路径包含「" + a.st.searchText + "」的待复核项。";
+                r.text(m.c_str(), ex, 236, 11.5f, t.Muted, FW::Regular, Align::Center);
+                r.text("搜索作用于全库（不是只搜当前这一页）。", ex, 256, 11.5f, t.Faint,
+                       FW::Regular, Align::Center);
+            } else {
+                r.text("当前筛选（高危 / 提醒 / 已忽略）下没有条目。", ex, 236, 11.5f, t.Muted,
+                       FW::Regular, Align::Center);
+                r.text("再点一次该 chip 可取消筛选。", ex, 256, 11.5f, t.Faint, FW::Regular,
+                       Align::Center);
+            }
         } else {
             const char* h1 = a.summary.baseline > 0
                                  ? "本轮变更都在白名单内，或未触及高危/提醒规则。"
@@ -315,7 +377,17 @@ void drawReview(App& a) {
         r.textEllipsis(a.board.folded[i].text.c_str(), cx + 24, ry + 14, aw - 120, 10.5f, t.Faint,
                        FW::Regular);
     }
-    a.hit("rev-folded-expand", cx, fy, aw, 82, Act::None);
+    // 整卡可点 → 打开归档列表。
+    //
+    // 【历史问题】这一整块以前挂的是 `Act::None`（死区）：卡片看起来是个
+    // 可点击的容器，点下去毫无反应，只有右上角 100×26 的「查看全部」是真的。
+    // 现在两处都指向 Act::ArchiveOpen，并加了 hover 反色提示"能点"。
+    {
+        const bool hov = (a.st.mouseX >= cx && a.st.mouseX < cx + aw && a.st.mouseY >= fy &&
+                          a.st.mouseY < fy + 82);
+        if (hov) r.fill(cx, fy, aw, 82, t.dark ? 0x0AFFFFFF : 0x06000000, 12);
+        a.hit("rev-folded-expand", cx, fy, aw, 82, Act::ArchiveOpen);
+    }
 
     // ── 右侧汇总面板（x=750, w=318）
     r.fill(kPanelX(), 58, layout::PanelW, layout::StatusY - 58, t.Side);
@@ -397,8 +469,16 @@ void drawReview(App& a) {
         py += 16;
     }
 
-    // 为什么是这 4 条：编号方块 + 文案（基准是 1/2/3 小方格）
-    r.text("为 什 么 是 这 4 条", px, py, 10, t.Faint, FW::Bold, Align::Left, 0.14f * 10);
+    // 为什么是这 N 条：编号方块 + 文案（基准是 1/2/3 小方格）
+    //
+    // 标题里的数量必须跟着真实配额走：以前写死"这 4 条"，而 `rule.max_cards`
+    // 默认 20、也允许改成 50，标题就永远在说谎。
+    {
+        const int shownN = (int)shown.size();
+        char head[48];
+        snprintf(head, sizeof head, "为 什 么 是 这 %d 条", shownN);
+        r.text(head, px, py, 10, t.Faint, FW::Bold, Align::Left, 0.14f * 10);
+    }
     py += 18;
     for (size_t i = 0; i < a.board.rules.size(); i++) {
         char num[8];
