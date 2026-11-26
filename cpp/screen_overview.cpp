@@ -666,7 +666,13 @@ void drawTopbar(App& a) {
     }
     a.hit("btn-scan-expand", rx, 15, 28, 28, Act::MenuExpand);
 
-    // 扫描：文字按钮 ↔ 扫描球
+    // 扫描按钮：空闲 = 绿色「立即扫描」；扫描中 = 环形进度 + 点击取消
+    //
+    // 【行为变更】以前点「立即扫描」会立刻把界面切到全屏扫描页（用户反馈
+    // "不是一点击就弹大窗口"）。现在只在原地把按钮换成环形进度：
+    //   · 空闲 → 点一下 = 开始扫描（不跳页），按钮就地变成圆圈并跑进度环
+    //   · 扫描中 → 再点一下 = 取消本轮（悬停时环变红并显示 ✕，提示可取消）
+    //   · 想看扫描详情 → 点右边的「展开」按钮（唯一入口）
     if (a.st.scanState == ScanState::Idle || a.st.scanState == ScanState::Cancelled) {
         rx -= 10;
         float bw = r.textWidth("立即扫描", 13.5f, FW::Medium) + 26;
@@ -678,16 +684,28 @@ void drawTopbar(App& a) {
     } else {
         rx -= 10;
         rx -= 38;
+        const bool hov = (a.st.mouseX >= rx && a.st.mouseX < rx + 38 && a.st.mouseY >= 10 &&
+                          a.st.mouseY < 48);
+        // 悬停 = 可取消：底色/环色转珊瑚红，中间换成 ✕
+        const SkColor ringBase = hov ? t.CoralBg : t.Line3;
+        const SkColor arcC = hov ? t.Coral
+                            : (a.st.scanState == ScanState::Paused) ? t.Amber
+                                                                   : t.Lime;
         r.fill(rx, 10, 38, 38, t.Card, 19);
-        r.stroke(rx, 10, 38, 38, t.Line3, 19, 1);
+        r.stroke(rx, 10, 38, 38, ringBase, 19, 1);
         r.ring(rx + 19, 29, 15, t.Line3, 2.6f);
-        SkColor arcC = (a.st.scanState == ScanState::Paused) ? t.Amber : t.Lime;
         r.arc(rx + 19, 29, 15, 2.6f, (float)a.st.scanPct / 100.0f, arcC);
-        char pct[8];
-        snprintf(pct, sizeof pct, "%d", a.st.scanPct);
-        const char* inner = (a.st.scanState == ScanState::Paused) ? "暂停" : pct;
-        r.text(inner, rx + 19, 32.5f, 9.5f, t.Ink, FW::Medium, Align::Center);
-        a.hit("btn-scan-ball", rx, 10, 38, 38, Act::BallMenu);
+        if (hov) {
+            // ✕ —— 明确告诉用户"点这里是取消"
+            r.line(rx + 14, 24, rx + 24, 34, t.Coral, 1.8f);
+            r.line(rx + 24, 24, rx + 14, 34, t.Coral, 1.8f);
+        } else {
+            char pct[8];
+            snprintf(pct, sizeof pct, "%d", a.st.scanPct);
+            const char* inner = (a.st.scanState == ScanState::Paused) ? "暂停" : pct;
+            r.text(inner, rx + 19, 32.5f, 9.5f, t.Ink, FW::Medium, Align::Center);
+        }
+        a.hit("btn-scan-cancel", rx, 10, 38, 38, Act::CancelScan);
     }
 
     // 导出（图标 + 文字）：图标 13px、间隙 7、左右内边距 15 —— 三者相加即按钮宽，
@@ -730,23 +748,8 @@ void drawTopbar(App& a) {
         drawSearchBox(a, rx, 15, sw, 32, "top", "路径、文件名或关键词…");
     }
 
-    // ── 球菜单（浮层）
-    if (a.st.ballMenuOpen) {
-        float mx = rx + sw - 218 - 20, my = 50, mw = 218, mh = 108;
-        r.fill(mx, my, mw, mh, t.Card, 9);
-        r.stroke(mx, my, mw, mh, t.Line3, 9, 1);
-        const char* items[] = {"暂停扫描", "取消本轮", "展开详情"};
-        Act acts[] = {Act::MenuPause, Act::MenuCancel, Act::MenuExpand};
-        for (int i = 0; i < 3; i++) {
-            float iy = my + 8 + i * 32;
-            bool hover = (a.st.mouseX >= mx && a.st.mouseX < mx + mw && a.st.mouseY >= iy &&
-                          a.st.mouseY < iy + 30);
-            if (hover) r.fill(mx + 4, iy, mw - 8, 30, t.Hover, 6);
-            r.text(items[i], mx + 14, iy + 20, 12.5f, hover ? t.Ink : t.Ink2, FW::Regular);
-            a.hit(i == 0 ? "btn-menu-pause" : (i == 1 ? "btn-menu-cancel" : "btn-menu-expand"), mx,
-                  iy, mw, 30, acts[i]);
-        }
-    }
+    // 球菜单已移除：点环形进度直接取消扫描（见上面 Act::CancelScan），
+    // 暂停/详情走「展开」进扫描页。以前这里的三项浮层菜单因此没有入口了。
 }
 
 // ════════════════════════════════════════════════
@@ -1088,14 +1091,47 @@ static void drawStatusBar(App& a) {
     r.circle(layout::InspX - 16 - hw4 - 10, layout::StatusY + 15, 2.5f, t.Lime2);
 }
 
+// ── 一个分组块占的高度（**必须与 drawList 的绘制顺序严格一致**）
+//
+// 存在的理由：列表内容总高以前是"画完一遍之后用结束时的 y 反推"，
+// 而绘制循环里有 `if (y > StatusY) break;` 这种视口裁剪 —— 一旦滚动，
+// 视口外的分组根本没被遍历，反推出来的内容总高就只有"一屏多一点点"。
+// 后果（2026-11-25 用户报"滑动条和实际位置不匹配"）：
+//   · 滑块长度按虚高的比例算 → 被夹到 96px，看着永远那么长
+//   · maxScroll 只有几十像素，滚两下就"到底"，再滚一帧内容高又变大，
+//     滑块突然跳位 —— 位置和内容完全对不上
+// 现在改成 O(分组数) 直接算，与滚动位置/视口无关。
+static float groupBlockH(const App& a, const ChangeGroup& g) {
+    const float gh = 31.0f;
+    const float rowH = g.alert ? 30.0f : 36.0f;
+    const int previewN =
+        g.collapsed ? std::min((int)g.rows.size(), std::max(0, a.st.uiGroupPreview)) : 0;
+    const int shownRows = g.collapsed ? previewN : (int)g.rows.size();
+    // 「显示更多」只在**用户主动要预览**（preview > 0 且没预览全）时出现。
+    // preview = 0（默认）时收起就是**只有一行组头**，连「显示更多」都不加，
+    // 展开入口是组头本身（◯ 箭头 / 「展开」文字 / 整行都可点）。
+    const bool needMore = g.collapsed && previewN > 0 && shownRows < (int)g.rows.size();
+    if (g.collapsed && previewN == 0) return gh + 9.0f;
+    return gh + (float)shownRows * rowH + (needMore ? 30.0f : 0.0f) + 5.0f + 9.0f;
+}
+
+// 滚动条预留的宽度（内容溢出时从卡片右侧让出来）
+//
+// 【为什么要"让位"而不是叠在内容上】用户反馈滚动条位置不对。改成贴卡片右缘后
+// 它又会压住行里的「定位」按钮（行内容右边界 = cardR-10）。正确做法和原生滚动
+// 条一样：出现滚动条时把内容宽度减掉一条 gutter，滑块就落在 gutter 里。
+constexpr float kScrollGutter = 12.0f;
+
 // ── 右侧滚动条（只在内容超出时出现；整条轨道可点可拖）
 static void drawListScrollbar(App& a) {
     if (a.st.listContentH <= layout::ListH + 0.5f) return;
     Renderer& r = a.r;
     const Theme& t = r.t();
 
-    // 放在列表卡片外侧、检查器左侧的 16px 间隙里，避免压住"定位"按钮
-    const float trackX = layout::InspX - 10.0f;
+    // 卡片右缘 = MainX+16 .. InspX-16-kScrollGutter（内容宽度已经让出 gutter），
+    // 滑块画在这段 gutter 的**卡片内侧**：既不悬在卡片外，也不压住行内按钮。
+    const float cardRight = layout::MainX + 16.0f + (layout::MainW - 32.0f - kScrollGutter);
+    const float trackX = cardRight - 4.0f;
     const float trackY = layout::ListY + 4;
     const float trackH = layout::ListH - 8;
     const float maxScroll = a.st.listContentH - layout::ListH;
@@ -1105,10 +1141,13 @@ static void drawListScrollbar(App& a) {
                 a.st.mouseY < trackY + trackH);
     a.st.scrollbarHot = hot;
 
-    // 不画整条轨道（会显得"铺满"），只留一个短滑块；hover 时加宽。
+    // 不画整条轨道（会显得"铺满"），只留一个滑块；hover 时加宽。
     // 宽度来自 ui.scrollbar_width（4–16px），此前是写死的 12/9。
+    //
+    // 滑块长度 = 可视高度 / 内容高度 × 轨道长，最小 24px（太短没法拖），
+    // **不设上限**：内容只超一屏时它就该几乎占满轨道，那样才叫"位置正确"。
     float thumbH = trackH * layout::ListH / a.st.listContentH;
-    thumbH = std::clamp(thumbH, 48.0f, 96.0f);
+    thumbH = std::clamp(thumbH, 24.0f, trackH);
     float ratio = maxScroll > 0 ? a.st.listScroll / maxScroll : 0;
     ratio = std::clamp(ratio, 0.0f, 1.0f);
     float thumbY = trackY + ratio * (trackH - thumbH);
@@ -1125,7 +1164,10 @@ static void drawTimelineView(App& a) {
     const Theme& t = r.t();
 
     const float padX = layout::MainX + 16;
-    const float w = layout::MainW - 32;
+    // 与分组视图一致：上一帧算出内容溢出时留出 gutter（时间轴一行行铺开，
+    // 内容高在第一帧就能确定，这里的单帧延迟肉眼不可见）
+    const bool needBar = a.st.listContentH > layout::ListH + 0.5f;
+    const float w = layout::MainW - 32 - (needBar ? kScrollGutter : 0.0f);
 
     r.fill(layout::MainX, layout::ListY, layout::MainW, layout::ListH, t.Card);
 
@@ -1234,7 +1276,25 @@ static void drawList(App& a) {
 
     float y = layout::ListY - a.st.listScroll;
     const float padX = layout::MainX + 16;
-    const float w = layout::MainW - 32;
+
+    // ── 先算内容总高（与滚动位置、视口裁剪无关），再据此夹住滚动量
+    //
+    // 顺序很重要：以前是"先画完再反推"，而绘制循环会 `break` 掉视口外的分组，
+    // 于是内容总高永远只有一屏多，滑块长度/位置全都不对。现在这里先按分组
+    // 累加真实高度，远超出的滚动量立刻夹回去。
+    bool needBar = false;
+    {
+        float totalH = 0.0f;
+        for (const auto& g : a.groups) totalH += groupBlockH(a, g);
+        a.st.listContentH = totalH;
+        const float maxScroll = std::max(0.0f, totalH - layout::ListH);
+        if (a.st.listScroll > maxScroll) a.st.listScroll = maxScroll;
+        if (a.st.listScroll < 0.0f) a.st.listScroll = 0.0f;
+        y = layout::ListY - a.st.listScroll;
+        needBar = totalH > layout::ListH + 0.5f;
+    }
+    // 有滚动条时给滑块让出一条 gutter，避免压住行内「定位」按钮
+    const float w = layout::MainW - 32 - (needBar ? kScrollGutter : 0.0f);
 
     // 列表区底色：设计稿 #F9FAFA（不是纯白），与工具条的浅灰过渡更柔和
     r.fill(layout::MainX, layout::ListY, layout::MainW, layout::ListH, t.ListBg);
@@ -1246,15 +1306,15 @@ static void drawList(App& a) {
         if (y > layout::StatusY) break;
         const float gh = 31;
         const float rowH0 = g.alert ? 30.0f : 36.0f;
-        // `ui.group_preview_count`：折叠时预览前 N 行（此前折叠是完全不显示行）。
-        // 0 或超大值都不用担心：clamp 到 [0, rows.size()]。
+        // `ui.group_preview_count`：折叠时预览前 N 行。
+        // **默认 0**：收起时只有一行组头，一行文件都不显示，也不加「显示更多」
+        // —— 展开入口是组头本身（圆圈箭头 / 「展开」文字 / 整行都可点）。
+        // 用户若把预览条数调成 1..20，则露出前 N 行 + 「显示更多」补齐。
         const int previewN =
             g.collapsed ? std::min((int)g.rows.size(), std::max(0, a.st.uiGroupPreview)) : 0;
         const int shownRows = g.collapsed ? previewN : (int)g.rows.size();
-        // 折叠且还有未显示的行 → 卡片底部追加一行「显示更多 N 项」。
-        // 以前这些行是凭空消失的：用户点「折叠」后只能看到前 6 行，
-        // 剩下的行没有任何入口，看起来像数据丢了。
-        const bool needMore = g.collapsed && shownRows < (int)g.rows.size();
+        // 只有"用户主动要预览"（preview > 0 且确实被截断）才加「显示更多」
+        const bool needMore = g.collapsed && previewN > 0 && shownRows < (int)g.rows.size();
         const float moreH = needMore ? 30.0f : 0.0f;
         const float bodyH = (float)shownRows * rowH0;
         const float cardH = gh + bodyH + moreH + (g.collapsed ? 0.0f : 5.0f);
@@ -1391,7 +1451,7 @@ static void drawList(App& a) {
         }
         y += gh;
 
-        if (g.collapsed && previewN == 0 && !needMore) {
+        if (g.collapsed && previewN == 0) {
             y += 9;
             continue;
         }
@@ -1571,8 +1631,8 @@ static void drawList(App& a) {
     }
     r.restoreClip();
 
-    // 内容总高（供滚轮/滚动条 clamp）—— y 是从 ListY-scroll 起累加的
-    a.st.listContentH = std::max(0.0f, y + a.st.listScroll - layout::ListY);
+    // 内容总高已在上面按分组算好（不再从绘制结束的 y 反推 —— 那里会被
+    // 视口裁剪的 break 影响，导致滑块位置/长度与实际内容不符）
     drawListScrollbar(a);
     drawStatusBar(a);
 }

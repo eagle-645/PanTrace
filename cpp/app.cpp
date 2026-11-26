@@ -691,6 +691,10 @@ void App::loadDemo() {
             "100");
         mkI("ui.hidpi", "高 DPI 支持",
             "跟随系统缩放；关闭则强制 100%（界面变小、显示更多内容）。", "bool", "true");
+        mkI("ui.group_expanded", "分组默认展开",
+            "关闭则列表按分组收起（推荐，一屏能看到更多组）", "bool", "false");
+        mkI("ui.group_preview_count", "折叠预览条数",
+            "折叠时每组先露几行（0 = 完全收起，只剩「显示更多」）", "int", "6");
 
         mkG("通知");
         mkI("notify.desktop", "桌面通知", "高危变更弹系统通知。", "bool", "true");
@@ -938,7 +942,53 @@ void App::draw() {
     }
 
     if (trace) diag::stage("draw:end");
+    drawCount++;
     frameNo++;
+}
+
+// 分段耗时统计（`--profile-draw` 用）：把一帧拆成 侧栏/顶栏/主区/检查器
+// 四段各画一次，看 30 ms 到底花在哪。只读诊断，不影响正常渲染路径。
+void App::profileDraw(std::string& out) {
+    out.clear();
+    char line[160];
+    // 用 QPC 而不是 GetTickCount64：后者分辨率只有 ~15.6 ms，
+    // 一帧 31 ms 会被四舍五入成 0/15/31，根本看不出真实耗时。
+    auto nowUs = []() -> double {
+        LARGE_INTEGER f{}, c{};
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&c);
+        return (double)c.QuadPart * 1e6 / (double)f.QuadPart;
+    };
+    auto section = [&](const char* name, void (*fn)(App&)) {
+        // 每段测 3 次取最好成绩，避开首次栅格化/换页噪声
+        double best = 1e18;
+        int hitsN = 0;
+        for (int i = 0; i < 3; i++) {
+            const double t0 = nowUs();
+            r.beginFrame();
+            hits.clear();
+            fn(*this);
+            const double t1 = nowUs();
+            if (t1 - t0 < best) best = t1 - t0;
+            hitsN = (int)hits.size();
+        }
+        snprintf(line, sizeof line, "%-12s %7.2f ms  (hits=%d)\n", name, best / 1000.0, hitsN);
+        out += line;
+    };
+    section("sidebar", &drawSidebar);
+    section("topbar", &drawTopbar);
+    section("list", &drawList);
+    section("inspector", &drawInspector);
+    // 整帧：同样取 3 次最好
+    double bestFull = 1e18;
+    for (int i = 0; i < 3; i++) {
+        const double a0 = nowUs();
+        draw();
+        const double a1 = nowUs();
+        if (a1 - a0 < bestFull) bestFull = a1 - a0;
+    }
+    snprintf(line, sizeof line, "%-12s %7.2f ms  (整帧)\n", "full", bestFull / 1000.0);
+    out += line;
 }
 
 void App::hit(const char* id, float x, float y, float w, float h, Act a, int64_t arg,
@@ -1080,7 +1130,35 @@ void App::loadPaneWidths() {
 }
 
 void App::onMouseMove(float x, float y) {
-    bool needRepaint = (x != st.mouseX || y != st.mouseY);
+    const bool moved = (x != st.mouseX || y != st.mouseY);
+    bool needRepaint = false;
+
+    // ── 悬停目标签名：只有"悬停的东西变了"才重绘
+    //
+    // 鼠标在同一条分组的组头/行里划来划去时，签名不变 → 不重绘；
+    // 换到另一行、换到按钮、离开列表，签名就变 → 重绘一次。
+    // 这样既保住悬停高亮的正确性，又不会让每个 WM_MOUSEMOVE 都排队
+    // 触发一次 30 ms 的整窗重绘（那正是"点击延迟一秒"的真凶）。
+    if (moved) {
+        std::string sig;
+        // 命中的最上层元素（逆序 = 后画的在上层，与 onClick 一致）
+        for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+            if (!it->contains(x, y)) continue;
+            sig = it->id;
+            if (it->arg) {
+                char nb[24];
+                snprintf(nb, sizeof nb, "#%lld", (long long)it->arg);
+                sig += nb;
+            }
+            break;
+        }
+        // 分隔条悬停也要一个独立签名（它画在手型光标上）
+        if (sig.empty() && hitSplitter(x, y) != 0) sig = "splitter";
+        if (sig != st.hoverSig) {
+            st.hoverSig = sig;
+            needRepaint = true;
+        }
+    }
 
     // 搜索框拖选（2026-11-22）：按住左键在搜索框里移动 → 更新选区。
     //
@@ -1116,15 +1194,17 @@ void App::onMouseMove(float x, float y) {
     if (st.dragScroll == 1) {
         const float trackH = layout::ListH - 8;
         const float maxScroll = std::max(0.0f, st.listContentH - layout::ListH);
-        // 与 drawListScrollbar 的 thumb 尺寸保持一致，否则拖动灵敏度和视觉不符
+        // 与 drawListScrollbar 的 thumb 尺寸保持一致（最小 24、不设上限），
+        // 否则拖动灵敏度和视觉不符 —— 这也是"滑块位置和内容对不上"的一半原因
         float thumbH = 96.0f;
         if (st.listContentH > 1.0f) {
             thumbH = trackH * layout::ListH / st.listContentH;
         }
-        thumbH = std::clamp(thumbH, 48.0f, 96.0f);
+        thumbH = std::clamp(thumbH, 24.0f, trackH);
         const float travel = std::max(1.0f, trackH - thumbH);
         st.listScroll = std::clamp(st.dragScrollVal + (y - st.dragScrollY) * maxScroll / travel,
                                    0.0f, maxScroll);
+        st.mouseX = x;
         st.mouseY = y;
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
@@ -1152,7 +1232,18 @@ void App::onMouseMove(float x, float y) {
 
     st.mouseX = x;
     st.mouseY = y;
-    if (needRepaint) InvalidateRect(hwnd_, nullptr, FALSE);
+    if (needRepaint) {
+        hoverRepaintReqs++;
+        // 悬停重绘节流：最多 ~33 帧/秒（30 ms 一帧）。
+        // 悬停高亮本来就是装饰性反馈，33 Hz 已经完全够顺；
+        // 不节流的话鼠标扫过列表会积压几十帧 × 25 ms，把点击消息堵在后面。
+        const int64_t now = (int64_t)GetTickCount64();
+        if (now - lastHoverRepaintMs >= 30) {
+            lastHoverRepaintMs = now;
+            invalidateCount++;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
 }
 
 /// 把"点在搜索框里的 x 坐标"映射成 `searchText` 的字节位置（用于点哪停哪 + 拖选）。///
@@ -1468,10 +1559,6 @@ void App::onKey(int vk, bool ctrl) {
 
     if (vk == VK_ESCAPE) {
         bool dirty = false;
-        if (st.ballMenuOpen) {
-            st.ballMenuOpen = false;
-            dirty = true;
-        }
         if (st.verdictMenuOpen || st.rangeMenuOpen || st.volMenuOpen) {
             st.verdictMenuOpen = st.rangeMenuOpen = st.volMenuOpen = false;
             dirty = true;
@@ -1906,16 +1993,6 @@ void App::onClick(float x, float y) {
         }
     }
 
-    // 球菜单优先（浮层）
-    if (st.ballMenuOpen) {
-        // 点菜单外关闭
-        bool inside = (x >= 980 && x <= 980 + 218 && y >= 50 && y <= 50 + 120);
-        if (!inside) {
-            st.ballMenuOpen = false;
-            InvalidateRect(hwnd_, nullptr, FALSE);
-        }
-    }
-
     // 逆序匹配（后画的在上层）
     for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
         if (!it->contains(x, y)) continue;
@@ -1975,14 +2052,10 @@ void App::onClick(float x, float y) {
             case Act::StartScan: startScan(); break;
             case Act::PauseScan: pauseScan(); break;
             case Act::CancelScan: cancelScan(); break;
-            case Act::BallMenu:
-                st.ballMenuOpen = !st.ballMenuOpen;
-                break;
-            case Act::MenuPause: pauseScan(); st.ballMenuOpen = false; break;
-            case Act::MenuCancel: cancelScan(); st.ballMenuOpen = false; break;
             case Act::MenuExpand:
+                // 顶栏「展开」→ 全屏扫描页（这是进大窗口的唯一入口，
+                // 点「立即扫描」不再自动弹这个页面）
                 st.screen = Screen::Scan;
-                st.ballMenuOpen = false;
                 beginNavAnim();
                 refreshLogs();
                 break;
@@ -2029,12 +2102,31 @@ void App::onClick(float x, float y) {
                 st.listScroll = 0;
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 break;
-            case Act::ScrollList:
+            case Act::ScrollList: {
+                // 点轨道任意位置：先"跳"到那一段（滑块中心对齐点击点），
+                // 再进入拖动。以前点轨道只有拖动、没有跳转，滑块在底部时
+                // 点顶部完全没反应，用户只能滚轮一点点滚。
+                const float trackY = layout::ListY + 4;
+                const float trackH = layout::ListH - 8;
+                const float maxScroll = std::max(0.0f, st.listContentH - layout::ListH);
+                float thumbH = trackH;
+                if (st.listContentH > 1.0f) thumbH = trackH * layout::ListH / st.listContentH;
+                thumbH = std::clamp(thumbH, 24.0f, trackH);
+                const float travel = std::max(1.0f, trackH - thumbH);
+                const float thumbTop = trackY + (maxScroll > 0 ? st.listScroll / maxScroll : 0) *
+                                                    travel;
+                // 点在滑块上 = 纯拖动；点在滑块外 = 先把滑块挪过来
+                if (y < thumbTop || y > thumbTop + thumbH) {
+                    const float r = std::clamp((y - trackY - thumbH * 0.5f) / travel, 0.0f, 1.0f);
+                    st.listScroll = r * maxScroll;
+                }
                 st.dragScroll = 1;
                 st.dragScrollY = y;
                 st.dragScrollVal = st.listScroll;
                 SetCapture(hwnd_);
+                InvalidateRect(hwnd_, nullptr, FALSE);
                 break;
+            }
             case Act::SelectRow:
                 st.selFileId = it->arg;
                 refreshDetail(it->arg);
@@ -3138,12 +3230,12 @@ void App::startScan() {
     int32_t rc = pt_scan_start();
     if (rc == 0) {
         st.scanState = ScanState::Running;
-        st.ballMenuOpen = false;
         summary.pct = 0;
-        // 点击「立即扫描」直接进扫描页 —— 基准设计里第一步扫描就是全屏进度页。
-        // 之前必须先点顶栏的小圆球再点"展开"才看得到，等于扫描全程无反馈。
-        st.screen = Screen::Scan;
-        refreshLogs();
+        // 【不跳页】点「立即扫描」只在原地把按钮换成环形进度，**不打开**
+        // 全屏扫描页 —— 用户明确要求"不是一点击就弹大窗口"。
+        // 想看详情时点顶栏的「展开」按钮（Act::MenuExpand）再进扫描页。
+        if (st.screen == Screen::Scan) refreshLogs();   // 在扫描页里直接开扫时刷新日志
+        setToast("已开始扫描，右上角环形进度可随时点一下取消");
     } else {
         std::string err(512, '\0');
         int32_t n = pt_last_error(&err[0], (int32_t)err.size());
@@ -3161,7 +3253,11 @@ void App::pauseScan() {
 }
 
 void App::cancelScan() {
-    if (pt_scan_cancel() == 0) st.scanState = ScanState::Cancelled;
+    if (pt_scan_cancel() == 0) {
+        st.scanState = ScanState::Cancelled;
+        // 取消后停在当前页（以前 cancelScan 之后可能还留在扫描页）
+        setToast("已取消本轮扫描");
+    }
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -3594,6 +3690,14 @@ void App::setSetting(const std::string& key, const std::string& value, SettingIt
             else if (value == "light") applySkin(Skin::Light);
         }
         refreshSettings();
+        // 分组折叠相关的两项会改变列表的默认折叠 / 预览行数：改完立刻按新值
+        // 重建分组，否则用户改完设置切回概览页还是旧样子，以为没生效。
+        if (key == "ui.group_expanded" || key == "ui.group_preview_count") {
+            // 用户改的是"默认值"，把本次运行里手动切换过的记忆清掉，
+            // 否则旧的手动状态会盖住新默认值（表现为"改了没反应"）。
+            st.groupCollapseOverride.clear();
+            refreshChanges();
+        }
     } else {
         std::string err(512, '\0');
         int32_t n = pt_last_error(&err[0], (int32_t)err.size());
@@ -3650,6 +3754,7 @@ void App::tick() {
         refreshNav();
         refreshChanges();
         refreshBoard();
+        if (st.screen == Screen::Scan) refreshLogs();   // 扫描页的日志尾巴跟上
         pt_reclaim_now(); // T1 全套回收
         r.purgeCaches();
         changed = true;

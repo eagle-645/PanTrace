@@ -242,21 +242,29 @@ static CATALOG: [SettingDefinition; 56] = [
     //       更多行。这是给"高分屏但嫌字太大"的用户留的退路，也是排查
     //       "某些显卡驱动下 DPI 缩放异常"的开关。
     d!("ui.hidpi", G_STORE, Some(UI_UI), 3, "高 DPI 支持", "跟随系统缩放；关闭则强制 100%（界面变小、显示更多内容）", SettingKind::Bool, "true", Immediate),
-    // 折叠状态的默认值（2026-11-25 定稿）：
+    // 折叠状态的默认值（2026-11-26 最终定稿，**用户两次用截图确认过**）：
     //
-    //   group_expanded     = false → 列表默认**收起**，一眼看到所有分组
-    //   group_preview_count = 6    → 收起时**预览前 6 行**，下面接「显示更多」
+    //   group_expanded      = false → 列表默认**收起**
+    //   group_preview_count = 0     → 收起时**一个文件行都不显示**：
+    //                                 组头 + 一行「显示更多 N 项」；点开才显示文件
     //
-    // 这套组合的意义：分组默认是收起的（列表紧凑、一屏能看到更多组），
-    // 但收起不等于什么都不显示 —— 每组露出前 6 行让你判断这组要不要展开，
-    // 剩下的行用卡片底部的「显示更多 N 项」一次性展开。
+    // 用户给的两张对照图就是这个意思：
+    //   收起 = `▸ 展开` + 「显示更多 1 项」，没有 CRX_INSTALL 这类文件行
+    //   展开 = `▾ 折叠` + 该组文件行
     //
-    // 历史：v4 是 false + 6（但折叠不显示"显示更多"，多余的行凭空消失，
-    // 看起来像丢数据）；v5 改成 true + 0（默认全展开，列表太长）。现在
-    // 回到 v4 的默认值，并补上「显示更多」这个真正缺的东西。
-    d!("ui.group_expanded", G_STORE, None, 0, "默认展开分组", "列表分组是否默认展开", SettingKind::Bool, "false", Immediate),
-    // 0 = 折叠即完全收起（不预览）；1..20 = 折叠时预览几行，余下用「显示更多」
-    dr!("ui.group_preview_count", G_STORE, None, 0, "折叠预览条数", "折叠状态下预览几行，其余用「显示更多」展开", "6", 0, 20),
+    // 演变过程（记录在此，别再反复改）：
+    //   v4：false + 6 —— 折叠预览 6 行，多出来的行没有入口（像丢数据）
+    //   v5：true + 0  —— 默认全展开，列表太长
+    //   v6：false + 6 —— 补了「显示更多」，但"每组 1 个文件"时预览等于全显示，
+    //                    收起和展开视觉上没区别（用户反复反馈"为什么还是显示的"）
+    //   v7：false + 0 —— **就是这个**：收起只看组头，「显示更多」才展开
+    //
+    // 想临时看几行预览：设置 → 主题与界面 → 「折叠预览条数」调 1..20，立即生效。
+    d!("ui.group_expanded", G_STORE, Some(UI_UI), 4, "分组默认展开", "关闭则列表按分组收起（推荐，一屏能看到更多组）", SettingKind::Bool, "false", Immediate),
+    // 0 = 折叠即完全收起（**默认**：组头 + 「显示更多 N 项」，不显示文件行）
+    // 1..20 = 折叠时预览几行，余下用「显示更多」展开
+    dr!("ui.group_preview_count", G_STORE, Some(UI_UI), 5, "折叠预览条数",
+        "折叠时每组先露几行（0 = 完全收起，只剩「显示更多」）", "0", 0, 20),
     dr!("ui.scrollbar_width", G_STORE, None, 0, "滚动条宽度", "像素", "8", 4, 16),
     d!("ui.animations", G_STORE, None, 0, "界面动效", "关闭可降低 CPU 占用", SettingKind::Bool, "true", Immediate),
     d!("ui.language", G_STORE, None, 0, "界面语言", "目前仅 zh-CN", SettingKind::Str, "zh-CN", Restart),
@@ -538,20 +546,20 @@ mod tests {
     }
 
     #[test]
-    fn ui_groups_sum_to_28() {
+    fn ui_groups_sum_to_30() {
         let mut m: HashMap<&str, i32> = HashMap::new();
         for d in CATALOG.iter() {
             if let Some(u) = d.ui_group {
                 *m.entry(u).or_insert(0) += 1;
             }
         }
-        assert_eq!(m.values().sum::<i32>(), 28, "屏 03 只渲染 28 项");
+        assert_eq!(m.values().sum::<i32>(), 30, "屏 03 只渲染 30 项");
         assert_eq!(m[UI_SCAN], 7);
         assert_eq!(m[UI_WATCH], 3);
         assert_eq!(m[UI_RULE], 5);
         assert_eq!(m[UI_HASH], 4);
         assert_eq!(m[UI_STORE], 2);
-        assert_eq!(m[UI_UI], 3);
+        assert_eq!(m[UI_UI], 5);
         assert_eq!(m[UI_LOG], 4);
     }
 

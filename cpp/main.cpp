@@ -77,6 +77,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     std::string importSettingsPath; // --import-settings <path>：导入设置后退出
     std::string batchArg;           // --batch confirm|ignore：批量处理待复核后退出
     std::string dumpHitsPath;       // --dump-hits <file>：导出本帧所有命中区（验收可点性）
+    std::string dumpHitsAfterPath;  // --dump-hits-after <file>：点完之后再导一次（二级页面坐标）
+    std::string dumpLayoutPath;     // --dump-layout <file>：导出滚动/布局实测数字
+    std::string clickBenchPath;     // --click-bench <file>：记录每次点击的处理/绘制耗时
+    bool doSweep = false;           // --sweep x1,y1 x2,y2 N：模拟鼠标划过，统计重绘次数
+    bool profileDraw = false;       // --profile-draw：分段绘制耗时（侧栏/顶栏/列表/检查器）
+    int sweepN = 0;
+    std::pair<float, float> sweepFrom{0, 0}, sweepTo{0, 0};
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
@@ -179,6 +186,32 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                 exportSettingsPath = narrow(argv[++i]);
             } else if (a == L"--import-settings" && i + 1 < argc) {
                 importSettingsPath = narrow(argv[++i]);
+            } else if (a == L"--dump-layout" && i + 1 < argc) {
+                // --dump-layout <file>：把 ListY/ListH/滚动量/滑块几何写出来
+                dumpLayoutPath = narrow(argv[++i]);
+            } else if (a == L"--click-bench" && i + 1 < argc) {
+                // --click-bench <file>：记录每次 --click 的「处理耗时 / 绘制耗时」
+                // 用来定位"点了要等一秒才动"到底是逻辑慢还是重绘慢。
+                clickBenchPath = narrow(argv[++i]);
+            } else if (a == L"--sweep" && i + 3 < argc) {
+                // --sweep x1,y1 x2,y2 N：模拟鼠标从 (x1,y1) 划到 (x2,y2)，共 N 步
+                // 之后统计"这 N 次移动触发了多少次整窗重绘"。
+                // 判据：N 次移动若只触发个位数重绘 = 悬停签名优化生效；
+                //       若触发 N 次 = 每个 mousemove 都在重绘（点击会被排队拖慢）。
+                std::string p1 = narrow(argv[++i]);
+                std::string p2 = narrow(argv[++i]);
+                sweepN = _wtoi(argv[++i]);
+                auto parsePt = [](const std::string& s, float& ox, float& oy) {
+                    size_t c = s.find(',');
+                    if (c == std::string::npos) return;
+                    ox = (float)atof(s.substr(0, c).c_str());
+                    oy = (float)atof(s.substr(c + 1).c_str());
+                };
+                parsePt(p1, sweepFrom.first, sweepFrom.second);
+                parsePt(p2, sweepTo.first, sweepTo.second);
+                doSweep = true;
+            } else if (a == L"--profile-draw") {
+                profileDraw = true;
             } else if (a == L"--batch" && i + 1 < argc) {
                 // --batch confirm|ignore：对待复核执行一次批量确认/忽略后退出。
                 // 验收用（UI 上的「全部确认/批量忽略」走的是同一段后端逻辑）。
@@ -189,6 +222,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                 // 验收"某个按钮是不是死按钮"最可靠的办法就是看它到底有没有
                 // 命中区、act 是不是 Act::None —— 靠肉眼看截图试坐标太慢。
                 dumpHitsPath = narrow(argv[++i]);
+            } else if (a == L"--dump-hits-after" && i + 1 < argc) {
+                // --dump-hits-after <file>：点完 --click 序列**之后**再导一次。
+                // 用来查"点进二级页面之后"的控件坐标（例如设置页某分组里的
+                // 开关），这类坐标在首帧是不存在的。
+                dumpHitsAfterPath = narrow(argv[++i]);
             }
         }
         LocalFree(argv);
@@ -334,6 +372,44 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     // 没有这个口子的话，"点某个按钮有没有反应"只能靠人肉试 —— 折叠/展开
     // 这类"点完画面应该有变化"的交互，用 --shot 截图根本验不出来。
     // 传入的是逻辑坐标（与设计稿同一套坐标），可多次传入做连点。
+    // --sweep x1,y1 x2,y2 N：模拟鼠标划动，统计"N 次移动触发了几次整窗重绘"
+    //
+    // 判据：N 次移动若只触发个位数重绘 = 悬停签名优化生效（点击不会被排队）；
+    //       若接近 N 次 = 每个 WM_MOUSEMOVE 都在重绘 30 ms，点击必然延迟。
+    if (doSweep && sweepN > 0) {
+        app.draw();   // 先画一帧，把 hits 填好
+        const int64_t reqBefore = app.hoverRepaintReqs;
+        const int64_t invBefore = app.invalidateCount;
+        const ULONGLONG t0 = GetTickCount64();
+        for (int i = 0; i < sweepN; i++) {
+            const float k = (float)i / (float)(sweepN > 1 ? sweepN - 1 : 1);
+            const float sx = sweepFrom.first + (sweepTo.first - sweepFrom.first) * k;
+            const float sy = sweepFrom.second + (sweepTo.second - sweepFrom.second) * k;
+            app.onMouseMove(sx, sy);   // **不**调 draw，只统计它有没有请求重绘
+        }
+        const ULONGLONG el = GetTickCount64() - t0;
+        const int64_t reqs = app.hoverRepaintReqs - reqBefore;
+        const int64_t invs = app.invalidateCount - invBefore;
+        char buf[224];
+        snprintf(buf, sizeof buf,
+                 "sweep: %d moves -> %lld hover-changes, %lld invalidates (throttled), %llu ms",
+                 sweepN, (long long)reqs, (long long)invs, (unsigned long long)el);
+        pt::diag::stage(buf);
+        fprintf(stdout, "%s\n", buf);
+        fflush(stdout);
+    }
+
+    // --profile-draw：分段绘制耗时（定位"一帧 30 ms 花在哪"）
+    if (profileDraw) {
+        std::string prof;
+        app.profileDraw(prof);
+        fprintf(stdout, "%s", prof.c_str());
+        fflush(stdout);
+        pt::diag::stage("main:profile-draw-ok");
+        pt_shutdown();
+        return 0;
+    }
+
     if (!clickPts.empty()) {
         app.draw();                       // ① 先跑一帧，把 hits 填好
         if (!dumpHitsPath.empty()) {
@@ -353,9 +429,41 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             }
         }
         for (const auto& pt : clickPts) {
+            // 计时：把"点击处理"和"重绘"分开测。
+            // 用户报"点分组头有一秒延迟"，必须知道是事件处理慢还是绘制慢，
+            // 否则只能瞎猜（piors 经验：这类问题九成在绘制，不在逻辑）。
+            const ULONGLONG t0 = GetTickCount64();
             app.onMouseDown(pt.first, pt.second);
             app.onMouseUp(pt.first, pt.second);
+            const ULONGLONG t1 = GetTickCount64();
             app.draw();                   // 每点一次重画，让下一次命中最新布局
+            const ULONGLONG t2 = GetTickCount64();
+            if (!clickBenchPath.empty()) {
+                FILE* bf = nullptr;
+                fopen_s(&bf, clickBenchPath.c_str(), "ab");
+                if (bf) {
+                    fprintf(bf, "click(%g,%g) handle=%llu ms draw=%llu ms\n", (double)pt.first,
+                            (double)pt.second, (unsigned long long)(t1 - t0),
+                            (unsigned long long)(t2 - t1));
+                    fclose(bf);
+                }
+            }
+        }
+        if (!dumpHitsAfterPath.empty()) {
+            // 点完之后再导一次：查"进到二级页面/切换分组后"的控件坐标
+            FILE* f = nullptr;
+            fopen_s(&f, dumpHitsAfterPath.c_str(), "wb");
+            if (f) {
+                char line[256];
+                for (const auto& h : app.hits) {
+                    snprintf(line, sizeof line, "%s\t%.0f\t%.0f\t%.0f\t%.0f\tact=%d\targ=%lld\n",
+                             h.id.c_str(), (double)h.x, (double)h.y, (double)h.w, (double)h.h,
+                             (int)h.act, (long long)h.arg);
+                    fputs(line, f);
+                }
+                fclose(f);
+                pt::diag::stage("main:dump-hits-after-ok");
+            }
         }
         pt::diag::stage("main:click-seq-ok");
     }
@@ -438,6 +546,37 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         // 自检模式：画一帧存图后退出，不进入消息循环
         app.st.navAnimStart = 0;   // 同上：截图要的是稳定版面，不是动画第一帧
         app.draw();
+        // --dump-layout <file>：把滚动/布局的实测数字写出来。
+        // 滚动条"位置和内容对不上"这类问题，靠看截图估像素永远差几像素，
+        // 直接把 listScroll / listContentH / ListH 打出来才能算准。
+        if (!dumpLayoutPath.empty()) {
+            FILE* f = nullptr;
+            fopen_s(&f, dumpLayoutPath.c_str(), "wb");
+            if (f) {
+                const float maxScroll = std::max(0.0f, app.st.listContentH - pt::layout::ListH);
+                const float trackH = pt::layout::ListH - 8.0f;
+                float thumbH = app.st.listContentH > 1.0f
+                                   ? trackH * pt::layout::ListH / app.st.listContentH
+                                   : trackH;
+                fprintf(f, "W=%.0f H=%.0f\n", (double)pt::layout::W, (double)pt::layout::H);
+                fprintf(f, "ListY=%.0f ListH=%.0f StatusY=%.0f\n",
+                        (double)pt::layout::ListY, (double)pt::layout::ListH,
+                        (double)pt::layout::StatusY);
+                fprintf(f, "listScroll=%.1f listContentH=%.1f maxScroll=%.1f\n",
+                        (double)app.st.listScroll, (double)app.st.listContentH, (double)maxScroll);
+                fprintf(f, "thumbH(未夹)=%.1f thumbH(夹后)=%.1f ratio=%.4f\n", (double)thumbH,
+                        (double)std::clamp(thumbH, 48.0f, 96.0f),
+                        (double)(maxScroll > 0 ? std::clamp(app.st.listScroll / maxScroll, 0.0f, 1.0f)
+                                               : 0.0f));
+                const float th = std::clamp(thumbH, 48.0f, 96.0f);
+                const float ratio =
+                    maxScroll > 0 ? std::clamp(app.st.listScroll / maxScroll, 0.0f, 1.0f) : 0.0f;
+                fprintf(f, "thumbY=%.1f (trackY=%.1f trackH=%.1f)\n",
+                        (double)(pt::layout::ListY + 4 + ratio * (trackH - th)),
+                        (double)(pt::layout::ListY + 4), (double)trackH);
+                fclose(f);
+            }
+        }
         std::wstring ext;
         if (shotPath.size() >= 4) ext = shotPath.substr(shotPath.size() - 4);
         for (auto& ch : ext) ch = (wchar_t)towlower(ch);

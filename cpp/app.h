@@ -191,7 +191,6 @@ struct AppState {
     ThemeMode themeMode = ThemeMode::Light;
     Skin skin = Skin::Light;      // 用户选择（可能是 System）
     bool osDark = false;          // 系统当前深浅，供 System 解析
-    bool ballMenuOpen = false;
     bool skinMenuOpen = false;    // 皮肤下拉菜单
 
     ScanState scanState = ScanState::Idle;
@@ -282,7 +281,9 @@ struct AppState {
     bool uiGroupExpanded = false;
     // ui.group_preview_count：收起时预览几行（默认 6），其余行用卡片底部的
     // 「显示更多 N 项」展开。0 = 收起时一行都不显示。
-    int uiGroupPreview = 6;
+    // ui.group_preview_count：收起时预览几行。默认 **0 = 完全收起**
+    // （组头 + 一行「显示更多 N 项」，不显示文件行；点开才显示内容）。
+    int uiGroupPreview = 0;
     // ui.language：界面语言（当前仅 zh-CN）
     std::string uiLanguage = "zh-CN";
     // ui.hidpi：是否跟随系统 DPI 缩放（默认开启）。
@@ -351,6 +352,17 @@ struct AppState {
     // 交互反馈
     float mouseX = 0, mouseY = 0;
     bool mouseDown = false;
+    /// 上一帧鼠标所在位置对应的「悬停目标签名」。
+    ///
+    /// 【为什么需要它】以前 onMouseMove 里只要坐标变了就 `InvalidateRect`，
+    /// 而一次整窗重绘要 15~32 ms。鼠标从别处移到分组头上，Windows 会连发
+    /// 几十个 WM_MOUSEMOVE，**每一个都排队触发一次 30ms 的重绘**，点击消息
+    /// 只能排在后面 —— 用户体感就是"点了要等一秒才展开"。
+    ///
+    /// 现在只在"悬停的东西真的换了"（换到另一行 / 另一个按钮 / 离开列表）
+    /// 才重绘：同一行内移动签名不变，不重绘。配合 hit id + arg 生成，
+    /// 行悬停高亮、按钮悬停高亮都仍然正确。
+    std::string hoverSig;
 
     // 分隔条拖动（0=无，1=侧栏，2=检查器）
     int dragPane = 0;
@@ -368,7 +380,7 @@ enum class Act {
     // 导航
     NavOverview, NavStream, NavTimeline, NavReview, NavWatchlist, NavRules, NavIndex, NavReport,
     // 顶栏 / 扫描
-    StartScan, PauseScan, CancelScan, BallMenu, MenuPause, MenuCancel, MenuExpand,
+    StartScan, PauseScan, CancelScan, MenuExpand,
     Theme, OpenSettings, CollapseScan,
     SkinPick, SkinMenu,
     // 列表
@@ -450,6 +462,24 @@ public:
     float dpiOverride = 0.0f;
     std::string lastError;
     bool needRedraw = true;
+    /// 绘制计数与累计耗时（验收用：`--dump-draws` 导出）
+    ///
+    /// 排查"点击有延迟"时必须知道**到底重绘了多少帧**：
+    /// 如果一次鼠标扫过触发几十帧、每帧 30 ms，WM_PAINT 的积压就会让
+    /// 后续的点击消息排队 —— 这正是"点一下等一秒"的物理来源。
+    int64_t drawCount = 0;
+    double drawTotalMs = 0;
+    /// onMouseMove 里判定"需要重绘"的次数（验收用：`--sweep` 统计）
+    int64_t hoverRepaintReqs = 0;
+    /// 上次因"悬停变化"重绘的时间戳（GetTickCount64）。
+    ///
+    /// 【为什么需要节流】悬停高亮变化会触发一次整窗重绘，实测 ~25 ms。
+    /// 鼠标划过列表时 Windows 连发几十个 WM_MOUSEMOVE，若每个都重绘，
+    /// 重绘工作会连续积压几百毫秒 —— 点击消息排在这些重绘后面，
+    /// 用户体感就是"点一下要等一秒"。这里限制到最多 ~33 帧/秒。
+    int64_t lastHoverRepaintMs = 0;
+    /// 实际调用 InvalidateRect 的次数（节流之后，验收用）
+    int64_t invalidateCount = 0;
     bool backendReady = false;
 
     // 本帧的可点击区域（每帧 clear 后由绘制代码登记）
@@ -539,6 +569,8 @@ public:
     void onClick(float x, float y);
 
     void draw();
+    /// 分段绘制耗时（`--profile-draw` 用）：返回每段耗时文本
+    void profileDraw(std::string& out);
     void tick(); // 150 ms 定时器
     /// 页面切换动画帧（动画期间由 16 ms 定时器驱动；结束后自行 KillTimer）
     void tickAnim();

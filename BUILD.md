@@ -347,6 +347,21 @@ Remove-Item third_party -Recurse -Force -ErrorAction SilentlyContinue
 # 判据：① 有命中区且 act != 0（0 = Act::None，死按钮）
 #       ② 没有被后登记的更大命中区整块盖住（逆序匹配、命中一个就 return）
 .\PanTrace.exe --screen 2 --click 1,1 --dump-hits D:\Temp\pt\hits.txt
+
+# 点完 --click 序列之后再导一次命中区（查二级页面里的控件坐标）
+.\PanTrace.exe --screen 3 --click 300,260 --dump-hits-after D:\Temp\pt\hits2.txt
+
+# 导出滚动/布局实测数字（内容总高、滚动量、滑块几何）
+# 滚动条"位置不对"这类问题，看数字比量截图快
+.\PanTrace.exe --scroll 600 --dump-layout D:\Temp\pt\layout.txt --shot D:\Temp\pt\s.jpg
+
+# 交互延迟诊断三件套
+# ① 每次点击的「事件处理 / 绘制」耗时分开记录
+.\PanTrace.exe --click-bench D:\Temp\pt\bench.txt --click 600,215 --shot D:\Temp\pt\s.jpg
+# ② 分段绘制耗时（QPC 精确计时，取 3 次最好成绩）
+.\PanTrace.exe --profile-draw
+# ③ 模拟鼠标划动 N 步，统计触发多少次悬停重绘（节流是否生效）
+.\PanTrace.exe --sweep 600,215 600,700 40 --shot D:\Temp\pt\s.jpg
 ```
 
 `--db` 指向的库里先插一条 `settings(key='scan.root')` 就能把扫描根改到小目录，
@@ -475,7 +490,7 @@ C:\Program Files (x86)\Internet Explorer\zh-CN\iexplore.exe.mui file_id=0x000100
 
 ### schema 版本
 
-`SCHEMA_VERSION = 6`（历史：v4 改 baseline 主键为 path；v5/v6 调分组折叠默认值）。
+`SCHEMA_VERSION = 7`（历史：v4 改 baseline 主键为 path；v5/v6/v7 调分组折叠默认值，v7 起收起 = 完全收起，点开才显示文件行）。
 从 v3 升级时会自动 `DROP` baseline/changes/scan_log
 重建（纯缓存表，代价只是重扫一次）。`settings` / `rules` / `watch_list`
 是用户配置，**任何时候都不动**。
