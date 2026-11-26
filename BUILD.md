@@ -263,6 +263,7 @@ Remove-Item third_party -Recurse -Force -ErrorAction SilentlyContinue
 | `CMake Error: could not find generator` | 生成器名和 VS 版本不匹配 | 用 `-G Ninja`，别用 `Visual Studio 17 2022` |
 | `SkSurfaces` 未声明 / `WrapPixels` 不存在 | Skia 版本太老 | 用 m130；vcpkg 的 skia port 太旧会挂 |
 | `LNK2019: 无法解析的外部符号 pt_xxx` | Rust lib 没编或没链接 | 先跑步骤 1，确认 `pantrace_core.lib` 存在 |
+| `LNK2019: __imp_WakeByAddressSingle` / `__imp_WaitOnAddress`（3 unresolved externals） | Rust `std` 的线程 park 用到 Win8+ ApiSetSync，**旧版 Windows SDK（如 10.0.22621）不会从 kernel32.lib 转发**，只在 `Synchronization.lib` 里 | 已在 `CMakeLists.txt` 显式链接 `Synchronization`；本机新 SDK（26100）本来碰巧能过，换机器就挂 |
 | `LNK2038: 运行时不匹配` | CRT 不一致 | 别改 CMake 里的 `MSVC_RUNTIME_LIBRARY` |
 | `fatal error C1060: 编译器堆空间不足` | 并行太猛 | `cmake --build build -- -j 4` |
 | 中文显示成方框 | 字体缺字 | 把子集字体放进 `fonts\`，或用微软雅黑（默认回退） |

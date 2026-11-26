@@ -124,6 +124,17 @@ target_link_libraries(PanTrace PRIVATE
   shlwapi comdlg32 wintrust crypt32
   # psapi：reclaim::empty_working_set() 用到 EmptyWorkingSet（扫描结束/手动回收时清工作集）
   psapi
+  # Synchronization：Rust std 的线程 park/unpark 用到 WaitOnAddress /
+  # WakeByAddressSingle / WakeByAddressAll（Win8+ 的 ApiSetSync）。
+  #
+  # 这三个符号在部分 Windows SDK / 链接配置下**不会**被 kernel32.lib 转发出来，
+  # 表现为：
+  #   LNK2019: unresolved external symbol __imp_WakeByAddressSingle
+  #   LNK2019: unresolved external symbol __imp_WaitOnAddress
+  # 本机（SDK 10.0.26100）能过、GitHub Actions 的 windows-2022（SDK 10.0.22621）
+  # 就报上面三条 —— 2026-11-26 首次 CI 的第二个坑。
+  # 显式链接 Synchronization.lib 后两边都能解析（该 lib 自 Win8.1 SDK 起一直存在）。
+  Synchronization
 )
 
 if(MSVC)
