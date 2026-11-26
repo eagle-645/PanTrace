@@ -147,11 +147,30 @@ jobs:
         working-directory: rust
         run: cargo test --lib --release
 
+      - name: 打印将要构建的源码版本
+        shell: pwsh
+        run: |
+          Write-Host "commit : ${{ github.sha }}"
+          $h = (Get-FileHash CMakeLists.txt -Algorithm SHA256).Hash
+          Write-Host "CMakeLists.txt sha256 : $h"
+          $sync = Select-String -Path CMakeLists.txt -Pattern '^\s*Synchronization\s*$' -Quiet
+          if ($sync) {
+            Write-Host "CMakeLists 已含 Synchronization 链接项"
+          } else {
+            Write-Warning "CMakeLists 里没有 Synchronization —— 你推的可能是旧副本（见下一步的兜底链接参数）"
+          }
+
       - name: 配置 CMake
         shell: pwsh
         run: |
+          # /DEFAULTLIB:Synchronization 是兜底：Rust std 的线程 park 引用
+          # WaitOnAddress / WakeByAddressSingle / All，旧版 Windows SDK（10.0.22621）
+          # 不会从 kernel32.lib 转发，只在 Synchronization.lib 里。
+          # 直接在这里给链接器加参数，**不依赖 CMakeLists.txt 是否为最新版本**，
+          # 避免"改了 CMakeLists 但仓库里还是旧副本"导致同一报错反复出现。
           cmake -B build -G "Visual Studio 17 2022" -A x64 `
-            -DSKIA_ROOT="${{ github.workspace }}/third_party/skia"
+            -DSKIA_ROOT="${{ github.workspace }}/third_party/skia" `
+            -DCMAKE_EXE_LINKER_FLAGS="/DEFAULTLIB:Synchronization"
 
       - name: 编译 C++
         shell: pwsh
