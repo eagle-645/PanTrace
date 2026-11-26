@@ -10,12 +10,13 @@
 
 param(
     [string]$SkiaVersion = "chrome/m130",
-    # Default to the Gitee mirror.
-    #   skia.googlesource.com  -> blocked / times out from mainland China
-    #   github.com/google/skia -> works but very slow
-    #   gitee.com/mirrors/skia -> fast, and it does carry chrome/m130
-    # Override with -SkiaRepo if you have a proxy and prefer upstream.
-    [string]$SkiaRepo = "https://gitee.com/mirrors/skia.git",
+    # Empty = auto. Auto order (see below):
+    #   CI (GITHUB_ACTIONS=true) -> github first, because GitHub runners cannot
+    #                               resolve gitee.com (verified 2026-11-26:
+    #                               "Could not resolve host: gitee.com")
+    #   local                    -> gitee first (fast in mainland China)
+    # Override with -SkiaRepo if you have a proxy and prefer a specific mirror.
+    [string]$SkiaRepo = "",
     [switch]$SkipDeps,
     # Pass this if gn.exe cannot be downloaded here: -GnExe D:\tools\gn.exe
     [string]$GnExe = "",
@@ -204,9 +205,31 @@ if (Test-Path $lib) {
 # ------------------------------------------------------------------ clone
 
 if (!(Test-Path (Join-Path $skia ".git"))) {
+    # Build the candidate repo list.
+    #
+    # Why a list: the two mirrors work in opposite environments --
+    #   gitee.com/mirrors/skia  fast in mainland China, DNS fails on GitHub runners
+    #   github.com/google/skia  reachable from GitHub Actions, slow in mainland
+    # So try the environment-appropriate one first, then fall back to the other
+    # instead of dying on a DNS error (that is exactly what broke CI before).
+    $isCI = ($env:GITHUB_ACTIONS -eq "true")
+    if ($SkiaRepo) {
+        $repos = @($SkiaRepo)
+    } elseif ($isCI) {
+        $repos = @("https://github.com/google/skia.git",
+                   "https://gitee.com/mirrors/skia.git")
+    } else {
+        $repos = @("https://gitee.com/mirrors/skia.git",
+                   "https://github.com/google/skia.git")
+    }
+
     Write-Host ("==> Cloning Skia (shallow)")
-    Write-Host ("    repo  : " + $SkiaRepo)
-    Write-Host ("    branch: " + $SkiaVersion)
+    if ($isCI) {
+        Write-Host ("    environment : CI (GITHUB_ACTIONS=true)")
+    } else {
+        Write-Host ("    environment : local")
+    }
+    Write-Host ("    branch      : " + $SkiaVersion)
 
     # Accept both "m130" and "chrome/m130"; the upstream branch is chrome/m130.
     $branches = @()
@@ -218,38 +241,50 @@ if (!(Test-Path (Join-Path $skia ".git"))) {
     }
 
     $cloned = $false
-    foreach ($br in $branches) {
-        Write-Host ("    trying branch: " + $br)
-        git clone --depth 1 --branch $br $SkiaRepo $skia
-        if ($LASTEXITCODE -eq 0) {
-            $cloned = $true
-            break
+    $usedRepo = ""
+    foreach ($repo in $repos) {
+        if ($cloned) { break }
+        Write-Host ("    repo        : " + $repo)
+        foreach ($br in $branches) {
+            Write-Host ("    trying branch: " + $br)
+            $env:GIT_TERMINAL_PROMPT = "0"   # never block waiting for credentials
+            git clone --depth 1 --branch $br $repo $skia
+            if ($LASTEXITCODE -eq 0) {
+                $cloned = $true
+                $usedRepo = $repo
+                break
+            }
+            # Remove any half-created directory before the next attempt.
+            if (Test-Path $skia) {
+                Remove-Item $skia -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
-        # Remove any half-created directory before the next attempt.
-        if (Test-Path $skia) {
-            Remove-Item $skia -Recurse -Force -ErrorAction SilentlyContinue
+        if (!$cloned) {
+            Write-Host ("    WARN: " + $repo + " clone failed, trying next mirror") -ForegroundColor Yellow
         }
     }
 
     if (!$cloned) {
         Write-Host ""
-        Write-Host "ERROR: git clone failed." -ForegroundColor Red
-        Write-Host "  If the message says 'Remote branch not found in upstream origin',"
-        Write-Host "  the branch name is wrong. The correct name is 'chrome/m130'."
-        Write-Host "  Verify with: git ls-remote --heads $SkiaRepo"
+        Write-Host "ERROR: git clone failed on every mirror." -ForegroundColor Red
+        Write-Host "  Repos tried:"
+        foreach ($repo in $repos) { Write-Host ("    - " + $repo) }
         Write-Host ""
-        Write-Host "  If it is a timeout / connection refused, use a proxy and retry:"
-        Write-Host "      `$env:HTTPS_PROXY = 'http://127.0.0.1:7890'"
-        Write-Host "      `$env:HTTP_PROXY  = 'http://127.0.0.1:7890'"
-        Write-Host ""
-        Write-Host "  Or try the other mirror:"
-        Write-Host "      .\scripts\build-skia.ps1 -SkiaRepo https://github.com/google/skia.git"
-        Write-Host ""
-        Write-Host "  Or clone manually, then rerun this script:"
-        Write-Host "      git clone --depth 1 --branch chrome/m130 $SkiaRepo `"$skia`""
+        Write-Host "  Check in this order:"
+        Write-Host "  1) Branch name: the real branch is 'chrome/m130'."
+        Write-Host "     Verify with: git ls-remote --heads <repo>"
+        Write-Host "  2) DNS: 'Could not resolve host' means this machine cannot reach that"
+        Write-Host "     domain. GitHub runners cannot resolve gitee.com -- CI must use the"
+        Write-Host "     github upstream (the workflow passes it explicitly)."
+        Write-Host "  3) Proxy (mainland local machines):"
+        Write-Host "       `$env:HTTPS_PROXY = 'http://127.0.0.1:7890'"
+        Write-Host "       `$env:HTTP_PROXY  = 'http://127.0.0.1:7890'"
+        Write-Host "  4) Clone manually, then rerun this script:"
+        Write-Host ("       git clone --depth 1 --branch chrome/m130 <repo> `"" + $skia + "`"")
         Write-Host ""
         exit 1
     }
+    Write-Host ("    OK          : " + $usedRepo)
 } else {
     Write-Host "==> Skia repo already exists, reusing."
 }

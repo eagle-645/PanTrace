@@ -81,12 +81,22 @@ cd "<ROOT>"
 
 脚本内部依次做：
 ```
-git clone --depth 1 --branch chrome/m130 https://gitee.com/mirrors/skia.git
+git clone --depth 1 --branch chrome/m130 <镜像>   # CI 用 github 上游，本地默认 gitee
 python tools/git-sync-deps      # 下载第三方依赖，几百 MB（国内常被墙，失败不中断）
 下载 gn.exe（服务端 cipd）
 gn gen out/Release --args="..."  # 优先用 VS 自带的 ninja，无需 pip install
 ninja -C out/Release skia
 ```
+
+**镜像自动选择**（2026-11-26 修）：两个镜像能用的环境正好相反——
+
+| 环境 | 先用 | 失败后回退 |
+|---|---|---|
+| GitHub Actions（`GITHUB_ACTIONS=true`） | `github.com/google/skia` | `gitee.com/mirrors/skia` |
+| 本地（大陆） | `gitee.com/mirrors/skia` | `github.com/google/skia` |
+
+原因：GitHub Runner 解析不了 `gitee.com`（首次 CI 报 `Could not resolve host: gitee.com`）。
+也可以手动指定：`.\scripts\build-skia.ps1 -SkiaRepo https://github.com/google/skia.git`。
 
 **关键：分支名是 `chrome/m130`，不是 `m130`。** 两个仓库都没有 `m130` 这个分支。
 传 `-SkiaVersion m130` 也可以，脚本会自动补成 `chrome/m130`。

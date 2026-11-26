@@ -16,14 +16,75 @@ on:
         type: boolean
         default: false
 
+env:
+  SKIA_VERSION: chrome/m130
+  # CI 里必须用 GitHub 上游：GitHub Runner 解析不了 gitee.com
+  # （本地大陆环境相反，脚本默认仍走 gitee 镜像，见 scripts/build-skia.ps1）
+  SKIA_REPO: https://github.com/google/skia.git
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
-  build-windows:
+  # ─────────────────────────────────────────────────────────────
+  # Job 1：Rust 后端快速校验（3~5 分钟，与 C++ 无关，先给人一个可信信号）
+  # ─────────────────────────────────────────────────────────────
+  rust:
+    name: Rust 后端（clippy / test / build）
+    runs-on: windows-2022
+    timeout-minutes: 30
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: 缓存 Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # 门槛 = clippy(lib) 零警告 + 全部单测通过 + 能链接静态库。
+      #
+      # 不加 `cargo fmt --check`：这个项目的 Rust 代码是手工排版的（大量中文
+      # 注释按语义换行），从未跑过 rustfmt，加上会立刻红一片、且产生几千行
+      # 纯空白 diff。要加的话先单独跑一次 `cargo fmt --all` 再启用。
+      #
+      # clippy 只卡 lib（不加 --all-targets）：测试代码里有 5 处风格告警
+      # （`&mut` 多余、RangeInclusive 手写等），修它们要动 `insert_changes_batch`
+      # 的签名，属于"以后统一收拾"的范畴，先不挡构建。
+      - name: Clippy（lib，0 警告门槛）
+        working-directory: rust
+        run: cargo clippy --release -- -D warnings
+
+      - name: 单元测试
+        working-directory: rust
+        run: cargo test --lib --release
+
+      - name: 构建静态库
+        working-directory: rust
+        run: cargo build --release --locked
+
+  # ─────────────────────────────────────────────────────────────
+  # Job 2：完整 Windows 构建（Skia + Rust staticlib + C++ → exe）
+  #
+  # Skia 首次要 40~90 分钟，之后走缓存（键含版本号 + 仓库标识），
+  # 命中缓存时整个 job 约 5 分钟。
+  # ─────────────────────────────────────────────────────────────
+  app-windows:
+    name: Windows 完整构建（Skia + exe）
     runs-on: windows-2022
     timeout-minutes: 180
-
-    env:
-      SKIA_VERSION: m130
-      CARGO_TERM_COLOR: always
 
     steps:
       - name: 检出代码
@@ -44,21 +105,29 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-cargo-
 
-      - name: 缓存 Skia 构建产物
+      - name: 缓存 Skia（源码 + 已编译产物）
         id: skia-cache
         if: ${{ !inputs.skip_skia }}
         uses: actions/cache@v4
         with:
           path: |
             third_party/skia
-          key: skia-${{ env.SKIA_VERSION }}-${{ runner.os }}-v2
+            third_party/tools
+          # v3：仓库从 gitee 换成 github 上游，缓存不能混用
+          key: skia-m130-github-win-v3
 
       - name: 编译 Skia
         if: ${{ !inputs.skip_skia && steps.skia-cache.outputs.cache-hit != 'true' }}
         shell: pwsh
+        timeout-minutes: 150
         run: |
-          Write-Host "缓存未命中，开始编译 Skia（约 40-90 分钟）"
-          ./scripts/build-skia.ps1
+          Write-Host "缓存未命中，开始编译 Skia（约 40-90 分钟，仅首次）"
+          # -SkiaRepo 显式指定 GitHub 上游：Runner 无法解析 gitee.com
+          ./scripts/build-skia.ps1 -SkiaRepo "$env:SKIA_REPO"
+          if (!(Test-Path "third_party/skia/out/Release/skia.lib")) {
+            Write-Error "Skia 编译结束但没有产出 skia.lib"
+            exit 1
+          }
 
       - name: 使用缓存的 Skia
         if: ${{ !inputs.skip_skia && steps.skia-cache.outputs.cache-hit == 'true' }}
@@ -66,7 +135,7 @@ jobs:
         run: |
           Write-Host "Skia 缓存命中，跳过编译"
           if (!(Test-Path "third_party/skia/out/Release/skia.lib")) {
-            Write-Error "缓存命中但找不到 skia.lib，请清理缓存重试"
+            Write-Error "缓存命中但找不到 skia.lib，请到 Actions 页面清理 skia-m130-github-win-v3 缓存后重跑"
             exit 1
           }
 
@@ -103,9 +172,7 @@ jobs:
           Copy-Item config.json dist/
           Copy-Item README.md dist/
           Copy-Item LICENSE dist/ -ErrorAction SilentlyContinue
-          # 字体（如果仓库里有子集字体）
           if (Test-Path "fonts") { Copy-Item fonts dist/fonts -Recurse }
-          # 保留空目录结构，方便用户解压即用
           New-Item -ItemType Directory -Force -Path dist/data | Out-Null
           New-Item -ItemType Directory -Force -Path dist/log | Out-Null
           Compress-Archive -Path dist/* -DestinationPath PanTrace-exe.zip -Force
@@ -121,13 +188,14 @@ jobs:
         if: always()
         shell: pwsh
         run: |
+          $hit = '${{ steps.skia-cache.outputs.cache-hit }}'
           @"
           ## 构建结果
 
           | 项 | 值 |
           |---|---|
-          | 提交 | `${{ github.sha }}` |
-          | Skia | ${{ env.SKIA_VERSION }}（缓存 ${{ steps.skia-cache.outputs.cache-hit == 'true' && '命中' || '未命中' }}） |
+          | 提交 | ``${{ github.sha }}`` |
+          | Skia | $env:SKIA_VERSION（缓存：$(if ($hit -eq 'true') { '命中' } else { '未命中' })） |
           | 产物 | PanTrace-exe.zip |
 
           解压后目录结构（便携式，无需安装）：

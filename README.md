@@ -135,9 +135,19 @@ python scripts\fetch_assets.py --fonts
 
 ## GitHub Actions
 
-推送到 `main` 或手动触发 `workflow_dispatch` 即自动编译并产出 `PanTrace-exe.zip`。
-Skia 首次编译约 60 分钟，之后走缓存只需几分钟。
+推送到 `main` 或手动触发 `workflow_dispatch` 即自动编译。两个 job 并行跑：
+
+| Job | 内容 | 耗时 |
+|---|---|---|
+| **Rust 后端** | `cargo clippy -- -D warnings` + 全部单测 + 构建静态库 | 3~5 分钟 |
+| **Windows 完整构建** | Skia → Rust 静态库 → C++ → `PanTrace.exe` → `PanTrace-exe.zip` | 首次 40~90 分钟，缓存命中后约 5 分钟 |
+
+Skia 从 **GitHub 上游**拉取（`github.com/google/skia`，分支 `chrome/m130`）——
+GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大陆环境反过来，
+脚本会自动按环境选镜像，也可以 `-SkiaRepo` 手动指定。
+
 产物在 Actions → 对应 run → Artifacts → `PanTrace-exe`。
+想跳过 Skia 编译（已有缓存时调试用）：手动触发时勾选 `skip_skia`。
 
 ---
 
