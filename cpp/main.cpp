@@ -13,6 +13,23 @@
 
 #pragma comment(lib, "shell32.lib")
 
+// ── 线程唤醒 API 的链接指令（必须放在源码里，不能只靠 CMakeLists）
+//
+// Rust `std` 的线程 park/unpark 引用 WaitOnAddress / WakeByAddressSingle /
+// WakeByAddressAll（Win8+ 的 ApiSetSync）。这三个符号的位置**随 Windows SDK
+// 版本变化**：
+//
+//   SDK 10.0.26100（本机新）  ntdll.lib 里有转发 → 不显式链接也能过
+//   SDK 10.0.22621（GitHub windows-2022）只在 Synchronization.lib 里
+//                            → 报 LNK2019: 3 unresolved externals
+//
+// 2026-11-26 CI 连续两次红在这上面：第一次改 CMakeLists 但用户推的是旧副本，
+// 第二次 CMakeLists 已含该库、兜底参数也加了，仍失败（说明那次构建的
+// CMake 配置没吃到参数）。**`#pragma comment(lib, ...)` 是编译进目标文件的
+// 链接指令**，与 CMake 版本、生成器、缓存、是否重新 configure 完全无关，
+// 只要这份 main.cpp 被编译，链接器就一定看得到。三重保险里这一层最硬。
+#pragma comment(lib, "Synchronization.lib")
+
 // UTF-8 窄字符串 → 宽
 static std::wstring widen(const std::string& s) {
     if (s.empty()) return std::wstring();

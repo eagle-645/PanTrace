@@ -151,26 +151,46 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "commit : ${{ github.sha }}"
-          $h = (Get-FileHash CMakeLists.txt -Algorithm SHA256).Hash
-          Write-Host "CMakeLists.txt sha256 : $h"
-          $sync = Select-String -Path CMakeLists.txt -Pattern '^\s*Synchronization\s*$' -Quiet
-          if ($sync) {
-            Write-Host "CMakeLists 已含 Synchronization 链接项"
-          } else {
-            Write-Warning "CMakeLists 里没有 Synchronization —— 你推的可能是旧副本（见下一步的兜底链接参数）"
+          Write-Host "CMakeLists.txt sha256 : $((Get-FileHash CMakeLists.txt -Algorithm SHA256).Hash)"
+
+          # 三层保险，逐层确认"这一层到底在不在"：
+          #   ① CMakeLists 里的 target_link_libraries 是否含 Synchronization
+          #   ② main.cpp 里的 #pragma comment(lib, "Synchronization.lib")
+          #   ③ 工作流自己的兜底链接参数
+          # 任何一层在，链接就能过；三层都缺 = 推的是旧代码。
+          $layer1 = Select-String -Path CMakeLists.txt -Pattern '^\s*Synchronization\s*$' -Quiet
+          $layer2 = Select-String -Path cpp/main.cpp -Pattern '#pragma comment\(lib, "Synchronization\.lib"\)' -Quiet
+          Write-Host "① CMakeLists 链接项      : $layer1"
+          Write-Host "② main.cpp #pragma       : $layer2"
+          Write-Host "③ 工作流兜底 /DEFAULTLIB : True（本步骤之后的 CMake 配置里）"
+
+          if (!$layer1 -and !$layer2) {
+            Write-Warning "代码里没有任何一层 Synchronization 修复 —— 本地仓库的文件没推上来。"
+            Write-Warning "请确认 git status / git log 里包含 CMakeLists.txt 与 cpp/main.cpp 的改动。"
           }
 
       - name: 配置 CMake
         shell: pwsh
         run: |
-          # /DEFAULTLIB:Synchronization 是兜底：Rust std 的线程 park 引用
-          # WaitOnAddress / WakeByAddressSingle / All，旧版 Windows SDK（10.0.22621）
-          # 不会从 kernel32.lib 转发，只在 Synchronization.lib 里。
-          # 直接在这里给链接器加参数，**不依赖 CMakeLists.txt 是否为最新版本**，
-          # 避免"改了 CMakeLists 但仓库里还是旧副本"导致同一报错反复出现。
+          # 兜底链接参数（第三层保险）：Rust std 的线程 park 引用
+          # WaitOnAddress / WakeByAddressSingle / All。这三个符号在不同 Windows SDK
+          # 里位置不同：新 SDK（10.0.26100）ntdll.lib 有转发，GitHub runner 的
+          # 10.0.22621 只有 Synchronization.lib 里有（2026-11-26 连续两次 CI 红在这）。
           cmake -B build -G "Visual Studio 17 2022" -A x64 `
             -DSKIA_ROOT="${{ github.workspace }}/third_party/skia" `
             -DCMAKE_EXE_LINKER_FLAGS="/DEFAULTLIB:Synchronization"
+
+      - name: 校验链接参数已生效
+        shell: pwsh
+        run: |
+          $vcx = "build\PanTrace.vcxproj"
+          if (!(Test-Path $vcx)) { Write-Error "找不到 $vcx"; exit 1 }
+          if (Select-String -Path $vcx -Pattern "DEFAULTLIB:Synchronization" -Quiet) {
+            Write-Host "OK: 兜底链接参数已写入 vcxproj"
+          } else {
+            Write-Error "兜底链接参数没生效（vcxproj 里没有 DEFAULTLIB:Synchronization）"
+            exit 1
+          }
 
       - name: 编译 C++
         shell: pwsh
