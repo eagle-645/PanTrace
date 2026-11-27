@@ -62,7 +62,7 @@ cargo build --release
 顺带跑单测（确认逻辑对）：
 ```powershell
 cargo test --lib --release
-# 预期：56 passed; 0 failed（截至 2026-11-19）
+# 预期：75 passed; 0 failed（截至 2026-11-27）
 ```
 
 ---
@@ -203,6 +203,59 @@ cd "<ROOT>"
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
 ```
 `-SkipSkia` 表示假设 skia.lib 已存在；去掉则会在缺失时先编 Skia。
+
+---
+
+## 5.1 打包发布物（两种，按需二选一）
+
+```powershell
+cd "<ROOT>"
+.\scripts\package.ps1                 # 同时产出安装包 + 解压包
+.\scripts\package.ps1 -Only portable  # 只出解压包（没装 Inno Setup 时）
+.\scripts\package.ps1 -Only setup     # 只出安装包
+.\scripts\package.ps1 -IncludeFonts   # 解压包里附带 fonts\（+48 MB，一般不需要）
+```
+
+| 产物 | 类型 | 说明 |
+|---|---|---|
+| `PanTrace-<ver>-setup.exe` | **单文件安装程序** | Inno Setup 6 编译；装到 `%LOCALAPPDATA%\Programs\PanTrace`，免 UAC；进开始菜单 + 可卸载 |
+| `PanTrace-<ver>-portable.zip` | **解压即用（多文件）** | 扁平目录：exe / config / README / LICENSE + 空 `data\`、`log\`；解压就能跑，不写注册表 |
+
+**注意**：
+- 版本号从 `rust/Cargo.toml` 读，改版本只需改那一处
+- `fonts\` **默认不打进解压包**（48 MB 子集字体）——界面已默认系统字体，需要像素级对齐时才 `-IncludeFonts`
+- 解压包里 `data\.keep` / `log\.keep` 是占位文件：`Compress-Archive` 会丢弃空目录，
+  没有它们的话解压出来看不到 `data\`、`log\`
+- 安装包的卸载**保留 `data\index.db`**（用户资产），只清 `log\`
+
+**装 Inno Setup**（只需一次）：
+
+```powershell
+winget install --id JRSoftware.InnoSetup -e
+# 装完 ISCC.exe 通常在：
+#   %LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe
+# package.ps1 会自动探这些路径，也可以用 -IsccPath 显式指定
+```
+
+**在 GitHub 上发布**（两种触发方式，产物是两个独立附件，可直接下载）：
+
+```powershell
+# 方式一：打标签推送（推荐，Release 标题/附件名都用这个版本号）
+git tag v0.1.0
+git push origin v0.1.0
+
+# 方式二：Actions 页手动 Run workflow，勾选 make_release
+```
+
+CI 里的实现（`.github/workflows/build.yml`）：
+
+- 触发条件：`startsWith(github.ref, 'refs/tags/v') || inputs.make_release == true`
+- 用 runner 自带的 `gh` CLI，不引第三方 action
+- **已存在 Release 时不再 create**，改成 `gh release upload --clobber`（可重复跑）
+- 附件名与本地 `package.ps1` 完全一致：`PanTrace-<ver>-setup.exe` / `-portable.zip`
+- 顶部 `permissions: contents: write` 是必须的，否则 gh 403
+> `installer/ChineseSimplified.isl` 是从 Inno 官方仓库取的简体中文语言包
+> （Inno 自带包里没有中文）。如果想换成英文向导，删掉 `.iss` 里的 `[Languages]` 段即可。
 
 ---
 
@@ -349,7 +402,7 @@ Remove-Item third_party -Recurse -Force -ErrorAction SilentlyContinue
 # 换算成更多设备像素 —— 所以 100% 与 200% 下看到的信息量是一样的，
 # 只有物理尺寸不同。这也是判断"高 DPI 适配是否做对"的方法。
 
-# 配置导出 / 导入（全 56 项；跨版本、跨系统兼容）
+# 配置导出 / 导入（全 57 项；跨版本、跨系统兼容）
 .\PanTrace.exe --export-settings D:\Temp\pt\settings.json
 .\PanTrace.exe --import-settings D:\Temp\pt\settings.json   # 跳过明细见 log\settings-import.log
 

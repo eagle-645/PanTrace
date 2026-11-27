@@ -155,7 +155,7 @@ pub fn catalog() -> &'static [SettingDefinition] {
     &CATALOG
 }
 
-static CATALOG: [SettingDefinition; 56] = [
+static CATALOG: [SettingDefinition; 57] = [
     // ══════════ 扫描（11 项，UI 暴露 7）══════════
     dr!("scan.interval_sec", G_SCAN, Some(UI_SCAN), 1, "扫描间隔", "两次全量扫描之间的等待时间（秒）", "300", 60, 3600),
     d!("scan.tiered", G_SCAN, Some(UI_SCAN), 2, "分级扫描", "常用目录高频扫描，其余低频", SettingKind::Bool, "false", Immediate),
@@ -265,9 +265,24 @@ static CATALOG: [SettingDefinition; 56] = [
     // 1..20 = 折叠时预览几行，余下用「显示更多」展开
     dr!("ui.group_preview_count", G_STORE, Some(UI_UI), 5, "折叠预览条数",
         "折叠时每组先露几行（0 = 完全收起，只剩「显示更多」）", "0", 0, 20),
+    // 界面字体：从**系统已安装字体**里选（设置页是下拉选择器，不是手打）。
+    //
+    // 默认 "Microsoft YaHei UI" = Windows 中文界面的系统默认字体；它不存在时
+    // 渲染层会依次回退 微软雅黑 → Segoe UI → 内置字体 → Arial。
+    // 留空 = 让渲染层自己挑系统默认。
+    d!("ui.font_family", G_STORE, Some(UI_UI), 6, "界面字体",
+        "从系统已安装字体中选择；留空 = 跟随系统默认（微软雅黑 UI）", SettingKind::Str, "", Immediate),
     dr!("ui.scrollbar_width", G_STORE, None, 0, "滚动条宽度", "像素", "8", 4, 16),
     d!("ui.animations", G_STORE, None, 0, "界面动效", "关闭可降低 CPU 占用", SettingKind::Bool, "true", Immediate),
-    d!("ui.language", G_STORE, None, 0, "界面语言", "目前仅 zh-CN", SettingKind::Str, "zh-CN", Restart),
+    // 界面语言：默认**跟随系统**（设置页是下拉选择器）。
+    //   system   = 按 Windows 系统语言自动选
+    //   zh-CN    = 简体中文（当前唯一翻译完成的）
+    //   zh-TW    = 繁體中文（待译）
+    //   en       = English（待译）
+    // 未翻译的语言先按简体中文渲染，但选择会保存下来。
+    de!("ui.language", G_STORE, Some(UI_UI), 7, "语言",
+        "跟随系统 / 简体中文 / 繁體中文 / English（后两者待译）", "system",
+        &["system", "zh-CN", "zh-TW", "en"], Immediate),
     d!("data.vacuum_auto", G_STORE, None, 0, "自动整理", "定期 VACUUM 压缩索引库", SettingKind::Bool, "true", Immediate),
 
     // ══════════ 日志（4 项，UI 全部暴露 → 通知组）══════════
@@ -486,8 +501,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn total_is_56() {
-        assert_eq!(CATALOG.len(), 56, "配置项总数必须是 56");
+    fn total_is_57() {
+        assert_eq!(CATALOG.len(), 57, "配置项总数必须是 57");
     }
 
     /// 锁定项必须真的被 validate() 拒绝，而不是"能改但没效果"。
@@ -529,37 +544,37 @@ mod tests {
     }
 
     #[test]
-    fn logical_groups_sum_to_56() {
+    fn logical_groups_sum_to_57() {
         let mut m: HashMap<&str, i32> = HashMap::new();
         for d in CATALOG.iter() {
             *m.entry(d.group).or_insert(0) += 1;
         }
         let total: i32 = m.values().sum();
-        assert_eq!(total, 56);
+        assert_eq!(total, 57);
         assert_eq!(m[G_SCAN], 11);
         assert_eq!(m[G_HASH], 12);
         assert_eq!(m[G_BL], 7);
         assert_eq!(m[G_RULE], 8);
-        assert_eq!(m[G_STORE], 12);
+        assert_eq!(m[G_STORE], 13);
         assert_eq!(m[G_LOG], 4);
         assert_eq!(m[G_SYNC], 2);
     }
 
     #[test]
-    fn ui_groups_sum_to_30() {
+    fn ui_groups_sum_to_32() {
         let mut m: HashMap<&str, i32> = HashMap::new();
         for d in CATALOG.iter() {
             if let Some(u) = d.ui_group {
                 *m.entry(u).or_insert(0) += 1;
             }
         }
-        assert_eq!(m.values().sum::<i32>(), 30, "屏 03 只渲染 30 项");
+        assert_eq!(m.values().sum::<i32>(), 32, "屏 03 只渲染 32 项");
         assert_eq!(m[UI_SCAN], 7);
         assert_eq!(m[UI_WATCH], 3);
         assert_eq!(m[UI_RULE], 5);
         assert_eq!(m[UI_HASH], 4);
         assert_eq!(m[UI_STORE], 2);
-        assert_eq!(m[UI_UI], 5);
+        assert_eq!(m[UI_UI], 7);
         assert_eq!(m[UI_LOG], 4);
     }
 

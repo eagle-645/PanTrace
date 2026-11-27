@@ -62,6 +62,8 @@ int32_t pt_list_action(int32_t kind, int64_t id, int32_t action);
 // ── 统计报表
 int32_t pt_get_report(char* buf, int32_t cap);
 int32_t pt_get_report_size(void);
+/// 设置报表时间窗（7 / 14 / 30 天）。非法值返回 -5，不改动当前设置。
+int32_t pt_set_report_days(int32_t days);
 
 // ── 待复核（唯一入口：聚合「卡片 + 归档 + 折叠 + 趋势 + 计数」一张 JSON）
 // 旧的 pt_get_reviews / _size、pt_get_review_detail、pt_get_review_board_size、

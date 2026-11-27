@@ -35,7 +35,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
 
 ```powershell
 cd rust
-cargo test --lib --release    # 当前 72 passed / 0 failed
+cargo test --lib --release    # 当前 75 passed / 0 failed
 cargo clippy --release --lib  # 必须零警告
 cd ..
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia

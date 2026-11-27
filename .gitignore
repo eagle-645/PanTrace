@@ -3,6 +3,12 @@
 /build/
 /out/
 *.exe
+# 打包中间产物与发布物（package.ps1 每次重新生成，不进仓库）
+/dist-portable/
+/release/
+/installer/dist-installer/
+PanTrace-*-setup.exe
+PanTrace-*-portable.zip
 *.pdb
 *.ilk
 *.obj

@@ -21,6 +21,47 @@ static SkColor dim(SkColor c, float k) {
 static const char* kGroups[] = {"扫描与频率", "名单管理", "判定与复核", "哈希与索引",
                                 "占用与清理", "主题与界面", "通知"};
 
+/// 枚举值的**中文显示名**。
+///
+/// 存储值与配置导出仍然保持英文（`off` / `changed` / `full` / `system` …）：
+/// 那是 Rust 侧 validate() 和运行时逻辑依赖的字面量，改了会把老配置读废。
+/// 这里只决定界面显示什么。
+///
+/// 之前这些段控显示的是原始英文（off / changed / full、system / light / dark、
+/// grey / review / ignore），与满屏中文界面不搭，用户看不懂。
+static std::string enumLabel(const std::string& key, const std::string& value) {
+    // ui.theme
+    if (key == "ui.theme") {
+        if (value == "system") return "跟随系统";
+        if (value == "light") return "浅色";
+        if (value == "dark") return "深色";
+    }
+    // hash.mode
+    if (key == "hash.mode") {
+        if (value == "off") return "关闭";
+        if (value == "changed") return "仅变化";
+        if (value == "full") return "全量";
+    }
+    // rule.unknown_action
+    if (key == "rule.unknown_action") {
+        if (value == "grey") return "灰名单";
+        if (value == "review") return "待复核";
+        if (value == "ignore") return "忽略";
+    }
+    // hash.recalc_policy
+    if (key == "hash.recalc_policy") {
+        if (value == "auto") return "自动";
+        if (value == "manual") return "手动";
+    }
+    // rule.sort_default
+    if (key == "rule.sort_default") {
+        if (value == "risk") return "按风险";
+        if (value == "time") return "按时间";
+    }
+    // log.size_unit（KB/MB/GB 本来就是单位，不用翻）
+    return value;
+}
+
 /// 画一个"可内联编辑"的字段，并处理编辑态的光标与错误提示。
 ///
 /// 抽出来是因为 int 和 path/string 两个分支的这段逻辑几乎完全一样
@@ -133,6 +174,56 @@ static void drawSetGlyph(Renderer& r, int idx, float bx, float by, SkColor c) {
             r.circle(bx + 8, by + 13.0f, 1.2f, c);
             break;
         }
+    }
+}
+
+// ════════════════════════════════════════════════
+// 语言下拉菜单（设置页「语言」行 + 底部栏地球按钮共用）
+//
+// (x, y) 是菜单左上角。设置页把 y 放在行控件下方；底部栏把 y 放在按钮上方
+// （向上弹），由调用方决定。
+// ════════════════════════════════════════════════
+void drawLangMenu(App& a, float x, float y, float w) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+    const int n = langOptionCount();
+    const float rowH = 30;
+    const float mh = 10 + (float)n * rowH;
+
+    r.fill(x, y, w, mh, t.Card, 9);
+    r.stroke(x, y, w, mh, t.Line3, 9, 1);
+    // 面板自身吞掉点击，避免"点面板空白"把菜单关了
+    a.hit("lang-menu", x, y, w, mh, Act::None);
+
+    for (int i = 0; i < n; i++) {
+        const LangOption& o = langOptions()[i];
+        const float iy = y + 5 + (float)i * rowH;
+        const bool sel = (langIndexOf(a.st.uiLanguage) == i);
+        const bool hov = (a.st.mouseX >= x && a.st.mouseX < x + w && a.st.mouseY >= iy &&
+                          a.st.mouseY < iy + rowH - 2);
+        if (sel) r.fill(x + 4, iy, w - 8, rowH - 4, t.BlueBg, 5);
+        else if (hov) r.fill(x + 4, iy, w - 8, rowH - 4, t.Hover, 5);
+
+        r.text(o.label, x + 14, iy + 19, 11.5f, sel ? t.Ink : t.Ink2,
+               sel ? FW::Medium : FW::Regular);
+
+        // 右侧小字：跟随系统显示"当前解析结果"，未翻译的显示"待译"
+        std::string right;
+        if (i == 0) {
+            right = langDisplayName(effectiveLanguage(a.st.uiLanguage));
+        } else {
+            right = o.note;
+        }
+        if (!right.empty()) {
+            r.text(right.c_str(), x + w - 30, iy + 19, 9, t.Faint, FW::Regular, Align::Right);
+        }
+        if (sel) {
+            std::vector<SkPoint> ck = {SkPoint::Make(x + w - 22, iy + 15),
+                                       SkPoint::Make(x + w - 19, iy + 18.5f),
+                                       SkPoint::Make(x + w - 13, iy + 10)};
+            r.polyline(ck, t.Blue, 1.6f);
+        }
+        a.hit("lang-pick", x + 4, iy, w - 8, rowH - 4, Act::LangPick, (int64_t)i);
     }
 }
 
@@ -276,6 +367,23 @@ void drawSettings(App& a) {
 
                 r.text(it.title.c_str(), innerX, yTitle, 12, disabled ? dim(t.Ink, 0.4f) : t.Ink,
                        FW::Medium);
+                // 配置 key 跟在标题后面（而不是压在右侧控件下方）。
+                //
+                // 原来 key 是右对齐画在控件正下方 y = cy+44 的位置：控件本身占
+                // cy+16..41，key 的顶边约在 cy+37 —— **和控件底部叠在一起**，
+                // 而且右边缘紧贴面板边、看起来像被切掉。现在改到标题右侧，
+                // 既不会重叠，也不会被右边界裁掉。
+                {
+                    const float titleW = r.textWidth(it.title.c_str(), 12, FW::Medium);
+                    const float keyX = innerX + titleW + 8.0f;
+                    // 右侧控件至少要占 300px，key 文字超了就用省略号，
+                    // 避免长 key 顶到控件上（目前没这么长的，留个保险）
+                    const float keyMaxW = (mx + mw - 320.0f) - keyX;
+                    if (keyMaxW > 40.0f) {
+                        r.textEllipsis(it.key.c_str(), keyX, yTitle, keyMaxW, 9.5f,
+                                       disabled ? dim(t.Line3, 0.5f) : t.Line3, FW::Regular);
+                    }
+                }
                 r.textEllipsis(it.desc.c_str(), innerX, yDesc, descMaxW,
                                10.5f, disabled ? dim(t.Faint, 0.5f) : t.Faint, FW::Regular);
                 if (it.error) {
@@ -285,18 +393,67 @@ void drawSettings(App& a) {
 
                 // 右侧控件
                 float cxRight = mx + mw - 18;
-                if (it.type == "bool") {
+                if (it.key == "ui.language") {
+                    // 语言：下拉选择器（参照 macOS/系统设置那种「图标 + 标题 + 右侧下拉」）
+                    //
+                    // 默认「使用系统设置」= 按 Windows 界面语言自动选；
+                    // 后两项还没翻译，右侧标「待译」，但选择会保存下来。
+                    const float bw = 268, bh = 25;
+                    const float bx = cxRight - bw;
+                    const bool hov = (a.st.mouseX >= bx && a.st.mouseX < bx + bw &&
+                                      a.st.mouseY >= cy + 16 && a.st.mouseY < cy + 16 + bh);
+                    r.fill(bx, cy + 16, bw, bh, hov ? t.Hover : t.Card, 5);
+                    r.stroke(bx, cy + 16, bw, bh, a.st.langMenuOpen ? t.Blue : t.Line, 5, 1);
+
+                    const int selIdx = langIndexOf(a.st.uiLanguage);
+                    std::string shown;
+                    if (selIdx == 0) {
+                        // 跟随系统时把解析结果带出来，用户才知道实际是哪个
+                        shown = std::string("使用系统设置（") +
+                                langDisplayName(effectiveLanguage(a.st.uiLanguage)) + "）";
+                    } else {
+                        shown = langOptions()[selIdx].label;
+                        if (langOptions()[selIdx].note[0] != '\0') {
+                            shown += std::string("（") + langOptions()[selIdx].note + "）";
+                        }
+                    }
+                    r.text(shown.c_str(), bx + 10, cy + 33, 11.5f, t.Ink2, FW::Regular);
+                    // 右侧 ▾（矢量，避免字形缺失）
+                    {
+                        const float acx = bx + bw - 13, acy = cy + 28, ar = 3.6f;
+                        std::vector<SkPoint> tri = {
+                            SkPoint::Make(acx - ar, acy - ar * 0.5f),
+                            SkPoint::Make(acx, acy - ar * 0.5f + ar),
+                            SkPoint::Make(acx + ar, acy - ar * 0.5f)};
+                        r.polyline(tri, t.Ink3, 1.4f);
+                    }
+                    a.hit("lang-row", bx, cy + 16, bw, bh, Act::LangMenu);
+                    a.st.langMenuX = bx;
+                    a.st.langMenuY = cy + 44;
+                } else if (it.type == "bool") {
                     bool on = (it.value == "true");
                     drawSwitch(r, cxRight - 34, cy + 19, on, disabled);
                     a.hit("sw", cxRight - 34, cy + 16, 34, 25, Act::SetBool, 0, it.key);
-                    r.text(it.key.c_str(), cxRight - 44, cy + 44, 9.5f, t.Line3, FW::Regular,
-                           Align::Right);
                 } else if (it.type == "enum") {
                     int n = (int)it.options.size();
                     if (n <= 3 && n > 0) {
-                        float sw = 132, sh = 25;
+                        // 选项**显示名**用中文，存的仍然是英文值（off/changed/full…）。
+                        // 值参与 Rust 侧逻辑和配置导出，不能改；中文只影响界面。
+                        std::vector<std::string> lbl;
+                        lbl.reserve((size_t)n);
+                        for (int i = 0; i < n; i++)
+                            lbl.push_back(enumLabel(it.key, it.options[(size_t)i]));
                         const char* labels[4] = {"", "", "", ""};
-                        for (int i = 0; i < n && i < 4; i++) labels[i] = it.options[(size_t)i].c_str();
+                        for (int i = 0; i < n && i < 4; i++) labels[i] = lbl[(size_t)i].c_str();
+
+                        // 宽度按最长的中文标签算：写死 132 时「仅变化文件」会被挤爆
+                        float maxLblW = 0;
+                        for (int i = 0; i < n; i++)
+                            maxLblW = std::max(maxLblW, r.textWidth(labels[i], 11, FW::Bold));
+                        float sw = std::max(132.0f, maxLblW * (float)n + 16.0f);
+                        sw = std::min(sw, innerW * 0.55f);
+                        const float sh = 25;
+
                         int sel = 0;
                         for (int i = 0; i < n; i++)
                             if (it.options[(size_t)i] == it.value) sel = i;
@@ -307,10 +464,9 @@ void drawSettings(App& a) {
                             a.hit("seg", cxRight - sw + segW * i, cy + 16, segW, sh, Act::SetEnum, i,
                                   it.key);
                         }
-                        r.text(it.key.c_str(), cxRight, cy + 44, 9.5f, t.Line3, FW::Regular,
-                               Align::Right);
                     } else {
-                        r.text(it.value.c_str(), cxRight, cy + 24, 12, t.Ink2, FW::Medium,
+                        const std::string disp = enumLabel(it.key, it.value);
+                        r.text(disp.c_str(), cxRight, cy + 24, 12, t.Ink2, FW::Medium,
                                Align::Right);
                     }
                 } else if (it.type == "int") {
@@ -334,8 +490,51 @@ void drawSettings(App& a) {
                         a.hit("seg-log-size-unit-GB", cxRight - 64 - 6 - 32, cy + 16, 32, 25,
                               Act::SetEnum, 2, "log.size_unit");
                     }
-                    r.text(it.key.c_str(), cxRight, cy + 44, 9.5f, t.Line3, FW::Regular,
-                           Align::Right);
+                } else if (it.key == "ui.font_family") {
+                    // 界面字体：下拉选择器（数据来自系统已安装字体）。
+                    //
+                    // 以前这一项不存在，字体写死在 FontBank 里（优先加载
+                    // `fonts/` 里的 Noto Sans CJK）。现在默认用系统字体，
+                    // 用户可以在这一项里换——列表来自 DirectWrite 枚举，
+                    // 不是手打字体名，避免打错字变成回退字体。
+                    const float bw = 268, bh = 25;
+                    const float bx = cxRight - bw;
+                    const bool hov = (a.st.mouseX >= bx && a.st.mouseX < bx + bw &&
+                                      a.st.mouseY >= cy + 16 && a.st.mouseY < cy + 16 + bh);
+                    r.fill(bx, cy + 16, bw, bh, hov ? t.Hover : t.Card, 5);
+                    r.stroke(bx, cy + 16, bw, bh, a.st.fontMenuOpen ? t.Lime : t.Line, 5, 1);
+
+                    // 显示"实际生效的族名"，回退时用橙色标出来
+                    // 空值 = 跟随系统：把"实际生效的族名"也显示出来，
+                    // 否则用户只看到「（系统默认）」不知道到底用的是哪个字体
+                    std::string shown = it.value.empty()
+                                            ? ("（系统默认）" + (r.fontFamily().empty()
+                                                                     ? std::string()
+                                                                     : " " + r.fontFamily()))
+                                            : it.value;
+                    const bool fellBack = (a.st.uiFontFamily != it.value);
+                    r.text(shown.c_str(), bx + 10, cy + 33, 11.5f,
+                           fellBack ? hex(0xC77B00) : t.Ink2, FW::Regular);
+                    // 右侧 ▾ 指示：用折线画，别用 "▾" 字符——
+                    // 系统字体（微软雅黑）里没有这个码位，会显示成方框
+                    {
+                        const float acx = bx + bw - 13, acy = cy + 28, ar = 3.6f;
+                        std::vector<SkPoint> tri = {
+                            SkPoint::Make(acx - ar, acy - ar * 0.5f),
+                            SkPoint::Make(acx, acy - ar * 0.5f + ar),
+                            SkPoint::Make(acx + ar, acy - ar * 0.5f)};
+                        r.polyline(tri, t.Ink3, 1.4f);
+                    }
+                    a.hit("font-btn", bx, cy + 16, bw, bh, Act::FontMenu, 0, it.key);
+                    a.st.fontMenuX = bx;
+                    a.st.fontMenuY = cy + 44;
+
+                    // 说明文字：选中项实际生效的名字（回退时提示清楚）
+                    if (fellBack) {
+                        r.text("（该字体不可用，已回退到系统默认）", cxRight, cy + 44, 9.5f,
+                               hex(0xC77B00), FW::Regular, Align::Right);
+                    } else {
+                    }
                 } else if (it.type == "path" || it.type == "dir" || it.type == "string") {
                     float pw2 = 268;
                     const char* ph = (it.type == "path") ? "<软件根>\\…"
@@ -369,8 +568,6 @@ void drawSettings(App& a) {
                         a.st.volMenuX = bxv;
                         a.st.volMenuY = cy + 44;
                     }
-                    r.text(it.key.c_str(), cxRight, cy + 44, 9.5f, t.Line3, FW::Regular,
-                           Align::Right);
                 }
 
                 // 危险项警示
@@ -441,6 +638,88 @@ void drawSettings(App& a) {
                        tight ? hex(0xD9534F) : t.Faint, FW::Regular);
             }
             a.hit("vol-menu", vmx + 4, iy, vmw - 8, rowH - 4, Act::VolPick, (int64_t)i);
+        }
+    }
+
+    // ── 语言下拉（设置页这一行用的浮层；底部栏那套在 drawSidebar 里）
+    if (a.st.langMenuOpen && a.st.langMenuFromSettings) {
+        drawLangMenu(a, a.st.langMenuX, a.st.langMenuY, 268);
+    }
+
+    // ── 界面字体下拉（浮层）：列表来自系统已安装字体
+    //
+    // 系统字体可能上百个，所以只显示固定行数 + 滚轮滚动；当前选中的那项
+    // 用高亮标出来。列表在 App::onClick 里由 Act::FontMenu 填充并缓存。
+    if (a.st.fontMenuOpen) {
+        const auto& fams = a.st.fontFamiliesCache;
+        const float rowH = 28, fmw = 300;
+        const int visible = 10;                       // 一屏最多 10 行
+        const int total = (int)fams.size();
+        // +1 是顶部固定的「（系统默认）」行：它永远可见，否则列表滚到中间时
+        // 用户没法回到默认（字体可能有 60+ 个）。
+        const float fmh = 8.0f + (float)(std::min(visible, std::max(1, total)) + 1) * rowH;
+        const float fmx = a.st.fontMenuX;
+        const float fmy = a.st.fontMenuY;
+        r.fill(fmx, fmy, fmw, fmh, t.Card, 9);
+        r.stroke(fmx, fmy, fmw, fmh, t.Line3, 9, 1);
+        // 面板本身登记一个命中区（Act::None = 吞掉点击但不动作），
+        // 这样"点面板空白处"不会把下拉关掉（关闭逻辑见 App::onClick）
+        a.hit("font-menu", fmx, fmy, fmw, fmh, Act::None);
+
+        // ── 顶部固定行：跟随系统默认
+        {
+            const float iy = fmy + 4.0f;
+            const bool sel = a.st.uiFontFamily.empty();
+            const bool hov = (a.st.mouseX >= fmx && a.st.mouseX < fmx + fmw &&
+                              a.st.mouseY >= iy && a.st.mouseY < iy + rowH - 2);
+            if (hov) r.fill(fmx + 4, iy, fmw - 8, rowH - 2, t.Hover, 5);
+            if (sel) r.fill(fmx + 4, iy, fmw - 8, rowH - 2, t.LimeBg, 5);
+            r.text("（系统默认）", fmx + 14, iy + 18, 11.5f, sel ? t.Lime : t.Ink2,
+                   sel ? FW::Medium : FW::Regular);
+            if (sel) {
+                const float gx = fmx + fmw - 18, gy = iy + 13;
+                std::vector<SkPoint> ck = {SkPoint::Make(gx - 4, gy),
+                                           SkPoint::Make(gx - 1.2f, gy + 3),
+                                           SkPoint::Make(gx + 4, gy - 3.5f)};
+                r.polyline(ck, t.Lime, 1.6f);
+            }
+            a.hit("font-item", fmx + 4, iy, fmw - 8, rowH - 2, Act::FontPick, (int64_t)-1);
+            // 分隔线
+            r.fill(fmx + 8, iy + rowH - 1, fmw - 16, 1, t.Line, 0);
+        }
+
+        if (total == 0) {
+            r.text("没有读到系统字体", fmx + 14, fmy + 4 + rowH + 20, 11, t.Muted, FW::Regular);
+        } else {
+            const int first = std::clamp((int)(a.st.fontMenuScroll / rowH), 0,
+                                         std::max(0, total - visible));
+            const int last = std::min(total, first + visible);
+            for (int i = first; i < last; i++) {
+                // +1：给顶部固定行让位
+                const float iy = fmy + 4.0f + (float)(i - first + 1) * rowH;
+                const bool sel = (fams[(size_t)i] == a.st.uiFontFamily);
+                const bool hov = (a.st.mouseX >= fmx && a.st.mouseX < fmx + fmw &&
+                                  a.st.mouseY >= iy && a.st.mouseY < iy + rowH - 2);
+                if (hov) r.fill(fmx + 4, iy, fmw - 8, rowH - 2, t.Hover, 5);
+                if (sel) r.fill(fmx + 4, iy, fmw - 8, rowH - 2, t.LimeBg, 5);
+                // 每行**用该字体自身渲染**（直接看到效果），选中/悬停用不同颜色
+                r.textWithFace(fams[(size_t)i].c_str(), fmx + 14, iy + 18, 12.5f,
+                               sel ? t.Lime : t.Ink, r.faceForFamily(fams[(size_t)i]));
+                if (sel) {
+                    // 勾选标记用折线画：系统字体里没有 "✓" 这个码位
+                    const float gx = fmx + fmw - 18, gy = iy + 13;
+                    std::vector<SkPoint> ck = {SkPoint::Make(gx - 4, gy),
+                                               SkPoint::Make(gx - 1.2f, gy + 3),
+                                               SkPoint::Make(gx + 4, gy - 3.5f)};
+                    r.polyline(ck, t.Lime, 1.6f);
+                }
+                a.hit("font-item", fmx + 4, iy, fmw - 8, rowH - 2, Act::FontPick, (int64_t)i);
+            }
+            // 还有更多时的提示
+            if (last < total) {
+                r.text(("▼ 还有 " + std::to_string(total - last) + " 项，滚轮继续").c_str(),
+                       fmx + fmw * 0.5f, fmy + fmh - 6, 9, t.Faint, FW::Regular, Align::Center);
+            }
         }
     }
 }

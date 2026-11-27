@@ -705,11 +705,25 @@ pub fn review_counts(conn: &Connection) -> (i64, i64, i64) {
 /// 教训：**"合并查询"不等于"更快"**。判断依据是能否用上索引，
 /// 不是 SQL 语句的条数。以后要改这里，先跑 `EXPLAIN QUERY PLAN` 验证。
 pub fn trend14(conn: &Connection) -> [i32; 14] {
+    let v = trend_n(conn, 14);
     let mut out = [0i32; 14];
+    for (i, n) in v.into_iter().enumerate().take(14) {
+        out[i] = n;
+    }
+    out
+}
+
+/// 近 `days` 天每日变更总数（下标 0 = 最早，末尾 = 今天）。
+///
+/// 报表页支持 7 / 14 / 30 天切换，所以长度跟着 `days` 走；
+/// 每格仍然是一次带 `ix_changes_ts` 的范围查询。
+pub fn trend_n(conn: &Connection, days: u32) -> Vec<i32> {
+    let n_days = days.clamp(1, 90) as i64;
+    let mut out = vec![0i32; n_days as usize];
     let now_ms = chrono_now_ms();
     let day_ms: i64 = 86_400_000;
-    for i in 0..14 {
-        let end = now_ms - (13 - i as i64) * day_ms;
+    for i in 0..n_days {
+        let end = now_ms - (n_days - 1 - i) * day_ms;
         let start = end - day_ms;
         let n: i64 = conn
             .query_row(
@@ -718,7 +732,71 @@ pub fn trend14(conn: &Connection) -> [i32; 14] {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        out[i] = n as i32;
+        out[i as usize] = n as i32;
+    }
+    out
+}
+
+/// 近 `days` 天分类型趋势：`[新增, 修改, 删除]`，每条长度 = `days`。
+pub fn kind_trend_n(conn: &Connection, days: u32) -> [Vec<i32>; 3] {
+    let n_days = days.clamp(1, 90) as i64;
+    let mut out = [
+        vec![0i32; n_days as usize],
+        vec![0i32; n_days as usize],
+        vec![0i32; n_days as usize],
+    ];
+    let now_ms = chrono_now_ms();
+    let day_ms: i64 = 86_400_000;
+    let kinds = [1i64, 2, 3];
+    for i in 0..n_days {
+        let end = now_ms - (n_days - 1 - i) * day_ms;
+        let start = end - day_ms;
+        for (k, kind) in kinds.iter().enumerate() {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM changes WHERE ts>=?1 AND ts<?2 AND kind=?3",
+                    params![start, end, kind],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            out[k][i as usize] = n as i32;
+        }
+    }
+    out
+}
+
+/// 上一周期（紧邻当前 `days` 天之前的那 `days` 天）的分类计数 `[新增,修改,删除,改名]`。
+///
+/// 报表 KPI 的「较上期 ±%」用；上一周期为 0 时前端显示「—」而不是除零。
+pub fn kind_counts_prev(conn: &Connection, days: u32) -> [i64; 4] {
+    let n_days = days.clamp(1, 90) as i64;
+    let now_ms = chrono_now_ms();
+    let day_ms: i64 = 86_400_000;
+    let end = now_ms - n_days * day_ms;
+    let start = end - n_days * day_ms;
+    kind_counts_range(conn, start, end)
+}
+
+/// 指定时间窗内的分类计数 `[新增,修改,删除,改名]`。
+fn kind_counts_range(conn: &Connection, start: i64, end: i64) -> [i64; 4] {
+    let mut out = [0i64; 4];
+    if let Ok(mut st) = conn.prepare(
+        "SELECT kind, COUNT(*) FROM changes WHERE ts>=?1 AND ts<?2 GROUP BY kind",
+    ) {
+        if let Ok(rows) = st.query_map(params![start, end], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            for (k, n) in rows.flatten() {
+                let idx = match k {
+                    1 => 0,
+                    2 => 1,
+                    3 => 2,
+                    4 => 3,
+                    _ => continue,
+                };
+                out[idx] = n;
+            }
+        }
     }
     out
 }
@@ -1241,6 +1319,99 @@ pub fn hash_expired(
     rows.collect()
 }
 
+
+/// 近 14 天**分类型**的每日变更数：[[新增], [修改], [删除]]（各 14 个点）。
+///
+/// 报表页的趋势图要画堆叠柱，只有总数不够。仍然按天循环查（每段都走
+/// `ix_changes_ts` 范围扫），14×3 次小查询比一次 GROUP BY 全表扫快。
+pub fn kind_trend14(conn: &Connection) -> [[i32; 14]; 3] {
+    let mut out = [[0i32; 14]; 3];
+    let now_ms = chrono_now_ms();
+    let day_ms: i64 = 86_400_000;
+    let kinds = [1i64, 2, 3]; // 1=新增 2=修改 3=删除（4=改名，报表里单列）
+    for i in 0..14 {
+        let end = now_ms - (13 - i as i64) * day_ms;
+        let start = end - day_ms;
+        for (k, kind) in kinds.iter().enumerate() {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM changes WHERE ts>=?1 AND ts<?2 AND kind=?3",
+                    params![start, end, kind],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            out[k][i] = n as i32;
+        }
+    }
+    out
+}
+
+/// 热点统计结果类型别名（避免 clippy::type_complexity）
+pub type HotspotList = Vec<(String, i64)>;
+
+/// 报表用热点统计：返回 (扩展名 Top5, 目录 Top5)，均为 (名称, 变更数) 降序。
+///
+/// 一次查询最近 N 天的路径（上限 2 万行，避免超大库把报表拖慢），
+/// 在 Rust 里做两次聚合：
+///   · 扩展名：取最后一个 '.' 之后、长度 ≤ 6 的字母数字，转小写；否则记"(无扩展名)"
+///   · 目录  ：取路径前 4 段（如 `C:\Users\张三\AppData\Local`），再长的截断
+pub fn hotspots(conn: &Connection, since_ts: i64, limit_rows: i64) -> (HotspotList, HotspotList) {
+    use std::collections::HashMap;
+
+    let mut ext: HashMap<String, i64> = HashMap::new();
+    let mut dir: HashMap<String, i64> = HashMap::new();
+
+    if let Ok(mut st) = conn.prepare(
+        "SELECT new_path FROM changes WHERE ts>=?1 ORDER BY ts DESC LIMIT ?2",
+    ) {
+        if let Ok(rows) = st.query_map(params![since_ts, limit_rows], |r| r.get::<_, String>(0)) {
+            for path in rows.flatten() {
+                // 扩展名
+                let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+                let e = match name.rfind('.') {
+                    Some(pos) if pos + 1 < name.len() && name.len() - pos - 1 <= 6 => {
+                        let s = &name[pos + 1..];
+                        if s.chars().all(|c| c.is_ascii_alphanumeric()) {
+                            s.to_ascii_lowercase()
+                        } else {
+                            "(无扩展名)".to_string()
+                        }
+                    }
+                    _ => "(无扩展名)".to_string(),
+                };
+                *ext.entry(e).or_insert(0) += 1;
+
+                // 目录前缀（前 3 段）
+                let mut parts: Vec<&str> = Vec::new();
+                for seg in path.split(['\\', '/']) {
+                    if seg.is_empty() {
+                        continue;
+                    }
+                    parts.push(seg);
+                    if parts.len() == 4 {
+                        break;
+                    }
+                }
+                let d = if parts.is_empty() {
+                    "(未知)".to_string()
+                } else {
+                    parts.join("\\")
+                };
+                *dir.entry(d).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut e: Vec<(String, i64)> = ext.into_iter().collect();
+    e.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    e.truncate(5);
+
+    let mut d: Vec<(String, i64)> = dir.into_iter().collect();
+    d.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    d.truncate(5);
+
+    (e, d)
+}
 /// 近 N 天各类变更计数：[新增, 修改, 删除, 改名]
 pub fn kind_counts(conn: &Connection, since_ts: i64) -> [i64; 4] {
     let mut out = [0i64; 4];
@@ -1462,5 +1633,69 @@ mod tests {
         // LIKE 通配符必须转义：搜 `%` 不能返回全部
         assert_eq!(load_review_cards_q(&c, 20, "risk", "%", -1).unwrap().len(), 0);
         assert_eq!(load_review_cards_q(&c, 20, "risk", "_", -1).unwrap().len(), 0);
+    }
+    /// 分类型趋势：14 天 × 3 类，且今天这一格必须落在最后一列。
+    ///
+    /// 这个函数是报表堆叠柱的唯一数据源，之前没有任何单测 —— 一旦查询里
+    /// 的时间窗写反（`(13 - i)` 写成 `i`），柱子会整体镜像，界面上看不出错，
+    /// 但"今天"会显示成 14 天前。
+    #[test]
+    fn kind_trend14_buckets_by_day_and_kind() {
+        let c = mem();
+        let now = chrono_now_ms();
+        let day = 86_400_000i64;
+        // 今天：新增 2 条、修改 1 条；3 天前：删除 1 条；20 天前：不该进窗口
+        let ins = |ts: i64, kind: i64, path: &str| {
+            c.execute(
+                "INSERT INTO changes(ts,kind,file_id,new_path) VALUES(?1,?2,0,?3)",
+                params![ts, kind, path],
+            )
+            .unwrap();
+        };
+        ins(now - 1_000, 1, "a.txt");
+        ins(now - 2_000, 1, "b.txt");
+        ins(now - 3_000, 2, "c.txt");
+        ins(now - 3 * day - day / 2, 3, "d.txt");  // 3.5 天前，避开桶边界
+        ins(now - 20 * day, 1, "old.txt");
+
+        let t = kind_trend14(&c);
+        assert_eq!(t[0][13], 2, "今天应有 2 条新增");
+        assert_eq!(t[0][10], 0, "3 天前没有新增");
+        assert_eq!(t[1][13], 1, "今天应有 1 条修改");
+        // 桶 i 覆盖 [now-(14-i)day, now-(13-i)day)：3.5 天前落在 i=10
+        assert_eq!(t[2][10], 1, "3.5 天前应有 1 条删除");
+        // 20 天前那条不能进任何一格
+        let total: i32 = t.iter().flat_map(|r| r.iter()).sum();
+        assert_eq!(total, 4, "窗口外的不计入，共 4 条");
+    }
+
+    /// 热点聚合：扩展名归一化（大小写 / 无扩展名）+ 目录按前 4 段截断。
+    #[test]
+    fn hotspots_normalizes_ext_and_truncates_dir() {
+        let c = mem();
+        let now = chrono_now_ms();
+        let ins = |path: &str| {
+            c.execute(
+                "INSERT INTO changes(ts,kind,file_id,new_path) VALUES(?1,1,0,?2)",
+                params![now - 1_000, path],
+            )
+            .unwrap();
+        };
+        ins(r"C:\Users\A\Desktop\a.TXT");
+        ins(r"C:\Users\A\Desktop\b.txt");
+        ins(r"C:\Users\A\Desktop\noext");
+        ins(r"C:\Users\A\Docs\deep\x.PNG");
+
+        let (exts, dirs) = hotspots(&c, now - 86_400_000, 1000);
+        // txt 两票、png 一票、无扩展名一票，且大小写已归一
+        assert_eq!(exts[0], ("txt".to_string(), 2));
+        assert!(exts.iter().any(|(k, v)| k == "png" && *v == 1));
+        assert!(exts.iter().any(|(k, _)| k == "(无扩展名)"));
+        // 目录按前 4 段：Desktop 下有 3 个文件，应排第一
+        assert_eq!(dirs[0], (r"C:\Users\A\Desktop".to_string(), 3));
+        // 只保留前 4 段，第 5 段（deep）被丢掉
+        assert!(dirs.iter().any(|(k, _)| k == r"C:\Users\A\Docs"));
+        // 截断到 4 段，不能把整个路径当目录名
+        assert!(!dirs.iter().any(|(k, _)| k.contains("a.TXT")));
     }
 }

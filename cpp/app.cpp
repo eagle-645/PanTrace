@@ -30,6 +30,61 @@ static int hitSplitter(float x, float y) {
 namespace pt {
 
 // ════════════════════════════════════════════════
+// 界面语言（ui.language）
+// ════════════════════════════════════════════════
+
+const LangOption* langOptions() {
+    // 顺序即菜单顺序，也是 Act::LangPick 的 arg：
+    //   0 = 跟随系统（默认） / 1 = 简体中文 / 2 = 繁體中文 / 3 = English
+    static const LangOption kOpts[] = {
+        {"system", "使用系统设置", "推荐"},
+        {"zh-CN", "简体中文", ""},
+        {"zh-TW", "繁體中文", "待译"},
+        {"en", "English", "待译"},
+    };
+    return kOpts;
+}
+
+int langOptionCount() { return 4; }
+
+int langIndexOf(const std::string& code) {
+    for (int i = 0; i < langOptionCount(); i++) {
+        if (code == langOptions()[i].code) return i;
+    }
+    return 0;
+}
+
+std::string systemLanguage() {
+    // GetUserDefaultUILanguage = 用户界面语言（不是区域格式），
+    // 与"界面显示什么语言"最贴近。
+    const LANGID id = GetUserDefaultUILanguage();
+    if (PRIMARYLANGID(id) == LANG_CHINESE) {
+        switch (SUBLANGID(id)) {
+            case SUBLANG_CHINESE_TRADITIONAL:
+            case SUBLANG_CHINESE_HONGKONG:
+            case SUBLANG_CHINESE_MACAU:
+                return "zh-TW";
+            default:
+                return "zh-CN";   // 简体（含新加坡）
+        }
+    }
+    return "en";
+}
+
+std::string effectiveLanguage(const std::string& selected) {
+    if (selected.empty() || selected == "system") return systemLanguage();
+    return selected;
+}
+
+/// 语言中文名（给提示文案用）
+const char* langDisplayName(const std::string& code) {
+    if (code == "zh-CN") return "简体中文";
+    if (code == "zh-TW") return "繁體中文";
+    if (code == "en") return "English";
+    return "简体中文";
+}
+
+// ════════════════════════════════════════════════
 // 工具
 // ════════════════════════════════════════════════
 
@@ -521,8 +576,53 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 // ════════════════════════════════════════════════
 
 void App::loadDemo() {
+    demoMode = true;
     const int64_t now = (int64_t)time(nullptr);
     const int64_t t0 = now - 2 * 60;   // 约"2 分钟前"
+
+    // ── 屏 06 报表样例
+    //
+    // 设计稿需要有"有起伏"的曲线才看得出效果；真实库里往往只有一天的几百条，
+    // 画出来就一根柱子看不出设计意图。仅 --demo 生效，不写数据库。
+    {
+        report = ReportData();
+        report.days = 7;
+        // 30 天样例；--demo 默认窗口 14 天，只取尾部 14 个
+        static const int kAdd[30] = {12, 8, 21, 34, 18, 9, 6, 15, 26, 41, 22, 11, 7, 168, 14,
+                                     9,  23, 31, 16, 8,  5, 12, 29, 36, 19, 10, 6, 18, 27, 44};
+        static const int kMod[30] = {3, 2, 6, 9, 5, 3, 2, 4, 7, 11, 6, 3, 2, 38, 5,
+                                     3, 8, 10, 6, 4, 2, 5, 9, 12, 7, 4, 3, 6, 8, 13};
+        static const int kDel[30] = {1, 0, 2, 4, 2, 1, 1, 2, 3, 5, 3, 1, 1, 15, 2,
+                                     1, 3, 4, 2, 1, 1, 2, 4, 5, 3, 1, 1, 3, 4, 6};
+        for (int i = 16; i < 30; i++) {
+            report.kindTrend[0].push_back(kAdd[i]);
+            report.kindTrend[1].push_back(kMod[i]);
+            report.kindTrend[2].push_back(kDel[i]);
+            report.trend.push_back(kAdd[i] + kMod[i] + kDel[i]);
+        }
+        report.kinds[0] = 378;
+        report.kinds[1] = 96;
+        report.kinds[2] = 31;
+        report.kinds[3] = 12;
+        report.verdicts = {
+            {"high", 18}, {"mid", 42}, {"low", 96}, {"whitelist", 210}, {"noise", 12}};
+        report.exts = {{"dll", 118}, {"tmp", 74}, {"png", 46}, {"log", 29}, {"ini", 11}};
+        report.dirs = {{"C:\\Users\\Chen\\AppData\\Local", 199},
+                       {"C:\\Users\\Chen\\Pictures", 73},
+                       {"C:\\Users\\Chen\\Desktop", 71},
+                       {"C:\\Users\\Chen\\Documents", 32},
+                       {"C:\\Users\\Chen\\Downloads", 21}};
+        report.dbMb = 46;
+        report.baseline = 345607;
+        report.changes = 517;
+        report.hashCount = 288;
+        report.hashBytes = 1234567890;
+        // 上一周期（环比）：故意做出一升一降，方便看 +/- 效果
+        report.prev[0] = 331;
+        report.prev[1] = 88;
+        report.prev[2] = 47;
+        report.prev[3] = 9;
+    }
 
     summary = Summary{};
     summary.prevAdd = 1604;
@@ -1330,7 +1430,15 @@ void App::onMouseWheel(float x, float y, int delta) {
             st.listScroll = std::clamp(st.listScroll + d, 0.0f, maxScroll);
         }
     } else if (st.screen == Screen::Settings) {
-        st.setScroll = std::max(0.0f, st.setScroll + d);
+        // 字体下拉展开时，滚轮优先滚列表（否则会滚页面，列表里看不到后面的字体）
+        if (st.fontMenuOpen) {
+            const int total = (int)st.fontFamiliesCache.size();
+            const int visible = 10;
+            const float maxOff = std::max(0.0f, (float)(total - visible) * 28.0f);
+            st.fontMenuScroll = std::clamp(st.fontMenuScroll + d, 0.0f, maxOff);
+        } else {
+            st.setScroll = std::max(0.0f, st.setScroll + d);
+        }
     } else if (st.screen == Screen::Review) {
         // 待复核卡片列表可滚动（以前写死只画 4 张，多出来的看不到）
         const float visH = std::max(100.0f, layout::StatusY - 220.0f - 103.0f);
@@ -1900,6 +2008,56 @@ void App::refreshList() {
 }
 
 void App::refreshReport() {
+    // --demo：不拉真实数据，按当前窗口长度**重新生成**样例
+    // （这样切 7/14/30 天都能看到"有起伏"的曲线，也才看得出设计效果）
+    if (demoMode) {
+        const int nd = std::clamp(st.reportDays, 7, 30);
+        report = ReportData();
+        report.days = nd;
+        // 固定波形：按天序号取模，保证不同窗口形状一致、可复现
+        for (int i = 0; i < nd; i++) {
+            const int add = 6 + (i * 37) % 41;
+            const int mod = 2 + (i * 13) % 11;
+            const int del = (i * 7) % 6;
+            report.kindTrend[0].push_back(add);
+            report.kindTrend[1].push_back(mod);
+            report.kindTrend[2].push_back(del);
+            report.trend.push_back(add + mod + del);
+        }
+        // KPI 必须与趋势图**同口径**：直接按波形求和，不能各算一套
+        // （否则出现"图上是 264 条、卡上写 378 条"的自相矛盾）
+        int64_t sAdd = 0, sMod = 0, sDel = 0;
+        for (int i = 0; i < nd; i++) {
+            sAdd += report.kindTrend[0][(size_t)i];
+            sMod += report.kindTrend[1][(size_t)i];
+            sDel += report.kindTrend[2][(size_t)i];
+        }
+        const int64_t S = sAdd + sMod + sDel;
+        report.kinds[0] = sAdd;
+        report.kinds[1] = sMod;
+        report.kinds[2] = sDel;
+        report.kinds[3] = S / 30;
+        // 上一周期：整体按 88% / 118% 造两个方向，保证环比既有 + 也有 -
+        report.prev[0] = sAdd * 88 / 100;
+        report.prev[1] = sMod * 118 / 100;
+        report.prev[2] = sDel * 130 / 100;
+        report.prev[3] = S / 40;
+        report.verdicts = {
+            {"high", 18}, {"mid", 42}, {"low", 96}, {"whitelist", 210}, {"noise", 12}};
+        report.exts = {{"dll", 118}, {"tmp", 74}, {"png", 46}, {"log", 29}, {"ini", 11}};
+        report.dirs = {{"C:\\Users\\Chen\\AppData\\Local", 199},
+                       {"C:\\Users\\Chen\\Pictures", 73},
+                       {"C:\\Users\\Chen\\Desktop", 71},
+                       {"C:\\Users\\Chen\\Documents", 32},
+                       {"C:\\Users\\Chen\\Downloads", 21}};
+        report.dbMb = 46;
+        report.baseline = 345607;
+        report.changes = S;
+        report.hashCount = S * 56 / 100;
+        report.hashBytes = 1234567890;
+        return;
+    }
+    // --demo：保留 loadDemo 里的报表样例，但窗口切换仍要生效（否则看不出 7/14/30 的差异）
     std::string js;
     for (int attempt = 0; attempt < 3; attempt++) {
         int32_t need = pt_get_report_size();
@@ -1917,16 +2075,47 @@ void App::refreshReport() {
     Json j = Json::parse(js);
     report = ReportData();
     report.days = (int)j["days"].asInt();
-    const Json& tr = j["trend14"];
-    for (size_t i = 0; i < tr.size() && i < 14; i++) report.trend14[i] = (int)tr.at(i).asInt();
+    if (report.days <= 0) report.days = 7;
+    // 趋势长度跟着 days 走（7 / 14 / 30），不再固定 14
+    const Json& tr = j["trend"];
+    report.trend.clear();
+    report.trend.reserve(tr.size());
+    for (size_t i = 0; i < tr.size(); i++) report.trend.push_back((int)tr.at(i).asInt());
     report.kinds[0] = j["kinds"]["add"].asInt();
     report.kinds[1] = j["kinds"]["mod"].asInt();
     report.kinds[2] = j["kinds"]["del"].asInt();
     report.kinds[3] = j["kinds"]["ren"].asInt();
+    // 上一周期（KPI 环比用）
+    if (j["prev"].isObj()) {
+        report.prev[0] = j["prev"]["add"].asInt();
+        report.prev[1] = j["prev"]["mod"].asInt();
+        report.prev[2] = j["prev"]["del"].asInt();
+        report.prev[3] = j["prev"]["ren"].asInt();
+    }
+    // 分类型趋势（3 条序列：新增 / 修改 / 删除，长度 = days）
+    const Json& kt = j["kind_trend"];
+    for (size_t k = 0; k < kt.size() && k < 3; k++) {
+        const Json& row = kt.at(k);
+        report.kindTrend[k].clear();
+        for (size_t i = 0; i < row.size(); i++) {
+            report.kindTrend[k].push_back((int)row.at(i).asInt());
+        }
+    }
     const Json& vd = j["verdicts"];
     for (size_t i = 0; i < vd.size(); i++) {
         report.verdicts.emplace_back(vd.at(i)["key"].asStr(), vd.at(i)["count"].asInt());
     }
+    // 热点：后端给的是 [[名称, 数量], ...]
+    auto readPairs = [](const Json& arr, std::vector<std::pair<std::string, int64_t>>& out) {
+        for (size_t i = 0; i < arr.size(); i++) {
+            const Json& e = arr.at(i);
+            if (e.isArr() && e.size() >= 2) {
+                out.emplace_back(e.at(0).asStr(), e.at(1).asInt());
+            }
+        }
+    };
+    readPairs(j["exts"], report.exts);
+    readPairs(j["dirs"], report.dirs);
     report.dbMb = j["storage"]["db_mb"].asInt();
     report.baseline = j["storage"]["baseline"].asInt();
     report.changes = j["storage"]["changes"].asInt();
@@ -1944,18 +2133,20 @@ void App::onClick(float x, float y) {
     st.batchArm = 0;
 
     // 判定 / 时间 / 盘符 下拉：点菜单外关闭
-    if (st.verdictMenuOpen || st.rangeMenuOpen || st.volMenuOpen) {
+    if (st.verdictMenuOpen || st.rangeMenuOpen || st.volMenuOpen || st.fontMenuOpen) {
         bool inside = false;
         for (auto& it : hits) {
             if ((it.id == "vd-menu" || it.id == "rg-menu" || it.id == "vol-menu" ||
-                 it.id == "vd-btn" || it.id == "rg-btn" || it.id == "vol-btn") &&
+                 it.id == "font-menu" || it.id == "font-item" ||
+                 it.id == "vd-btn" || it.id == "rg-btn" || it.id == "vol-btn" ||
+                 it.id == "font-btn") &&
                 it.contains(x, y)) {
                 inside = true;
                 break;
             }
         }
         if (!inside) {
-            st.verdictMenuOpen = st.rangeMenuOpen = st.volMenuOpen = false;
+            st.verdictMenuOpen = st.rangeMenuOpen = st.volMenuOpen = st.fontMenuOpen = false;
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
     }
@@ -2063,14 +2254,72 @@ void App::onClick(float x, float y) {
                 applyTheme(!st.dark);
                 setSetting("ui.theme", st.dark ? "dark" : "light", nullptr);
                 break;
+            case Act::ReportHotspot: {
+                // 点报表里的热点目录/扩展名 → 回概览页，把该值塞进搜索框做过滤。
+                // 目录是前缀匹配、扩展名是后缀匹配，都靠概览页现有的 LIKE 查询。
+                if (it->sarg.empty()) break;
+                st.screen = Screen::Overview;
+                st.navSel = 0;
+                st.viewMode = ViewMode::List;
+                st.listScroll = 0;
+                st.searchText = it->sarg;
+                st.searchCaret = (int)st.searchText.size();
+                st.searchSelFrom = 0;
+                st.searchSelTo = st.searchCaret;
+                st.searchBox = "top";
+                refreshChanges();
+                setToast((it->arg == 0 ? "筛选目录：" : "筛选类型：") + it->sarg);
+                break;
+            }
+            case Act::ReportRange: {
+                const int d = (int)it->arg;
+                if (pt_set_report_days(d) == 0) {
+                    st.reportDays = d;
+                    // demo 模式会按新窗口重建样例；真实模式从后端重新取数
+                    refreshReport();
+                    setToast("报表时间窗：" + std::to_string(d) + " 天");
+                }
+                break;
+            }
+            case Act::LangMenu:
+                // 两个入口共用一套菜单：设置页「语言」行的按钮（向下展开）
+                // 和底部栏地球按钮（向上展开）。用点击来源区分锚点，
+                // 不能靠"上一帧画到哪"判断 —— 那会出现两套菜单同帧叠画。
+                st.langMenuOpen = !st.langMenuOpen;
+                st.langMenuFromSettings = (it->id == "lang-row");
+                st.skinMenuOpen = false;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            case Act::LangPick: {
+                const int lidx = (int)it->arg;
+                if (lidx < 0 || lidx >= langOptionCount()) break;
+                const LangOption& o = langOptions()[lidx];
+                st.uiLanguage = o.code;
+                st.langMenuOpen = false;
+                setSetting("ui.language", st.uiLanguage, nullptr);
+                // 翻译还没接：非简体明确告知，别让人以为点了没反应。
+                if (lidx == 0) {
+                    setToast(std::string("界面语言：跟随系统（当前 ") +
+                             langDisplayName(effectiveLanguage(st.uiLanguage)) + "）");
+                } else if (lidx == 1) {
+                    setToast("界面语言：简体中文");
+                } else {
+                    setToast(std::string(o.label) +
+                             " 界面尚未翻译，当前仍按简体中文显示（选择已保存）");
+                }
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            }
             case Act::SkinMenu:
                 st.skinMenuOpen = !st.skinMenuOpen;
+                st.langMenuOpen = false;
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 break;
             case Act::SkinPick: {
                 Skin sk = skinAt((int)it->arg);
                 st.skin = sk;
                 st.skinMenuOpen = false;
+                st.langMenuOpen = false;
                 applySkin(sk);
                 persistUiState();
                 break;
@@ -2474,6 +2723,54 @@ void App::onClick(float x, float y) {
                 st.verdictMenuOpen = !st.verdictMenuOpen;
                 st.rangeMenuOpen = false;
                 break;
+            case Act::FontMenu: {
+                // 首次打开时枚举一次系统字体（几十毫秒 → 缓存起来别每帧枚举）
+                if (st.fontFamiliesCache.empty()) {
+                    st.fontFamiliesCache = r.fontFamilies();
+                    if (st.fontFamiliesCache.empty()) {
+                        setToast("没读到系统字体列表，请检查系统字体库");
+                        break;
+                    }
+                    // 列表里**不放**"（系统默认）"：它由设置页固定画在第一行
+                    // （arg = -1），这样滚到中间时也能一键回到默认。
+                }
+                st.fontMenuOpen = !st.fontMenuOpen;
+                if (st.fontMenuOpen) {
+                    // 打开时把当前选中项滚到可见位置
+                    const auto& fams = st.fontFamiliesCache;
+                    for (size_t i = 0; i < fams.size(); i++) {
+                        if (fams[i] == st.uiFontFamily) {
+                            st.fontMenuScroll = std::max(0.0f, (float)i * 28.0f - 28.0f);
+                            break;
+                        }
+                    }
+                }
+                // 同时收起其它浮层，避免叠在一起
+                st.volMenuOpen = false;
+                st.verdictMenuOpen = false;
+                st.rangeMenuOpen = false;
+                break;
+            }
+            case Act::FontPick: {
+                std::string val;
+                if (it->arg < 0) {
+                    // arg = -1：设置页顶部固定的「（系统默认）」行
+                    val = std::string();
+                } else {
+                    if (it->arg >= (int64_t)st.fontFamiliesCache.size()) break;
+                    val = st.fontFamiliesCache[(size_t)it->arg];
+                }
+                st.uiFontFamily = val;
+                st.fontMenuOpen = false;
+                r.setFontFamily(val);
+                setSetting("ui.font_family", val, nullptr);
+                if (!val.empty() && r.fontFamily() != val) {
+                    setToast("系统里没有「" + val + "」，已回退到 " + r.fontFamily());
+                } else {
+                    setToast("界面字体已切换为 " + (val.empty() ? std::string("系统默认") : val));
+                }
+                break;
+            }
             case Act::RangeMenu:
                 st.rangeMenuOpen = !st.rangeMenuOpen;
                 st.verdictMenuOpen = false;
@@ -3032,11 +3329,18 @@ void App::applyUiSettings() {
             // 0 = 折叠即完全收起；1..20 = 预览几行
             st.uiGroupPreview = std::clamp(atoi(val.c_str()), 0, 20);
         } else if (key == "ui.language") {
-            st.uiLanguage = val;
+            // zh-CN / zh-TW / en。本版只有 zh-CN 真正翻译完，其余先存着。
+            st.uiLanguage = val.empty() ? "zh-CN" : val;
         } else if (key == "ui.hidpi") {
             st.uiHiDpi = (val != "false");
+        } else if (key == "ui.font_family") {
+            // 界面字体：空 = 系统默认；否则是系统字体族名（设置页下拉选的）
+            st.uiFontFamily = val;
         }
     }
+
+    // 界面字体落到 Renderer（内部族名没变会直接返回，不会每帧重建 typeface）
+    r.setFontFamily(st.uiFontFamily);
 
     // 字体缩放落到 Renderer 上：它改变的是"整体缩放"（fit_ = DPI × 字体缩放），
     // 字号与控件尺寸共用同一个系数，所以 150% 下不会出现文字撑破控件。

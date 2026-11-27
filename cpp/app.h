@@ -172,9 +172,16 @@ struct ListRowUI {
 
 // 统计报表（屏 05）
 struct ReportData {
-    int trend14[14]{};
-    int64_t kinds[4]{}; // 近 N 天：新增 / 修改 / 删除 / 改名
+    /// 每日总数 / 分类型趋势，长度 = days（7 / 14 / 30，由用户切换）
+    std::vector<int> trend;
+    /// 0=新增 1=修改 2=删除（改名不进堆叠图）
+    std::vector<int> kindTrend[3];
+    int64_t kinds[4]{};  // 本周期：新增 / 修改 / 删除 / 改名
+    int64_t prev[4]{};   // 上一周期，用于 KPI 环比
     std::vector<std::pair<std::string, int64_t>> verdicts;
+    /// 热点：扩展名 Top5 / 目录 Top5（降序）
+    std::vector<std::pair<std::string, int64_t>> exts;
+    std::vector<std::pair<std::string, int64_t>> dirs;
     int64_t dbMb = 0, baseline = 0, changes = 0, hashCount = 0, hashBytes = 0;
     int days = 7;
 };
@@ -284,8 +291,32 @@ struct AppState {
     // ui.group_preview_count：收起时预览几行。默认 **0 = 完全收起**
     // （组头 + 一行「显示更多 N 项」，不显示文件行；点开才显示内容）。
     int uiGroupPreview = 0;
-    // ui.language：界面语言（当前仅 zh-CN）
-    std::string uiLanguage = "zh-CN";
+    // ui.font_family：界面字体（系统字体族名；空 = 系统默认）
+    //
+    // 以前字体写死：优先加载软件根 `fonts/` 里的 Noto Sans CJK，系统字体只是
+    // 兜底。现在改成默认跟随系统，并允许在设置里从**系统已安装字体**中选。
+    // 这里存的是"用户选择值"，Renderer 里存的才是"实际生效的族名"
+    // （选了一个不存在的名字时会回退，见 FontBank::init）。
+    // 空串 = 跟随系统默认（设置页显示「（系统默认）」）
+    std::string uiFontFamily;
+    // 字体选择下拉：是否展开 / 滚动位置 / 列表缓存（枚举一次就够，几百项）
+    bool fontMenuOpen = false;
+    float fontMenuScroll = 0;
+    float fontMenuX = 0, fontMenuY = 0;
+    std::vector<std::string> fontFamiliesCache;
+    // 界面语言下拉（底部栏地球按钮 + 设置页「语言」行共用一套菜单）
+    //   langMenuFromSettings = false → 锚在底部栏上方
+    //   true                        → 锚在设置页控件下方
+    bool langMenuOpen = false;
+    bool langMenuFromSettings = false;
+    float langMenuX = 0, langMenuY = 0;
+    /// 报表时间窗（7 / 14 / 30 天），与后端 pt_set_report_days 同步
+    int reportDays = 7;
+    // ui.language：界面语言选择值
+    //   system  = 跟随 Windows 系统语言（默认）
+    //   zh-CN / zh-TW / en = 显式指定
+    // 翻译还没接，非简体先按简体渲染，但选择会保存。
+    std::string uiLanguage = "system";
     // ui.hidpi：是否跟随系统 DPI 缩放（默认开启）。
     // 关闭后强制按 100% 绘制：高分屏上界面变小、但一屏能看到更多行，
     // 也是排查"某显卡驱动下 DPI 缩放异常"的开关。
@@ -413,6 +444,14 @@ enum class Act {
     BatchConfirm, BatchIgnore,
     /// 点击检查器哈希框 → 复制完整 SHA-256（sarg = 原始哈希值）
     CopyHash,
+    /// 界面字体下拉：打开列表 / 选中某个系统字体（arg = 列表下标）
+    FontMenu, FontPick,
+    /// 界面语言下拉：打开列表 / 选中某个语言（arg = 0 简体 / 1 繁体 / 2 English）
+    LangMenu, LangPick,
+    /// 报表时间窗切换（arg = 7 / 14 / 30 天）
+    ReportRange,
+    /// 报表热点行点击（arg: 0=目录 / 1=扩展名；sarg = 过滤值）
+    ReportHotspot,
 };
 
 struct HitItem {
@@ -577,6 +616,8 @@ public:
 
     // --demo：用设计稿数据填充界面，便于和基准图逐像素比对（不写数据库）
     void loadDemo();
+    /// --demo 模式：报表页也用样例数据（真实库数据太稀时看不出设计效果）
+    bool demoMode = false;
 
     HWND hwnd() const { return hwnd_; }
 
@@ -600,6 +641,29 @@ void drawList(App& a);
 void drawReport(App& a);
 void drawScannerInspector(App& a);
 void drawInspector(App& a);
+
+// ── 界面语言（ui.language）
+//
+// 选项顺序固定：0 = 跟随系统（默认）、1 = 简体中文、2 = 繁體中文、3 = English。
+// 翻译还没接，后三种/英文先按简体渲染，但选择值会保存。
+struct LangOption {
+    const char* code;   // 存进 settings 的值
+    const char* label;  // 菜单里显示的名字
+    const char* note;   // 右侧小字（"待译" 之类），空 = 不显示
+};
+/// 语言选项表（4 项，顺序固定）
+const LangOption* langOptions();
+int langOptionCount();
+/// 选择值 → 选项下标（找不到返回 0 = 跟随系统）
+int langIndexOf(const std::string& code);
+/// Windows 系统语言（"zh-TW" / "zh-CN" / "en"）
+std::string systemLanguage();
+/// 实际生效的语言：选择是 system 时解析成系统语言
+std::string effectiveLanguage(const std::string& selected);
+/// 语言显示名（简体中文 / 繁體中文 / English）
+const char* langDisplayName(const std::string& code);
+/// 在 (x,y) 处画语言下拉菜单（向上/向下由调用方给锚点）
+void drawLangMenu(App& a, float x, float y, float w);
 
 // 工具
 std::string fmtInt(int64_t v);

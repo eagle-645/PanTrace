@@ -7,6 +7,9 @@ on:
       - '**.md'
       - 'docs/**'
       - '.gitignore'
+    # 推 v* 标签时额外产出一个 GitHub Release（两个安装包作为附件，可直接下载）
+    tags:
+      - 'v*'
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -15,6 +18,14 @@ on:
         description: '跳过 Skia 编译（仅调试，需已有缓存）'
         type: boolean
         default: false
+      make_release:
+        description: '构建后发布 GitHub Release（附件带安装包 + 解压包）'
+        type: boolean
+        default: false
+
+# Release 需要写 contents；其余步骤只用读
+permissions:
+  contents: write
 
 env:
   SKIA_VERSION: chrome/m130
@@ -204,31 +215,142 @@ jobs:
           $sz = [math]::Round((Get-Item PanTrace.exe).Length / 1MB, 1)
           Write-Host "PanTrace.exe 生成成功，大小 $sz MB"
 
-      - name: 打包
+      - name: 安装 Inno Setup
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item PanTrace.exe dist/
-          Copy-Item config.json dist/
-          Copy-Item README.md dist/
-          Copy-Item LICENSE dist/ -ErrorAction SilentlyContinue
-          if (Test-Path "fonts") { Copy-Item fonts dist/fonts -Recurse }
-          New-Item -ItemType Directory -Force -Path dist/data | Out-Null
-          New-Item -ItemType Directory -Force -Path dist/log | Out-Null
-          Compress-Archive -Path dist/* -DestinationPath PanTrace-exe.zip -Force
+          # 单文件安装包需要 Inno Setup 6 的 ISCC.exe。windows-2022 镜像里没有预装，
+          # 用 winget 装（约 10 秒）。装不上不致命：package.ps1 会自动跳过安装包、
+          # 只出解压即用 zip，并打 Warning。
+          Write-Host "安装 Inno Setup 6..."
+          try {
+            winget install --id JRSoftware.InnoSetup -e `
+              --accept-source-agreements --accept-package-agreements `
+              --disable-interactivity --silent
+          } catch {
+            Write-Warning "winget 安装失败：$_（将只产出解压即用 zip）"
+          }
+          $cands = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          $found = $null
+          foreach ($c in $cands) { if (Test-Path $c) { $found = $c; break } }
+          if ($found) { Write-Host "ISCC: $found" }
+          else { Write-Warning "没找到 ISCC.exe，本次不产出安装包" }
 
-      - name: 上传产物
+      - name: 打包（安装包 + 解压即用）
+        shell: pwsh
+        run: |
+          # 两个产物由 scripts\package.ps1 统一生成，本地与 CI 走同一条路径：
+          #   1. PanTrace-<ver>-setup.exe     单文件安装程序（Inno Setup）
+          #   2. PanTrace-<ver>-portable.zip  解压即用（多文件，不是单文件）
+          # fonts\ 默认不打进去（48 MB，界面已默认系统字体）
+          ./scripts/package.ps1
+
+          $ver = "0.1.0"
+          $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
+               Select-Object -First 1
+          if ($m) { $ver = $m.Matches[0].Groups[1].Value }
+
+          $setup = "PanTrace-$ver-setup.exe"
+          $zip   = "PanTrace-$ver-portable.zip"
+          if (!(Test-Path $zip)) { Write-Error "没有生成 $zip"; exit 1 }
+          Write-Host "解压即用：$zip  ($([math]::Round((Get-Item $zip).Length/1MB,2)) MB)"
+          if (Test-Path $setup) {
+            Write-Host "安装包  ：$setup  ($([math]::Round((Get-Item $setup).Length/1MB,2)) MB)"
+          } else {
+            Write-Warning "本次没有安装包（ISCC 不可用），只有解压即用"
+          }
+
+      - name: 上传产物（安装包 + 解压即用）
         uses: actions/upload-artifact@v4
         with:
-          name: PanTrace-exe
-          path: PanTrace-exe.zip
+          name: PanTrace-packages
+          # 两个文件一起传；setup.exe 缺失时通配会自然忽略，不会让整个步骤失败
+          path: |
+            PanTrace-*-setup.exe
+            PanTrace-*-portable.zip
           retention-days: 30
+          if-no-files-found: warn
+
+      # ── GitHub Release：把两个安装包挂到「发布」页，用户点一下就能单独下载
+      #
+      # 触发（二选一）：
+      #   · 推 v* 标签：git tag v0.1.0 && git push origin v0.1.0
+      #   · 手动触发时勾选 make_release
+      #
+      # 用 runner 自带的 gh CLI，不引第三方 action（少一个供应链依赖）。
+      # 附件名与本地打包完全一致：PanTrace-<ver>-setup.exe / -portable.zip
+      - name: 发布 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.make_release == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = "0.1.0"
+          $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
+               Select-Object -First 1
+          if ($m) { $ver = $m.Matches[0].Groups[1].Value }
+
+          # 标签名优先（refs/tags/v0.1.0 → v0.1.0）；手动触发就用 v<版本>
+          $tag = "${{ github.ref_name }}"
+          if (!($tag -like 'v*')) { $tag = "v$ver" }
+
+          $assets = @()
+          foreach ($f in @("PanTrace-$ver-portable.zip", "PanTrace-$ver-setup.exe")) {
+            if (Test-Path $f) { $assets += $f }
+          }
+          if ($assets.Count -eq 0) { Write-Error "没有可发布的产物"; exit 1 }
+          Write-Host "发布 $tag，附件：$($assets -join ', ')"
+
+          $notes = @"
+          ## 盘迹 PanTrace $ver
+
+          本地文件变更追踪工具（C++/Skia 界面 + Rust 引擎）。所有数据只存本机，不上传任何内容。
+
+          ### 下载（二选一，内容一致）
+
+          | 文件 | 类型 | 用法 |
+          |---|---|---|
+          | ``PanTrace-$ver-setup.exe`` | **单文件安装程序** | 双击安装，进开始菜单 + 桌面快捷方式；卸载走系统「应用和功能」 |
+          | ``PanTrace-$ver-portable.zip`` | **解压即用（多文件）** | 解压到任意目录，双击 ``PanTrace.exe`` 即用；不写注册表 |
+
+          安装版默认装到 ``%LOCALAPPDATA%\Programs\PanTrace``（免 UAC，普通用户可装）。
+          卸载会**保留** ``data\index.db`` —— 索引库属于用户数据。
+          界面默认使用系统字体，不需要额外装字体。
+
+          > 构建信息：commit ``${{ github.sha }}``，Skia ``$env:SKIA_VERSION``
+          "@
+
+          # Release 已存在时不能重复 create，改成 upload --clobber 覆盖附件
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag 已存在，覆盖附件"
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag --title "盘迹 PanTrace $ver" --notes $notes @assets
+          }
+          if ($LASTEXITCODE -ne 0) { Write-Error "发布失败（exit=$LASTEXITCODE）"; exit 1 }
+
+          gh release view $tag --json 'url,assets' --jq '"发布地址: " + .url + "  附件: " + ([.assets[].name] | join(", "))'
 
       - name: 构建摘要
         if: always()
         shell: pwsh
         run: |
           $hit = '${{ steps.skia-cache.outputs.cache-hit }}'
+          $ver = "0.1.0"
+          $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
+               Select-Object -First 1
+          if ($m) { $ver = $m.Matches[0].Groups[1].Value }
+          $setupMb = "-"
+          if (Test-Path "PanTrace-$ver-setup.exe") {
+            $setupMb = "$([math]::Round((Get-Item "PanTrace-$ver-setup.exe").Length/1MB,2)) MB"
+          }
+          $zipMb = "-"
+          if (Test-Path "PanTrace-$ver-portable.zip") {
+            $zipMb = "$([math]::Round((Get-Item "PanTrace-$ver-portable.zip").Length/1MB,2)) MB"
+          }
           @"
           ## 构建结果
 
@@ -236,14 +358,15 @@ jobs:
           |---|---|
           | 提交 | ``${{ github.sha }}`` |
           | Skia | $env:SKIA_VERSION（缓存：$(if ($hit -eq 'true') { '命中' } else { '未命中' })） |
-          | 产物 | PanTrace-exe.zip |
 
-          解压后目录结构（便携式，无需安装）：
+          ### 下载
 
-          ```
-          PanTrace.exe
-          config.json
-          data\
-          log\
-          ```
+          | 产物 | 说明 | 大小 |
+          |---|---|---|
+          | `PanTrace-$ver-setup.exe` | **单文件安装程序**：双击安装，进开始菜单 + 可卸载 | $setupMb |
+          | `PanTrace-$ver-portable.zip` | **解压即用**：解压到任意目录（U 盘也行）直接跑 | $zipMb |
+
+          > 两者内容一致，按使用习惯二选一。安装版会写注册表（卸载用），便携版不会。
+          > 索引数据库在程序目录的 `data\` 下，卸载时**保留**（属于用户数据）。
+
           "@ >> $env:GITHUB_STEP_SUMMARY

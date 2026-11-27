@@ -1503,19 +1503,36 @@ pub extern "C" fn pt_list_action(kind: i32, id: i64, action: i32) -> i32 {
 
 // ───────────────────────── 统计报表 ─────────────────────────
 
+/// 报表时间窗（天）。由 `pt_set_report_days` 设置，默认 7。
+///
+/// 存成静态 AtomicI32 而不是塞进 Ctx：报表是纯读操作，UI 线程每帧都可能
+/// 调 `pt_get_report_size`，走 Ctx 的 Mutex 会跟扫描线程抢锁。
+static REPORT_DAYS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(7);
+
+fn report_days() -> i64 {
+    REPORT_DAYS.load(std::sync::atomic::Ordering::Relaxed) as i64
+}
+
 fn build_report_json(db: &Db) -> String {
     let now = repo::chrono_now_ms();
-    let days = 7i64;
+    let days = report_days();
     let since = now - days * 86_400_000;
-    let trend = repo::trend14(&db.conn);
+    let trend = repo::trend_n(&db.conn, days as u32);
+    let kind_trend = repo::kind_trend_n(&db.conn, days as u32);
     let kinds = repo::kind_counts(&db.conn, since);
+    let prev = repo::kind_counts_prev(&db.conn, days as u32);
     let verdicts = repo::verdict_counts(&db.conn);
+    let (exts, dirs) = repo::hotspots(&db.conn, since, 20_000);
     let (hc, hb) = repo::hash_stats(&db.conn);
     let db_mb = (db.db_file_size() / (1024 * 1024)).max(1);
     json_out::report_json(
         &trend,
+        &kind_trend,
         &kinds,
+        &prev,
         &verdicts,
+        &exts,
+        &dirs,
         db_mb,
         repo::baseline_count(&db.conn),
         repo::changes_count(&db.conn, 0),
@@ -1523,6 +1540,18 @@ fn build_report_json(db: &Db) -> String {
         hb,
         days,
     )
+}
+
+/// 设置报表时间窗（7 / 14 / 30）。非法值返回 -5，不改动。
+#[no_mangle]
+pub extern "C" fn pt_set_report_days(days: i32) -> i32 {
+    match days {
+        7 | 14 | 30 => {
+            REPORT_DAYS.store(days, std::sync::atomic::Ordering::Relaxed);
+            0
+        }
+        _ => -5,
+    }
 }
 
 #[no_mangle]

@@ -24,6 +24,21 @@
 
 namespace pt {
 
+// ── 全局字号增补系数（2026-11-27）
+//
+// 用户反馈"全局字体适当加大一个字号"。设计稿里的正文字号偏小
+// （9.5 / 10 / 10.5 / 11 / 11.5 px），看着吃力。
+//
+// 这里统一给**字形**乘一个系数（约一个小字号档位），而**不动布局**：
+//   · 行高、控件高度、内边距保持原值，视觉密度不变（不会少显示行）
+//   · 所有文本宽度都走 textWidth()，它也乘同一系数，因此右对齐、
+//     居中、省略号截断都会自动跟上，不会错位
+//   · 与 `ui.font_scale`（整体缩放，连控件一起放大）是两回事，两者相乘
+//
+// 1.06 ≈ 11.5px → 12.2px、9.5px → 10.1px：一眼能看出变大，
+// 又不会撑破 25px 高的按钮 / 57px 高的设置行。
+static constexpr float kTextBoost = 1.06f;
+
 // ════════════════════════════════════════════════
 // FontBank
 // ════════════════════════════════════════════════
@@ -46,13 +61,60 @@ static sk_sp<SkTypeface> tryLoad(sk_sp<SkFontMgr>& mgr, const std::wstring& path
     return mgr->makeFromFile(u8.c_str(), 0);
 }
 
-void FontBank::init(const std::wstring& root) {
-    // 优先 DirectWrite 后端（与系统字体回退链一致）
+// 系统字体的默认族名（按优先级）。
+//
+// 为什么是这几个：Windows 10/11 的中文界面默认 UI 字体是「Microsoft YaHei UI」
+// （DirectWrite 里叫 "Microsoft YaHei UI"，传统 GDI 名字是 "微软雅黑"）。
+// 英文系统上它可能不存在，所以准备了一条回退链，最后才用 Arial / 内置字体。
+static const char* kDefaultFamilies[] = {
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "Segoe UI",
+    "Arial",
+};
+
+/// 枚举系统字体族名（UTF-8、去重、按字母序）。
+/// 进程内只做一次：枚举几百个字体族要几十毫秒，设置页每帧都调会卡。
+static const std::vector<std::string>& cachedFamilies() {
+    static std::vector<std::string> s;
+    static bool s_ready = false;
+    if (s_ready) return s;
+
+    s_ready = true;
     auto mgr = SkFontMgr_New_DirectWrite();
+    if (mgr == nullptr) return s;
+
+    const int n = mgr->countFamilies();
+    s.reserve((size_t)n);
+    for (int i = 0; i < n; i++) {
+        // SkFontMgr::getFamilyName 直接给出 UTF-8 族名
+        SkString fam;
+        mgr->getFamilyName(i, &fam);
+        if (!fam.isEmpty()) {
+            std::string u8(fam.c_str(), fam.size());
+            if (!u8.empty()) s.push_back(std::move(u8));
+        }
+    }
+    std::sort(s.begin(), s.end());
+    s.erase(std::unique(s.begin(), s.end()), s.end());
+    return s;
+}
+
+std::vector<std::string> FontBank::systemFamilies() { return cachedFamilies(); }
+
+void FontBank::init(const std::wstring& root, const std::string& family) {
+    diag::stage("font:init-enter");
+    reg_ = med_ = bold_ = icon_ = fallback_ = nullptr;
+    embedded_ = false;
+    usedFallback_ = false;
+    family_.clear();
+
+    // DirectWrite 后端（与系统字体回退链一致）
+    diag::stage("font:before-mgr");
+    auto mgr = SkFontMgr_New_DirectWrite();
+    diag::stage("font:after-mgr");
     if (mgr == nullptr) {
-        // m130 已移除 SkFontMgr::RefDefault()；DirectWrite 建不出来就放弃嵌入字体
         diag::stage("font:mgr-FAIL");
-        embedded_ = false;
         return;
     }
     diag::stage("font:mgr-ok");
@@ -62,42 +124,96 @@ void FontBank::init(const std::wstring& root) {
     if (!icon_) icon_ = mgr->matchFamilyStyle("Segoe MDL2 Assets", SkFontStyle::Normal());
     diag::stage(icon_ ? "font:icons-ok" : "font:icons-MISSING");
 
+    // 缺字兜底字体：**始终**取一个含中文的系统字体，与用户选的字体无关。
+    // 用户在设置里选 MingLiU-ExtB / Segoe Print 这类不含简体中文的字体时，
+    // 中文靠它逐字渲染（见 glyphRunFor 的逐字回退）。
+    for (const char* name : kDefaultFamilies) {
+        fallback_ = mgr->matchFamilyStyle(name, SkFontStyle::Normal());
+        if (fallback_) break;
+    }
+
+    // ── 1) 用户指定的字体族：优先用系统里真实的那个
+    //
+    // 以前这里**优先**加载软件根 `fonts/*.otf`（Noto Sans CJK），系统字体只是
+    // 兜底。用户要求"字体全部替换为默认 + 设置里可选系统字体"，所以顺序反过来：
+    //   用户选的系统字体 → 默认系统字体链 → 内置字体（仅当系统全没有时）
+    if (!family.empty()) {
+        auto t = mgr->matchFamilyStyle(family.c_str(), SkFontStyle::Normal());
+        if (t) {
+            reg_ = t;
+            med_ = mgr->matchFamilyStyle(family.c_str(), SkFontStyle(500, SkFontStyle::kNormal_Width, SkFontStyle::kUpright_Slant));
+            bold_ = mgr->matchFamilyStyle(family.c_str(), SkFontStyle::Bold());
+            if (!med_) med_ = reg_;
+            if (!bold_) bold_ = med_;
+            family_ = family;
+            diag::stage("font:user-family-ok");
+            return;
+        }
+        // 字体名可能是中文名（"微软雅黑"），DirectWrite 也认；还是不认就回退
+        usedFallback_ = true;
+        diag::stage("font:user-family-MISSING");
+    }
+
+    // ── 2) 默认系统字体链
+    diag::stage("font:before-default-chain");
+    for (const char* name : kDefaultFamilies) {
+        auto t = mgr->matchFamilyStyle(name, SkFontStyle::Normal());
+        if (!t) continue;
+        reg_ = t;
+        med_ = mgr->matchFamilyStyle(name, SkFontStyle(500, SkFontStyle::kNormal_Width, SkFontStyle::kUpright_Slant));
+        bold_ = mgr->matchFamilyStyle(name, SkFontStyle::Bold());
+        if (!med_) med_ = reg_;
+        if (!bold_) bold_ = med_;
+        family_ = name;
+        diag::stage("font:system-ok");
+        return;
+    }
+    diag::stage("font:system-MISSING");
+
+    // ── 3) 内置字体兜底（`fonts/` 里放了 Noto Sans CJK 时才用）
     const std::wstring dir = root + L"fonts\\";
-    // 优先用设计稿同款 Noto Sans CJK；兼容打包时裁过的 -subset 版本
     auto pick = [&](const wchar_t* base) -> sk_sp<SkTypeface> {
         auto f = tryLoad(mgr, dir + std::wstring(base) + L".otf");
         if (!f) f = tryLoad(mgr, dir + std::wstring(base) + L"-subset.otf");
         return f;
     };
     auto t1 = pick(L"NotoSansCJK-Regular");
-    auto t2 = pick(L"NotoSansCJK-Medium");
-    auto t3 = pick(L"NotoSansCJK-Bold");
-
     if (t1) {
+        auto t2 = pick(L"NotoSansCJK-Medium");
+        auto t3 = pick(L"NotoSansCJK-Bold");
         reg_ = t1;
         med_ = t2 ? t2 : t1;
         bold_ = t3 ? t3 : (t2 ? t2 : t1);
         embedded_ = true;
+        usedFallback_ = true;
+        family_ = "Noto Sans CJK (内置)";
         diag::stage("font:embedded-ok");
         return;
     }
     diag::stage("font:no-embedded-files");
 
-    // 回退：系统字体（微软雅黑 → 雅黑 UI → Arial）
-    auto sys = [&](const char* name, SkFontStyle style) -> sk_sp<SkTypeface> {
-        auto f = mgr->matchFamilyStyle(name, style);
-        return f;
-    };
-    reg_ = sys("Microsoft YaHei", SkFontStyle::Normal());
-    med_ = sys("Microsoft YaHei", SkFontStyle::Normal());
-    bold_ = sys("Microsoft YaHei", SkFontStyle::Bold());
-    if (!reg_) reg_ = sys("Arial", SkFontStyle::Normal());
-    if (!med_) med_ = reg_;
-    if (!bold_) bold_ = reg_;
-    embedded_ = false;
-    diag::stage(reg_ ? "font:system-ok" : "font:system-FAIL");
+    // ── 4) 最后兜底：任何可用字体
+    // m130 没有 SkTypeface::MakeDefault()，用 font manager 给一个通用字体
+    reg_ = mgr->legacyMakeTypeface("", SkFontStyle::Normal());
+    if (!reg_) reg_ = mgr->matchFamilyStyle(nullptr, SkFontStyle::Normal());
+    med_ = reg_;
+    bold_ = reg_;
+    usedFallback_ = true;
+    family_ = "(系统默认)";
+    diag::stage(reg_ ? "font:lastresort-ok" : "font:lastresort-FAIL");
 }
 
+std::vector<std::string> Renderer::fontFamilies() { return FontBank::systemFamilies(); }
+
+sk_sp<SkTypeface> Renderer::faceForFamily(const std::string& family) {
+    if (family.empty()) return fonts_.face(FW::Regular);
+    auto mgr = SkFontMgr_New_DirectWrite();
+    if (mgr == nullptr) return fonts_.face(FW::Regular);
+    auto t = mgr->matchFamilyStyle(family.c_str(), SkFontStyle::Normal());
+    return t ? t : fonts_.face(FW::Regular);
+}
+
+// 清空字形缓存（换字体/换字号后必须清，否则旧字形位图会被复用）
 sk_sp<SkTypeface> FontBank::face(FW w) const {
     switch (w) {
         case FW::Medium: return med_ ? med_ : reg_;
@@ -139,7 +255,11 @@ bool Renderer::init(HWND hwnd, int logicalW, int logicalH, const std::wstring& r
     diag::stage("renderer:caches-ok");
 
     theme_ = makeLight();
-    fonts_.init(root);
+    // 记住软件根：换字体时还要用它找 `fonts/` 里的兜底字体
+    root_ = root;
+    // 界面字体先按默认系统字体加载；真实选择由 applyUiSettings 通过
+    // setFontFamily() 落下来（那时才读到 ui.font_family）
+    fonts_.init(root, "");
     diag::stage("renderer:fonts-ok");
 
     bool ok = resize((int)std::lround(logicalW * scale_), (int)std::lround(logicalH * scale_));
@@ -506,6 +626,23 @@ void Renderer::dashes(float x, float y, float w, float h, SkColor c, float r) {
     }
 }
 
+void Renderer::arcSeg(float cx, float cy, float r, float sw, float startPct, float sweepPct,
+                      SkColor c, bool roundCap) {
+    if (!canvas_ || r <= 0 || sw <= 0) return;
+    if (sweepPct <= 0.0001f) return;
+    if (sweepPct > 0.9999f) sweepPct = 0.9999f;
+    const float start = -90.0f + 360.0f * startPct;
+    const float sweep = 360.0f * sweepPct;
+    SkRect oval = SkRect::MakeLTRB(cx - r, cy - r, cx + r, cy + r);
+    SkPaint p;
+    p.setAntiAlias(true);
+    p.setColor(c);
+    p.setStyle(SkPaint::kStroke_Style);
+    p.setStrokeWidth(sw);
+    p.setStrokeCap(roundCap ? SkPaint::kRound_Cap : SkPaint::kButt_Cap);
+    canvas_->drawArc(oval, start, sweep, false, p);
+}
+
 void Renderer::arc(float cx, float cy, float r, float sw, float pct, SkColor c, bool roundCap) {
     if (!canvas_) return;
     pct = std::clamp(pct, 0.0f, 1.0f);
@@ -550,6 +687,10 @@ namespace {
 struct GlyphRun {
     std::vector<SkGlyphID> gids;
     std::vector<SkScalar> widths;
+    /// 每个字形该用主字体还是回退字体绘制（0 = 主字体，1 = 回退字体）。
+    /// 主字体缺字时（比如用户选了不含中文的英文字体）逐字回退，
+    /// 否则整个界面会变成方框。
+    std::vector<uint8_t> useFallback;
     float total = 0;
 };
 
@@ -558,10 +699,21 @@ std::unordered_map<std::string, GlyphRun>& glyphCache() {
     return s;
 }
 
-const GlyphRun& glyphRunFor(const char* s, size_t len, SkFont& font, float pxSize) {
+/// 清空字形缓存。换字体 / 换字号后必须调用：
+/// key 里带 typeface 指针，理论上换字体不会串，但旧条目会一直占内存，
+/// 而且 Skia 自己的字形位图缓存（device 像素）也必须一起清。
+void purgeGlyphCache() {
+    glyphCache().clear();
+    SkGraphics::PurgeFontCache();
+    SkGraphics::PurgeResourceCache();
+}
+
+const GlyphRun& glyphRunFor(const char* s, size_t len, SkFont& font, float pxSize,
+                            SkFont* fallbackFont) {
     auto& cache = glyphCache();
-    char head[40];
-    snprintf(head, sizeof head, "%p|%.2f|", (void*)font.getTypeface(), (double)pxSize);
+    char head[96];
+    snprintf(head, sizeof head, "%p|%p|%.2f|", (void*)font.getTypeface(),
+             fallbackFont ? (void*)fallbackFont->getTypeface() : nullptr, (double)pxSize);
     std::string key(head);
     key.append(s, len);
 
@@ -574,25 +726,101 @@ const GlyphRun& glyphRunFor(const char* s, size_t len, SkFont& font, float pxSiz
     }
 
     GlyphRun run;
-    run.gids.resize(len + 4);
-    int n = font.textToGlyphs(s, len, SkTextEncoding::kUTF8, run.gids.data(), (int)run.gids.size());
-    if (n > 0) {
-        run.gids.resize((size_t)n);
-        run.widths.resize((size_t)n);
-        font.getWidths(run.gids.data(), n, run.widths.data(), nullptr);
-        for (int i = 0; i < n; i++) run.total += run.widths[i];
-    } else {
-        run.gids.clear();
+
+    // ── 逐字回退 ──
+    //
+    // 以前整串只用一个字体：用户选了一个不含中文的系统字体（比如
+    // MingLiU-ExtB、Segoe Print），整个界面立刻变成方框。
+    // 现在按码位检查主字体有没有这个字形，没有就用回退字体（微软雅黑），
+    // 把字符串拆成若干段分别取字形，绘制时按段换字体。
+    struct Seg {
+        size_t beg = 0, end = 0;   // 字节范围
+        bool fallback = false;
+    };
+    std::vector<Seg> segs;
+    if (fallbackFont != nullptr) {
+        size_t i = 0;
+        while (i < len) {
+            const unsigned char b = (unsigned char)s[i];
+            const size_t step = utf8Len(b);
+            if (step == 0 || i + step > len) break;
+            unsigned int cp = 0;
+            if (step == 1) cp = b;
+            else if (step == 2) cp = ((unsigned int)(b & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+            else if (step == 3) cp = ((unsigned int)(b & 0x0F) << 12) |
+                                     (((unsigned char)s[i + 1] & 0x3F) << 6) |
+                                     ((unsigned char)s[i + 2] & 0x3F);
+            else cp = ((unsigned int)(b & 0x07) << 18) |
+                      (((unsigned char)s[i + 1] & 0x3F) << 12) |
+                      (((unsigned char)s[i + 2] & 0x3F) << 6) |
+                      ((unsigned char)s[i + 3] & 0x3F);
+
+            const bool needFb = (font.unicharToGlyph(cp) == 0) &&
+                                (fallbackFont->unicharToGlyph(cp) != 0);
+            if (segs.empty() || segs.back().fallback != needFb) {
+                if (!segs.empty()) segs.back().end = i;
+                Seg sg;
+                sg.beg = i;
+                sg.end = len;
+                sg.fallback = needFb;
+                segs.push_back(sg);
+            }
+            i += step;
+        }
     }
+    if (segs.empty()) {
+        Seg sg;
+        sg.beg = 0;
+        sg.end = len;
+        sg.fallback = false;
+        segs.push_back(sg);
+    }
+
+    run.gids.reserve(len + 4);
+    for (const Seg& sg : segs) {
+        const size_t segLen = sg.end - sg.beg;
+        if (segLen == 0) continue;
+        SkFont& f = (sg.fallback && fallbackFont) ? *fallbackFont : font;
+        std::vector<SkGlyphID> tmp(segLen + 4);
+        const int cnt = f.textToGlyphs(s + sg.beg, segLen, SkTextEncoding::kUTF8, tmp.data(),
+                                       (int)tmp.size());
+        if (cnt <= 0) continue;
+        tmp.resize((size_t)cnt);
+        run.gids.insert(run.gids.end(), tmp.begin(), tmp.end());
+        run.useFallback.insert(run.useFallback.end(), (size_t)cnt, sg.fallback ? 1 : 0);
+    }
+
+    if (!run.gids.empty()) {
+        // 字宽必须用各自字体的度量，否则回退段会与主段落错位
+        run.widths.resize(run.gids.size());
+        size_t idx = 0;
+        for (const Seg& sg : segs) {
+            const size_t segLen = sg.end - sg.beg;
+            if (segLen == 0) continue;
+            SkFont& f = (sg.fallback && fallbackFont) ? *fallbackFont : font;
+            // 重新数一遍该段有几个字形
+            size_t cnt = 0;
+            for (size_t k = idx; k < run.useFallback.size(); k++) {
+                if (run.useFallback[k] != (sg.fallback ? 1 : 0)) break;
+                cnt++;
+            }
+            if (cnt == 0) continue;
+            f.getWidths(run.gids.data() + idx, (int)cnt, run.widths.data() + idx, nullptr);
+            idx += cnt;
+        }
+        for (float w : run.widths) run.total += w;
+    }
+
     auto res = cache.emplace(std::move(key), std::move(run));
     return res.first->second;
 }
 
 // 设备空间的字宽（含 letter-spacing），走缓存
-float measureCached(const char* s, SkFont& font, float pxSize, float trackingPx) {
+float measureCached(const char* s, SkFont& font, float pxSize, float trackingPx,
+                    SkFont* fallbackFont) {
     if (!s || !*s) return 0;
     const size_t len = strlen(s);
-    const GlyphRun& run = glyphRunFor(s, len, font, pxSize);
+    const GlyphRun& run = glyphRunFor(s, len, font, pxSize, fallbackFont);
     float total = run.total;
     if (trackingPx != 0 && !run.gids.empty()) {
         int cp = 0;
@@ -603,11 +831,81 @@ float measureCached(const char* s, SkFont& font, float pxSize, float trackingPx)
 }
 }  // namespace
 
+void Renderer::setFontFamily(const std::string& family) {
+    // 用"上次请求的族名"比较，不能用 fonts_.family()：用户选"系统默认"时
+    // 请求值是空串，而生效族名是 "Microsoft YaHei UI"，两者永远不等，
+    // 会导致每次 applyUiSettings 都重建一次 typeface（白掉几十毫秒）。
+    if (family == requestedFamily_ && fontsLoaded_) return;
+
+    requestedFamily_ = family;
+    fontsLoaded_ = true;
+    fonts_.init(root_, family);
+    // 字形缓存与 Skia 的位图缓存都按 typeface 存，换字体必须清
+    purgeGlyphCache();
+    diag::stage(fonts_.usedFallback() ? "font:switch-fallback" : "font:switch-ok");
+}
+
 float Renderer::textWidth(const char* s, float size, FW w, float tracking) const {
     const float fs = fit_ > 0 ? fit_ : 1.0f;
-    SkFont font(fonts_.face(w), size * fs);
+    // 与 text() 用同一个字号增补系数，否则量出来的宽度和画出来的对不上
+    const float px = size * fs * kTextBoost;
+    SkFont font(fonts_.face(w), px);
     font.setSubpixel(true);
-    return measureCached(s, font, size * fs, tracking * fs) / fs;
+    // 度量也要带缺字回退，否则含中文的串宽度会偏小、右对齐会错位
+    SkFont fb(fonts_.fallbackFace(), px);
+    fb.setSubpixel(true);
+    return measureCached(s, font, px, tracking * fs, &fb) / fs;
+}
+
+void Renderer::textWithFace(const char* s, float x, float y, float size, SkColor c,
+                            sk_sp<SkTypeface> tf, Align a) {
+    if (!canvas_ || !s || !*s || tf == nullptr) return;
+    const float fs = fit_ > 0 ? fit_ : 1.0f;
+    const float pxSize = size * fs * kTextBoost;
+
+    SkFont font(tf, pxSize);
+    font.setEdging(SkFont::Edging::kSubpixelAntiAlias);
+    font.setSubpixel(true);
+    font.setHinting(SkFontHinting::kSlight);
+    // 缺字兜底（预览任意外部字体时也不能出方框）
+    SkFont fbFont(fonts_.fallbackFace(), pxSize);
+    fbFont.setEdging(SkFont::Edging::kSubpixelAntiAlias);
+    fbFont.setSubpixel(true);
+
+    SkPaint p;
+    p.setAntiAlias(true);
+    p.setColor(c);
+
+    canvas_->save();
+    canvas_->resetMatrix();
+
+    const size_t len = strlen(s);
+    const GlyphRun& run = glyphRunFor(s, len, font, pxSize, &fbFont);
+    float dx = x * fs + offX_;
+    const float dy = y * fs + offY_;
+    if (a == Align::Center) dx -= run.total * 0.5f;
+    else if (a == Align::Right) dx -= run.total;
+
+    const int n = (int)run.gids.size();
+    if (n > 0) {
+        std::vector<SkPoint> pos((size_t)n);
+        float cx = dx;
+        for (int i = 0; i < n; i++) {
+            pos[(size_t)i] = SkPoint::Make(cx, dy);
+            cx += run.widths[(size_t)i];
+        }
+        int begin = 0;
+        while (begin < n) {
+            const uint8_t flag = run.useFallback[(size_t)begin];
+            int end = begin + 1;
+            while (end < n && run.useFallback[(size_t)end] == flag) end++;
+            SkFont& f = flag ? fbFont : font;
+            canvas_->drawGlyphs(end - begin, run.gids.data() + begin, pos.data() + begin,
+                                SkPoint::Make(0, 0), f, p);
+            begin = end;
+        }
+    }
+    canvas_->restore();
 }
 
 void Renderer::text(const char* s, float x, float y, float size, SkColor c, FW w, Align a,
@@ -615,12 +913,18 @@ void Renderer::text(const char* s, float x, float y, float size, SkColor c, FW w
     if (!canvas_ || !s || !*s) return;
     const size_t len = strlen(s);
     const float fs = fit_ > 0 ? fit_ : 1.0f;
-    const float pxSize = size * fs;
+    const float pxSize = size * fs * kTextBoost;
 
     SkFont font(fonts_.face(w), pxSize);
     font.setEdging(SkFont::Edging::kSubpixelAntiAlias);
     font.setSubpixel(true);
     font.setHinting(SkFontHinting::kSlight);
+
+    // 缺字回退字体（与该字号同参数，只是 typeface 换成含中文的系统字体）
+    SkFont fbFont(fonts_.fallbackFace(), pxSize);
+    fbFont.setEdging(SkFont::Edging::kSubpixelAntiAlias);
+    fbFont.setSubpixel(true);
+    fbFont.setHinting(SkFontHinting::kSlight);
 
     SkPaint p;
     p.setAntiAlias(true);
@@ -631,7 +935,7 @@ void Renderer::text(const char* s, float x, float y, float size, SkColor c, FW w
     canvas_->resetMatrix();
 
     const float trackingPx = tracking * fs;
-    const GlyphRun& run = glyphRunFor(s, len, font, pxSize);
+    const GlyphRun& run = glyphRunFor(s, len, font, pxSize, &fbFont);
     float twDev = run.total;
     if (trackingPx != 0 && !run.gids.empty()) {
         int cp = 0;
@@ -654,7 +958,17 @@ void Renderer::text(const char* s, float x, float y, float size, SkColor c, FW w
             pos[(size_t)i] = SkPoint::Make(cx, dy);
             cx += run.widths[(size_t)i] + (i + 1 < n ? trackingPx : 0.0f);
         }
-        canvas_->drawGlyphs(n, run.gids.data(), pos.data(), SkPoint::Make(0, 0), font, p);
+        // 按"主线/回退"分段绘制（同一段用同一字体，位置连续）
+        int segBegin = 0;
+        while (segBegin < n) {
+            const uint8_t flag = run.useFallback[(size_t)segBegin];
+            int segEnd = segBegin + 1;
+            while (segEnd < n && run.useFallback[(size_t)segEnd] == flag) segEnd++;
+            SkFont& f = flag ? fbFont : font;
+            canvas_->drawGlyphs(segEnd - segBegin, run.gids.data() + segBegin,
+                                pos.data() + segBegin, SkPoint::Make(0, 0), f, p);
+            segBegin = segEnd;
+        }
     }
 
     canvas_->restore();

@@ -57,9 +57,45 @@
 
 ---
 
+## 下载与安装
+
+Actions 每次构建会产出**两种发布物**，内容一致，按使用习惯二选一：
+
+| 产物 | 类型 | 适合谁 | 行为 |
+|---|---|---|---|
+| `PanTrace-<版本>-setup.exe` | **单文件安装程序** | 想正常"安装"的用户 | 双击运行 → 选目录 → 开始菜单/桌面快捷方式；卸载走系统「应用和功能」 |
+| `PanTrace-<版本>-portable.zip` | **解压即用（多文件）** | 想放 U 盘、不想动系统的用户 | 解压到任意目录 → 双击 `PanTrace.exe` 即用；不写注册表 |
+
+两者的目录结构一样：
+
+```
+PanTrace.exe
+config.json
+README.md
+LICENSE
+data\      ← 索引库（首次启动自动创建）
+log\       ← 运行日志
+```
+
+> 安装版默认装到 `%LOCALAPPDATA%\Programs\PanTrace`（免 UAC，普通用户可装）。
+> **卸载会保留 `data\index.db`** —— 索引库属于用户资产，不随卸载删除。
+> 便携版不附带 `fonts\`（48 MB 子集字体）；界面默认用系统字体，需要像素级
+> 对齐设计稿时自己跑 `python scripts\fetch_assets.py --fonts`。
+
+自己出包（本地）：
+
+```powershell
+.\scripts\build.ps1            # 先编出 PanTrace.exe
+.\scripts\package.ps1          # 同时产出 setup.exe 与 portable.zip
+# 只要解压版（没装 Inno Setup 时）：
+.\scripts\package.ps1 -Only portable
+```
+
+---
+
 ## 快速开始
 
-1. 到 Releases 下载 `PanTrace-exe.zip` 并解压（或直接自己构建）
+1. 下载上面任一产物：安装版双击安装，便携版解压
 2. 双击 `PanTrace.exe` —— 首次启动会自动建立基线，几秒内完成
 3. 左侧是导航；顶栏「立即扫描」可手动触发；设置页可改扫描根、哈希、保留策略
 4. **监控哪些目录由你决定**：设置 → 扫描与频率 → 扫描根，一行一个目录。
@@ -80,7 +116,7 @@
 │   ├─ Skia（静态链接，CPU 光栅）绘制全部 UI       │
 │   ├─ DirectWrite 字体                            │
 │   └─ 命中测试 → FFI → 重绘                       │
-│              │ extern "C"（43 个导出，双侧零差异）│
+│              │ extern "C"（44 个导出，双侧零差异）│
 │  Rust 静态库 ▼                                   │
 │   ├─ 扫描 / 调度 / 监控 / 流式 diff              │
 │   ├─ 哈希 / 规则判定 / 判定学习 / 自动归档       │
@@ -120,16 +156,20 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
 > **重要**：改了 `cpp/*.h`（尤其 `app.h` 的结构体）后**必须删掉 `build/` 全量重编**。
 > Ninja 增量构建会漏掉依赖它的旧 `.obj`，导致结构体布局不一致、启动即 `0xC0000005`。
 
-### 字体（可选）
+### 界面字体
 
-界面使用思源黑体（Noto Sans CJK）。用现成脚本拉三档字体：
+**默认跟随系统**（Windows 中文界面为「微软雅黑 UI」），不需要任何额外字体文件。
+想换字体：设置 → 主题与界面 → **界面字体**，下拉列表来自系统已安装字体（DirectWrite 枚举），
+点一下立刻生效、自动保存。
 
-```powershell
-python scripts\fetch_assets.py --fonts
-```
-
-不装字体也能用，会回退到系统「微软雅黑」（字宽差 5–8%）。
-**不要手动把全字库塞进 `fonts/`**（各 16 MB）——仓库不收，且没必要。
+- 选了不含中文的字体（如 `Microsoft Yi Baiti`、`Consolas`）也没关系：
+  中文会**逐字回退**到微软雅黑，不会变成方框。
+- 顶部固定的「（系统默认）」行可以随时切回跟随系统，右侧会显示实际生效的字体名。
+- 旧版本会优先加载 `fonts/` 里的思源黑体；现在内置字体只作为**系统字体全都取不到**
+  时的最后兜底，`fonts/` 不放东西完全正常。
+- 想像素级对齐设计稿仍可 `python scripts\fetch_assets.py --fonts` 拉 Noto Sans CJK，
+  然后在设置里选 `Noto Sans CJK SC`。
+- **不要手动把全字库塞进 `fonts/`**（各 16 MB）——仓库不收，且没必要。
 
 ---
 
@@ -140,13 +180,34 @@ python scripts\fetch_assets.py --fonts
 | Job | 内容 | 耗时 |
 |---|---|---|
 | **Rust 后端** | `cargo clippy -- -D warnings` + 全部单测 + 构建静态库 | 3~5 分钟 |
-| **Windows 完整构建** | Skia → Rust 静态库 → C++ → `PanTrace.exe` → `PanTrace-exe.zip` | 首次 40~90 分钟，缓存命中后约 5 分钟 |
+| **Windows 完整构建** | Skia → Rust 静态库 → C++ → `PanTrace.exe` → 安装包 + 解压包 | 首次 40~90 分钟，缓存命中后约 5 分钟 |
 
 Skia 从 **GitHub 上游**拉取（`github.com/google/skia`，分支 `chrome/m130`）——
 GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大陆环境反过来，
 脚本会自动按环境选镜像，也可以 `-SkiaRepo` 手动指定。
 
-产物在 Actions → 对应 run → Artifacts → `PanTrace-exe`。
+**下载方式有两条**：
+
+1. **Releases 页**（推荐，两个文件都能单独点开下载）
+   → 打标签推送即自动发布：
+
+   ```powershell
+   git tag v0.1.0            # 版本号与 rust/Cargo.toml 保持一致
+   git push origin v0.1.0
+   ```
+
+   也可在 Actions 里手动触发并勾选 `make_release`。
+
+   | 附件 | 类型 | 用法 |
+   |---|---|---|
+   | `PanTrace-<版本>-setup.exe` | 单文件安装程序 | 双击安装 → 开始菜单 + 桌面快捷方式；卸载走「应用和功能」 |
+   | `PanTrace-<版本>-portable.zip` | 解压即用（多文件） | 解压到任意目录，双击 `PanTrace.exe` 即用；不写注册表 |
+
+2. **Actions → 对应 run → Artifacts → `PanTrace-packages`**（每次构建都有，含同样的两个文件；
+   Artifacts 下载下来仍是 zip，需要解开）
+
+CI 会先用 winget 装 Inno Setup 6；装不上也不致命，那次只出解压包（步骤里会有 Warning）。
+
 想跳过 Skia 编译（已有缓存时调试用）：手动触发时勾选 `skip_skia`。
 
 ---
@@ -179,7 +240,7 @@ GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大�
 }
 ```
 
-56 项完整配置在设置页管理（`int` / `path` / `string` 字段可点击内联编辑）。
+57 项完整配置在设置页管理（`int` / `path` / `string` 字段可点击内联编辑）。
 
 ---
 
@@ -230,7 +291,7 @@ PanTrace/
 - 提 PR：修 bug、补测试、做打磨项（见 `开发进度与完成度总结.md` 的待办清单）
 - 代码约定：`cargo test --lib --release` 与 `cargo clippy` 必须干净；改 `app.h` 后全量重编
 
-开发者视角的架构、FFI 边界（43 个导出，`cpp/ffi.h` ↔ `rust/src/ffi.rs` 必须同改）、
+开发者视角的架构、FFI 边界（44 个导出，`cpp/ffi.h` ↔ `rust/src/ffi.rs` 必须同改）、
 SQLite schema 与历史踩坑记录都在 [云端开发交接手册.md](云端开发交接手册.md)，
 构建细节见 [BUILD.md](BUILD.md)。
 

@@ -112,11 +112,15 @@ pub fn list_json(kind: i32, rows: &[ListRow], total: i64, offset: i32, limit: i3
     )
 }
 
-/// 统计报表：14 天趋势 + 类型分布 + 判定分布 + 存储指标。
+/// 统计报表：趋势（总 + 分类型，长度随 days）+ 类型分布 + 上期对比 + 判定分布 + 热点 + 存储。
 pub fn report_json(
-    trend: &[i32; 14],
+    trend: &[i32],
+    kind_trend: &[Vec<i32>; 3],
     kinds: &[i64; 4],
+    prev: &[i64; 4],
     verdicts: &[(String, i64)],
+    exts: &[(String, i64)],
+    dirs: &[(String, i64)],
     db_mb: i64,
     baseline: i64,
     changes: i64,
@@ -125,24 +129,50 @@ pub fn report_json(
     days: i64,
 ) -> String {
     let tr: Vec<String> = trend.iter().map(|x| x.to_string()).collect();
+    // 分类型趋势：3 条序列（新增 / 修改 / 删除），长度 = days
+    let kt: Vec<String> = kind_trend
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
     let vd: Vec<String> = verdicts
         .iter()
         .map(|(v, n)| format!("{{\"key\":{},\"count\":{}}}", q(v), n))
         .collect();
+    // 热点：[[名称, 数量], ...]
+    let pairs = |xs: &[(String, i64)]| -> Vec<String> {
+        xs.iter().map(|(k, n)| format!("[{},{}]", q(k), n)).collect()
+    };
     format!(
         concat!(
-            "{{\"days\":{},\"trend14\":[{}],",
+            "{{\"days\":{},\"trend\":[{}],",
+            "\"kind_trend\":[[{}],[{}],[{}]],",
             "\"kinds\":{{\"add\":{},\"mod\":{},\"del\":{},\"ren\":{}}},",
+            "\"prev\":{{\"add\":{},\"mod\":{},\"del\":{},\"ren\":{}}},",
             "\"verdicts\":[{}],",
+            "\"exts\":[{}],\"dirs\":[{}],",
             "\"storage\":{{\"db_mb\":{},\"baseline\":{},\"changes\":{},\"hash_count\":{},\"hash_bytes\":{}}}}}"
         ),
         days,
         tr.join(","),
+        kt[0],
+        kt[1],
+        kt[2],
         kinds[0],
         kinds[1],
         kinds[2],
         kinds[3],
+        prev[0],
+        prev[1],
+        prev[2],
+        prev[3],
         vd.join(","),
+        pairs(exts).join(","),
+        pairs(dirs).join(","),
         db_mb,
         baseline,
         changes,
@@ -634,7 +664,7 @@ mod tests {
     fn all_settings_export_covers_whole_catalog() {
         let v = with_defaults(&Values::new());
         let js = all_settings_json(&v);
-        assert!(js.starts_with("{\"count\":56,"), "导出条数应为 56: {}", &js[..40.min(js.len())]);
+        assert!(js.starts_with("{\"count\":57,"), "导出条数应为 57: {}", &js[..40.min(js.len())]);
         // 抽查：UI 不暴露的高级项也必须出现
         for k in [
             "\"scan.root\"",

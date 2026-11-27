@@ -30,17 +30,35 @@ enum class Align { Left, Center, Right };
 // ────────────────────────────────────────────────
 class FontBank {
 public:
-    // 尝试加载 <root>/fonts/*.otf，失败则回退系统字体
-    void init(const std::wstring& root);
+    /// 加载字体。
+    ///
+    /// `family` = 系统字体族名（如 "Microsoft YaHei UI" / "SimSun"）。
+    /// 空 = 用系统默认；找不到该族名时按 `fallbackChain` 依次回退，
+    /// 最后才用软件根 `fonts/` 里的内置字体（历史上优先内置，现在改为兜底）。
+    void init(const std::wstring& root, const std::string& family);
+    /// **系统已安装**的字体族名（UTF-8，按字母序去重）。
+    /// 设置页的字体选择器用它填充列表；进程内只枚举一次。
+    static std::vector<std::string> systemFamilies();
     sk_sp<SkTypeface> face(FW w) const;
+    /// 逐字回退用的"缺字兜底"字体（始终是含中文的系统字体）
+    sk_sp<SkTypeface> fallbackFace() const { return fallback_ ? fallback_ : reg_; }
     // 图标字体：Segoe Fluent Icons（Win11）/ Segoe MDL2 Assets（Win10）
     sk_sp<SkTypeface> iconFace() const { return icon_ ? icon_ : reg_; }
     bool hasIconFont() const { return icon_ != nullptr; }
     bool usingEmbedded() const { return embedded_; }
+    /// 实际生效的字体族名（可能因为回退而与请求的不同）
+    const std::string& family() const { return family_; }
+    /// 是否发生了回退（请求的字体没找到 / 用了内置字体）
+    bool usedFallback() const { return usedFallback_; }
 
 private:
     sk_sp<SkTypeface> reg_, med_, bold_, icon_;
+    /// 缺字回退字体：永远指向一个含中文的系统字体（微软雅黑 UI / 微软雅黑 /
+    /// Segoe UI）。用户在设置里选了不含中文的字体时，中文靠它逐字渲染。
+    sk_sp<SkTypeface> fallback_;
     bool embedded_ = false;
+    std::string family_;
+    bool usedFallback_ = false;
 };
 
 // ────────────────────────────────────────────────
@@ -87,6 +105,18 @@ public:
     void setFontScale(float scale);
     float fontScale() const { return fontScale_; }
 
+    /// 切换界面字体（系统字体族名；空 = 系统默认）。
+    ///
+    /// 会重建 typeface、清空字形缓存并重排——文字宽度变了，所有布局都要重算，
+    /// 所以调用方随后必须整窗重绘。族名不变时直接返回，避免每帧重建。
+    void setFontFamily(const std::string& family);
+    const std::string& fontFamily() const { return fonts_.family(); }
+    /// 系统已安装字体列表（转发给 FontBank，内部有缓存）
+    std::vector<std::string> fontFamilies();
+    /// 按族名取 typeface（字体下拉"每行用自身字体预览"用；取不到回退当前字体）
+    sk_sp<SkTypeface> faceForFamily(const std::string& family);
+    bool fontUsedFallback() const { return fonts_.usedFallback(); }
+
     float scale() const { return fit_; }
     // 设备像素 → 逻辑坐标（窗口小于 1440×900 时会整体缩放并居中）
     void toLogical(float px, float py, float* lx, float* ly) const;
@@ -118,6 +148,10 @@ public:
     void dashes(float x, float y, float w, float h, SkColor c, float r = 0);
     // 圆弧（进度环），pct 0..1，从 12 点方向顺时针
     void arc(float cx, float cy, float r, float sw, float pct, SkColor c, bool roundCap = true);
+    /// 任意起点的圆弧：`startPct` / `sweepPct` 都是 0..1 的比例，从 12 点顺时针。
+    /// 环形图的各段用它逐段叠画（`arc()` 永远从 12 点起，多段会重叠）。
+    void arcSeg(float cx, float cy, float r, float sw, float startPct, float sweepPct, SkColor c,
+                bool roundCap = false);
     // 折线，pts 为逻辑坐标
     void polyline(const std::vector<SkPoint>& pts, SkColor c, float sw);
     void line(float x1, float y1, float x2, float y2, SkColor c, float sw);
@@ -125,6 +159,10 @@ public:
     // ── 文字
     float textWidth(const char* s, float size, FW w, float tracking = 0) const;
     // 绘制（y 为基线）
+    /// 用**指定 typeface** 绘制一段文字（字体下拉里"每行用自身字体预览"用）。
+    /// 缺字仍然逐字回退，不会画成方框。
+    void textWithFace(const char* s, float x, float y, float size, SkColor c,
+                      sk_sp<SkTypeface> tf, Align a = Align::Left);
     void text(const char* s, float x, float y, float size, SkColor c, FW w = FW::Regular,
               Align a = Align::Left, float tracking = 0);
     // 图标字形（Segoe Fluent Icons / MDL2），cx,cy 是图标中心
@@ -142,6 +180,11 @@ private:
     HBITMAP dib_ = nullptr;
     void* pixels_ = nullptr;
     int pxW_ = 0, pxH_ = 0;
+    /// 软件根目录（重新加载字体时要用它找 `fonts/` 里的兜底字体）
+    std::wstring root_;
+    /// 上次请求的字体族名（空串 = 系统默认）。用于跳过重复的 typeface 重建
+    std::string requestedFamily_;
+    bool fontsLoaded_ = false;
     float scale_ = 1.0f;   // DPI 比例（最终生效值 = hidpi_ ? nativeScale_ : 1.0）
     /// 显示器真实比例；`--dpi` 时用模拟值替代
     float nativeScale_ = 1.0f;

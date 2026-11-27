@@ -226,43 +226,94 @@ void drawSidebar(App& a) {
     item(7, (int)a.nav.recent, a.st.navSel == 7, false);
 
     // ── 底部：设置入口（原「账号占位」已移除，本版不做账号功能）
+    //
+    // 三个图标统一成"现代扁平"风格：圆角方块底 + 单色矢量字形，
+    // 配色以绿色为主，蓝 / 粉 / 灰 / 黑做辅助区分：
+    //   设置 = 绿（主色）    语言 = 蓝    主题 = 粉（暗色时转灰）
     float ay = layout::H - 56;
     r.hline(0, ay, layout::SideW, t.Line2);
     {
         const bool hov = (a.st.mouseX >= 6 && a.st.mouseX < layout::SideW - 10 &&
                           a.st.mouseY >= ay + 8 && a.st.mouseY < ay + 46);
         if (hov) r.fill(6, ay + 8, layout::SideW - 18, 36, t.Hover, 7);
-        // 齿轮图标（矢量绘制，避免图标字体缺字形）
+
+        // ── 图标 1：设置（滑杆 "sliders"，绿色）
+        //
+        // 用滑杆而不是齿轮：齿轮在 24px 里画出来必然是"一圈尖齿"，
+        // 缩小后像太阳/雪花；滑杆三条线 + 三个圆点更扁平、更易辨认，
+        // 也是目前主流桌面应用的设置图标画法。
         const float gx = 25, gy = ay + 26;
-        r.ring(gx, gy, 6.2f, t.Ink3, 1.6f);
-        r.circle(gx, gy, 2.0f, t.Ink3);
-        for (int k = 0; k < 8; k++) {
-            const float ang = (float)k * 3.14159265f / 4.0f;
-            r.line(gx + cosf(ang) * 8.0f, gy + sinf(ang) * 8.0f, gx + cosf(ang) * 10.0f,
-                   gy + sinf(ang) * 10.0f, t.Ink3, 1.6f);
+        r.fill(gx - 12, gy - 12, 24, 24, t.LimeBg, 7);
+        {
+            const float l0 = gx - 7.0f, l1 = gx + 7.0f;
+            const float ys[3] = {gy - 5.0f, gy, gy + 5.0f};
+            const float knobs[3] = {gx + 2.5f, gx - 3.0f, gx + 4.0f};
+            for (int k = 0; k < 3; k++) {
+                r.line(l0, ys[k], l1, ys[k], t.LimeInk, 1.6f);
+                r.circle(knobs[k], ys[k], 2.1f, t.LimeInk);
+                // 圆点中心挖空，做出"滑块"的镂空感
+                r.circle(knobs[k], ys[k], 0.9f, t.LimeBg);
+            }
         }
-        r.text("设置", 44, ay + 27, 12.5f, t.Ink2, FW::Medium);
-        r.text("导出 / 导入配置", 44, ay + 42, 9.5f, t.Faint, FW::Regular);
+        r.text("设置", 46, ay + 27, 12.5f, t.Ink2, FW::Medium);
+        r.text("导出 · 导入", 46, ay + 42, 9.5f, t.Faint, FW::Regular);
         a.hit("nav-settings", 0, ay + 6, layout::SideW - 8, 40, Act::OpenSettings);
     }
 
-    // ── 皮肤切换（账号区右侧空白处）。菜单向上弹，因为紧贴窗口底部
-    {
-        const char* cur = skinName(a.st.skin);
-        float pw = r.textWidth(cur, 10.5f, FW::Medium);
-        float bw = 22 + pw + 16;          // 圆点 + 文字 + 箭头 + 内边距
-        float bh = 24;
-        float bx = layout::SideW - 12 - bw;
-        float byy = ay + 18;
-        bool open = a.st.skinMenuOpen;
+    // ── 语言 / 主题两个按钮：并排在底部右侧
+    //
+    // 语言是新增入口（本版只做"路径"：保存选择 + 提示暂未翻译），
+    // 主题沿用原来的胶囊按钮，但图标从"色点"换成扁平日月矢量。
+    const char* cur = skinName(a.st.skin);
+    float pw = r.textWidth(cur, 10.5f, FW::Medium);
+    float bw = 22 + pw + 16;          // 图标 + 文字 + 箭头 + 内边距
+    const float bh = 24;
+    const float bx = layout::SideW - 12 - bw;
+    const float byy = ay + 18;
+    const bool open = a.st.skinMenuOpen;
 
+    // ── 图标 2：语言（地球，蓝色）
+    {
+        const float lw = 26, lbx = bx - 5 - lw;
+        const bool lopen = a.st.langMenuOpen;
+        const bool lhov = (a.st.mouseX >= lbx && a.st.mouseX < lbx + lw &&
+                           a.st.mouseY >= byy && a.st.mouseY < byy + bh);
+        r.fill(lbx, byy, lw, bh, lopen ? t.BlueBg : (lhov ? t.Hover : t.Card), 6);
+        r.stroke(lbx, byy, lw, bh, lopen ? t.Blue : t.Line, 6, 1);
+
+        const float icx = lbx + lw * 0.5f, icy = byy + bh * 0.5f;
+        const Color blue = (t.dark ? t.BlueText : t.Blue);
+        r.ring(icx, icy, 6.2f, blue, 1.5f);            // 外圈
+        r.hline(icx - 6.2f, icy, 12.4f, blue);         // 赤道
+        // 两条经线：短竖线（矢量画，避免依赖图标字体）
+        r.line(icx - 2.7f, icy - 5.3f, icx - 2.7f, icy + 5.3f, blue, 1.2f);
+        r.line(icx + 2.7f, icy - 5.3f, icx + 2.7f, icy + 5.3f, blue, 1.2f);
+        a.hit("lang-btn", lbx, byy, lw, bh, Act::LangMenu);
+    }
+
+    // ── 图标 3：主题（日月，粉色系）
+    {
         r.fill(bx, byy, bw, bh, open ? t.Card2 : t.Card, 6);
         r.stroke(bx, byy, bw, bh, open ? t.LimeLine : t.Line, 6, 1);
 
-        // 皮肤色点：用该皮肤的主强调色示意
-        Theme pt2 = makeSkin(a.st.skin);
-        r.circle(bx + 11, byy + 12, 3.2f, pt2.dark ? pt2.Lime : pt2.Lime);
-        r.text(cur, bx + 20, byy + 16, 10.5f, t.Ink2, FW::Medium);
+        // 日月图标画在按钮左侧（替代原来的色点）
+        const float icx = bx + 12, icy = byy + bh * 0.5f;
+        const Color pink = (t.dark ? t.CoralText : t.Coral);
+        if (a.st.dark) {
+            // 暗色：月牙 = 实心圆 + 一个背景色圆遮出缺口
+            r.circle(icx, icy, 5.2f, pink);
+            r.circle(icx + 2.8f, icy - 1.8f, 4.4f, open ? t.Card2 : t.Card);
+        } else {
+            // 亮色：太阳 = 实心圆 + 8 条短射线（射线与圆之间留缝，避免"雪花"感）
+            r.circle(icx, icy, 3.4f, pink);
+            for (int k = 0; k < 8; k++) {
+                const float ang = (float)k * 3.14159265f / 4.0f;
+                r.line(icx + cosf(ang) * 5.0f, icy + sinf(ang) * 5.0f, icx + cosf(ang) * 6.0f,
+                       icy + sinf(ang) * 6.0f, pink, 1.6f);
+            }
+        }
+
+        r.text(cur, bx + 21, byy + 16, 10.5f, t.Ink2, FW::Medium);
 
         // 上下箭头（矢量，避免字形缺失）
         float axx = bx + bw - 10, ayy = byy + 12;
@@ -272,13 +323,14 @@ void drawSidebar(App& a) {
                                     SkPoint::Make(axx + 3.0f, ayy + (open ? 2.0f : -2.0f))};
         r.polyline(chv, t.Muted, 1.2f);
 
-        // 按钮上的色点：跟随系统时显示半绿半黑（表示随系统走）
-        if (a.st.skin == Skin::System) {
-            r.fill(bx + 8.0f, byy + 9.0f, 3.2f, 6.0f, t.Lime, 1.6f);
-            r.fill(bx + 11.2f, byy + 9.0f, 3.2f, 6.0f, t.Ink, 1.6f);
-        }
-
         a.hit("skin-btn", bx, byy, bw, bh, Act::SkinMenu);
+    }
+
+    // ── 语言下拉（向上弹出；菜单本体与设置页共用 drawLangMenu）
+    if (a.st.langMenuOpen && !a.st.langMenuFromSettings) {
+        const float mw = 190;
+        const float mh = 10 + (float)langOptionCount() * 30;
+        drawLangMenu(a, layout::SideW - 12 - mw, ay + 18 - mh - 6, mw);
     }
 
     // ── 皮肤下拉菜单（向上弹出，覆盖导航区底部）
