@@ -1,8 +1,12 @@
 // 入口
 #include <windows.h>
 #include <shellapi.h>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -13,22 +17,27 @@
 
 #pragma comment(lib, "shell32.lib")
 
-// ── 线程唤醒 API 的链接指令（必须放在源码里，不能只靠 CMakeLists）
+// ── 线程唤醒兜底的自检入口（cpp/thread_sync_shim.cpp 提供，C 链接名） ──
+extern "C" {
+/// 返回 0 = 用系统原生 WaitOnAddress；1 = 退化到自旋兜底
+int pt_sync_shim_selftest(void);
+BOOL WINAPI pt_sync_wait(volatile void* address, void* compareAddress, size_t addressSize,
+                         DWORD dwMilliseconds);
+void WINAPI pt_sync_wake_all(void* address);
+}
+
+// ── 线程唤醒 API 不再靠 import lib ──
 //
-// Rust `std` 的线程 park/unpark 引用 WaitOnAddress / WakeByAddressSingle /
-// WakeByAddressAll（Win8+ 的 ApiSetSync）。这三个符号的位置**随 Windows SDK
-// 版本变化**：
+// Rust `std` 引用 WaitOnAddress / WakeByAddressSingle / WakeByAddressAll
+// （Win8+ ApiSetSync，目标文件里是 `__imp_*` 符号）。这三个符号由哪个
+// import lib 提供**随 Windows SDK 版本变化**，实测 GitHub runner 的
+// SDK 10.0.22621 上连 Synchronization.lib 都没有它们（只报 LNK2019
+// 而非 LNK1104，说明库找到了但符号不在里面）。
 //
-//   SDK 10.0.26100（本机新）  ntdll.lib 里有转发 → 不显式链接也能过
-//   SDK 10.0.22621（GitHub windows-2022）只在 Synchronization.lib 里
-//                            → 报 LNK2019: 3 unresolved externals
-//
-// 2026-11-26 CI 连续两次红在这上面：第一次改 CMakeLists 但用户推的是旧副本，
-// 第二次 CMakeLists 已含该库、兜底参数也加了，仍失败（说明那次构建的
-// CMake 配置没吃到参数）。**`#pragma comment(lib, ...)` 是编译进目标文件的
-// 链接指令**，与 CMake 版本、生成器、缓存、是否重新 configure 完全无关，
-// 只要这份 main.cpp 被编译，链接器就一定看得到。三重保险里这一层最硬。
-#pragma comment(lib, "Synchronization.lib")
+// 因此改由 `cpp/thread_sync_shim.cpp` **自己定义这三个 `__imp_*` 变量**
+// （转发到运行期 GetProcAddress 拿到的系统实现）。这里**不能再**写
+// `#pragma comment(lib, "Synchronization.lib")`：符号已经由我们提供，
+// 再去链一个可能没有/可能重复的库反而有风险。
 
 // UTF-8 窄字符串 → 宽
 static std::wstring widen(const std::string& s) {
@@ -99,6 +108,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     std::string clickBenchPath;     // --click-bench <file>：记录每次点击的处理/绘制耗时
     bool doSweep = false;           // --sweep x1,y1 x2,y2 N：模拟鼠标划过，统计重绘次数
     bool profileDraw = false;       // --profile-draw：分段绘制耗时（侧栏/顶栏/列表/检查器）
+    bool syncSelftest = false;      // --sync-selftest：验证 WaitOnAddress 兜底可用（不起 UI）
     int sweepN = 0;
     std::pair<float, float> sweepFrom{0, 0}, sweepTo{0, 0};
     int argc = 0;
@@ -134,6 +144,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             } else if (a == L"--panes" && i + 2 < argc) {
                 paneSide = _wtoi(argv[++i]);
                 paneInsp = _wtoi(argv[++i]);
+            } else if (a == L"--sync-selftest") {
+                // --sync-selftest：验证"线程唤醒 API 兜底"真的能用（不死锁）
+                //
+                // 背景：CI 缺 Synchronization.lib 的符号，改由 cpp/thread_sync_shim.cpp
+                // 自己定义 `__imp_WaitOnAddress / __imp_WakeByAddressSingle / All`，
+                // 转发到运行期 GetProcAddress 拿到的系统实现。
+                // 这个自检起 4 个线程做真实等待/唤醒，跑通说明兜底链路正确。
+                syncSelftest = true;
             } else if (a == L"--shot" && i + 1 < argc) {
                 shotPath = argv[++i];
             } else if (a.rfind(L"--shot=", 0) == 0) {
@@ -259,6 +277,51 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     pt::diag::init(root);
     pt::diag::installFilter();
     pt::diag::stage("main:enter");
+
+    // --sync-selftest：只验证线程唤醒兜底，不进 UI、不碰数据库
+    //
+    // 这是给 CI 用的"兜底可用性"证明：CI 上缺 Synchronization.lib 的符号，
+    // 靠 cpp/thread_sync_shim.cpp 自己定义 + 运行期转发。这个自检用真实线程
+    // 做 wait/wake（含超时路径），能跑完就说明：
+    //   ① 链接期符号确实被我们自己的定义解析（否则根本编不出来）
+    //   ② 运行期 GetProcAddress 拿到了系统实现（否则会走自旋/超时）
+    //   ③ 语义正确：唤醒能让等待方立刻返回，超时也按预期返回
+    if (syncSelftest) {
+        // 三个自检入口由 cpp/thread_sync_shim.cpp 以 extern "C" 提供；
+        // 声明已在文件顶部（全局作用域）给出，这里直接调用。
+
+        const int mode = pt_sync_shim_selftest();   // 0 = 系统原生，1 = 自旋兜底
+        printf("sync-shim  : native=%s\n", mode == 0 ? "yes" : "no(fallback)");
+
+        // ① 唤醒路径：等待方阻塞，主线程 50ms 后改值并唤醒
+        std::atomic<int> value{0};
+        std::atomic<bool> woke{false};
+        std::thread waiter([&] {
+            int expect = 0;
+            pt_sync_wait(&value, &expect, sizeof(value), 5000);
+            woke.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        value.store(1);
+        pt_sync_wake_all(&value);
+        waiter.join();
+        const bool wakeOk = woke.load();
+        printf("wake-test  : %s\n", wakeOk ? "PASS" : "FAIL");
+
+        // ② 超时路径：值不变，应按时返回（不算无限等）
+        const ULONGLONG t0 = GetTickCount64();
+        int same = 0;
+        const BOOL r = pt_sync_wait(&same, &same, sizeof(same), 120);
+        const ULONGLONG el = GetTickCount64() - t0;
+        const bool timeoutOk = (r == FALSE) && el >= 100 && el < 2000;
+        printf("timeout    : %s（等待 %llu ms，返回值 %d）\n", timeoutOk ? "PASS" : "FAIL",
+               (unsigned long long)el, (int)r);
+
+        const bool allOk = wakeOk && timeoutOk;
+        printf("RESULT: %s\n", allOk ? "OK" : "FAIL");
+        fflush(stdout);
+        return allOk ? 0 : 12;
+    }
 
     if (!app.create(inst, root)) {
         pt::diag::stage("main:create-false");

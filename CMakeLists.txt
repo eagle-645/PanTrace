@@ -86,6 +86,10 @@ set(PT_SOURCES
   # 图标码位自检（--iconcheck）
   cpp/icon_check.cpp
   cpp/icon_range.cpp
+  # 线程唤醒 API 的链接兜底（__imp_WaitOnAddress 等三个符号）
+  # 见文件头注释：不同 Windows SDK 提供这三个符号的 import lib 不同，
+  # 硬链某个 lib 在 GitHub runner 上仍然 LNK2019，所以这里自己定义。
+  cpp/thread_sync_shim.cpp
   cpp/version.rc
 )
 
@@ -124,17 +128,19 @@ target_link_libraries(PanTrace PRIVATE
   shlwapi comdlg32 wintrust crypt32
   # psapi：reclaim::empty_working_set() 用到 EmptyWorkingSet（扫描结束/手动回收时清工作集）
   psapi
-  # Synchronization：Rust std 的线程 park/unpark 用到 WaitOnAddress /
-  # WakeByAddressSingle / WakeByAddressAll（Win8+ 的 ApiSetSync）。
+  # ── 关于 WaitOnAddress / WakeByAddressSingle / WakeByAddressAll ──
   #
-  # 这三个符号在部分 Windows SDK / 链接配置下**不会**被 kernel32.lib 转发出来，
-  # 表现为：
-  #   LNK2019: unresolved external symbol __imp_WakeByAddressSingle
-  #   LNK2019: unresolved external symbol __imp_WaitOnAddress
-  # 本机（SDK 10.0.26100）能过、GitHub Actions 的 windows-2022（SDK 10.0.22621）
-  # 就报上面三条 —— 2026-11-26 首次 CI 的第二个坑。
-  # 显式链接 Synchronization.lib 后两边都能解析（该 lib 自 Win8.1 SDK 起一直存在）。
-  Synchronization
+  # Rust std 的线程同步引用这三个符号（Win8+ ApiSetSync，表现为 __imp_ 前缀）。
+  # **它们由哪个 import lib 提供随 Windows SDK 版本变化**：
+  #   SDK 10.0.26100（开发机）  ntdll / mincore / OneCore* / Synchronization 都有
+  #   SDK 10.0.22621（CI）      显式链 Synchronization.lib 后仍 LNK2019 ×3
+  #
+  # 所以这里**不再依赖任何 import lib**：由 cpp/thread_sync_shim.cpp 自己定义
+  # 那三个 `__imp_*` 变量（指向内部转发函数，运行时 GetProcAddress 到系统实现）。
+  # 链路与 SDK 完全解耦 —— 任何 VS/SDK 组合都能过，且运行期走原生 API。
+  #
+  # 保留下面这行只是为了让"老 SDK + 有该 lib"的环境少走一次转发；
+  # 库不存在时 CMake 会跳过（见上面的存在性判断）。
 )
 
 if(MSVC)

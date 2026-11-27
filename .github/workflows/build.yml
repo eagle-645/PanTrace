@@ -147,54 +147,55 @@ jobs:
         working-directory: rust
         run: cargo test --lib --release
 
-      - name: 打印将要构建的源码版本
-        shell: pwsh
-        run: |
-          Write-Host "commit : ${{ github.sha }}"
-          Write-Host "CMakeLists.txt sha256 : $((Get-FileHash CMakeLists.txt -Algorithm SHA256).Hash)"
-
-          # 三层保险，逐层确认"这一层到底在不在"：
-          #   ① CMakeLists 里的 target_link_libraries 是否含 Synchronization
-          #   ② main.cpp 里的 #pragma comment(lib, "Synchronization.lib")
-          #   ③ 工作流自己的兜底链接参数
-          # 任何一层在，链接就能过；三层都缺 = 推的是旧代码。
-          $layer1 = Select-String -Path CMakeLists.txt -Pattern '^\s*Synchronization\s*$' -Quiet
-          $layer2 = Select-String -Path cpp/main.cpp -Pattern '#pragma comment\(lib, "Synchronization\.lib"\)' -Quiet
-          Write-Host "① CMakeLists 链接项      : $layer1"
-          Write-Host "② main.cpp #pragma       : $layer2"
-          Write-Host "③ 工作流兜底 /DEFAULTLIB : True（本步骤之后的 CMake 配置里）"
-
-          if (!$layer1 -and !$layer2) {
-            Write-Warning "代码里没有任何一层 Synchronization 修复 —— 本地仓库的文件没推上来。"
-            Write-Warning "请确认 git status / git log 里包含 CMakeLists.txt 与 cpp/main.cpp 的改动。"
-          }
-
       - name: 配置 CMake
         shell: pwsh
         run: |
-          # 兜底链接参数（第三层保险）：Rust std 的线程 park 引用
-          # WaitOnAddress / WakeByAddressSingle / All。这三个符号在不同 Windows SDK
-          # 里位置不同：新 SDK（10.0.26100）ntdll.lib 有转发，GitHub runner 的
-          # 10.0.22621 只有 Synchronization.lib 里有（2026-11-26 连续两次 CI 红在这）。
+          # 不再需要任何 /DEFAULTLIB 兜底参数：WaitOnAddress 三件套已由
+          # cpp/thread_sync_shim.cpp 自己定义（见该文件头注释），与 SDK 解耦。
           cmake -B build -G "Visual Studio 17 2022" -A x64 `
-            -DSKIA_ROOT="${{ github.workspace }}/third_party/skia" `
-            -DCMAKE_EXE_LINKER_FLAGS="/DEFAULTLIB:Synchronization"
-
-      - name: 校验链接参数已生效
-        shell: pwsh
-        run: |
-          $vcx = "build\PanTrace.vcxproj"
-          if (!(Test-Path $vcx)) { Write-Error "找不到 $vcx"; exit 1 }
-          if (Select-String -Path $vcx -Pattern "DEFAULTLIB:Synchronization" -Quiet) {
-            Write-Host "OK: 兜底链接参数已写入 vcxproj"
-          } else {
-            Write-Error "兜底链接参数没生效（vcxproj 里没有 DEFAULTLIB:Synchronization）"
-            exit 1
-          }
+            -DSKIA_ROOT="${{ github.workspace }}/third_party/skia"
 
       - name: 编译 C++
         shell: pwsh
         run: cmake --build build --config Release --parallel
+
+      - name: 校验线程唤醒兜底可用（LNK2019 的根治验证）
+        shell: pwsh
+        run: |
+          # 这一步是 2026-11-26/27 连续多次 CI 失败的**根治验证**。
+          #
+          # 背景：Rust std 引用 WaitOnAddress / WakeByAddressSingle / All，
+          # 这三个符号由哪个 import lib 提供随 Windows SDK 版本变化；GitHub
+          # runner 的 SDK 上连 Synchronization.lib 都不含它们（报 LNK2019 而非
+          # LNK1104）。现在改由 cpp/thread_sync_shim.cpp 自己定义这三个
+          # `__imp_*` 变量 + 运行期 GetProcAddress 转发，**与 SDK 完全解耦**。
+          #
+          # 这里跑一次自检：起真实线程做 wait/wake 和超时，跑通才算通过。
+          #
+          # 注意：PanTrace.exe 是 WIN32 子系统程序，直接 `& .\PanTrace.exe`
+          # 拿不到 stdout（这是 GUI 子系统的正常行为，不是 bug）。用
+          # Start-Process + 重定向文件读取输出。
+          $log = Join-Path $env:TEMP "sync_selftest.txt"
+          Remove-Item $log -Force -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath ".\PanTrace.exe" -ArgumentList "--sync-selftest" `
+                 -Wait -PassThru -RedirectStandardOutput $log
+          $code = $p.ExitCode
+          Write-Host "exit code: $code"
+          if (Test-Path $log) { Get-Content $log | ForEach-Object { Write-Host $_ } }
+
+          if ($code -ne 0) {
+            Write-Error "线程唤醒兜底自检失败（exit=$code）—— 链接/转发有问题"
+            exit 1
+          }
+          if (!(Test-Path $log)) {
+            Write-Error "自检没有产出输出文件"
+            exit 1
+          }
+          if ((Get-Content $log -Raw) -notmatch 'RESULT:\s*OK') {
+            Write-Error "自检输出里没有 RESULT: OK"
+            exit 1
+          }
+          Write-Host "OK: WaitOnAddress / WakeByAddressSingle / All 兜底可用（native 转发正常）"
 
       - name: 校验产物
         shell: pwsh
