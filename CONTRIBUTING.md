@@ -17,6 +17,10 @@
 - Visual Studio 2022（含「使用 C++ 的桌面开发」）
 - Rust 1.75+（`x86_64-pc-windows-msvc`）
 - CMake 3.20+、Python 3.8+、Ninja
+- 出安装包另需 **Inno Setup 6**（可选，缺了只出解压包）：
+  ```powershell
+  winget install --id JRSoftware.InnoSetup -e
+  ```
 
 ## 构建
 
@@ -30,15 +34,32 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
 
 > **重要**：改了 `cpp/*.h`（尤其 `app.h` 的结构体）后**必须删掉 `build/` 全量重编**。
 > Ninja 增量构建会漏掉依赖它的旧 `.obj`，导致结构体布局不一致、启动即 `0xC0000005`。
+> 这个坑在最近一轮里又踩了一次 —— 加两个 `float` 字段就会触发。
 
 ## 提交前自检
 
 ```powershell
 cd rust
 cargo test --lib --release    # 当前 75 passed / 0 failed
-cargo clippy --release --lib  # 必须零警告
+cargo clippy --release -- -D warnings   # 必须零警告
 cd ..
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia   # BUILD OK
+.\PanTrace.exe --sync-selftest     # RESULT: OK
+```
+
+改了 UI 的话，再跑一遍多屏冒烟（三语言 × 六屏都应 `exit=0`）：
+
+```powershell
+foreach ($l in 'zh-CN','zh-TW','en') {
+  foreach ($s in '','2','3','4','5','6') {
+    $a = @("--shot","t.jpg","--size","1442x932","--lang",$l)
+    if ($s -ne '') { $a += @("--screen",$s) }
+    $p = Start-Process .\PanTrace.exe -ArgumentList $a -PassThru
+    $null = $p.WaitForExit(60000)
+    "  $l screen=$s exit=$($p.ExitCode)"
+    Stop-Process -Name PanTrace -Force -ErrorAction SilentlyContinue
+  }
+}
 ```
 
 ## 代码约定
@@ -46,6 +67,60 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
 - Rust 侧 FFI 导出（`rust/src/ffi.rs`）与 C++ 声明（`cpp/ffi.h`）**必须同步**，改完核对两侧 `pt_` 名单
 - 落盘路径走 `app_paths.rs`，不写 C 盘用户目录（扫描根等用户显式配置除外）
 - 新功能要有对应单测；改动要更新 `README.md` / `BUILD.md` / 交接文档
+- `scripts/package.ps1`、`scripts/wrap_i18n.ps1` **必须保持纯 ASCII**：
+  Windows PowerShell 5.1 按 GBK 读 .ps1，中文注释会被截断甚至导致解析失败
+- **本项目每修正一次，版本号 patch 位 +1**（0.1.3 → 0.1.4 → 0.1.5 …）。
+  改动行为或内容就算一次；升级时要一起对齐的文件见 `BUILD.md` 的「版本号」表格
+  这条规则**仅适用于 PanTrace**，不是通用规范
+
+## 多语言：加一条译文怎么改
+
+翻译是**在渲染层拦截**的，不是逐个改调用点：
+
+```
+Renderer::text / textWidth / textEllipsis / textBlock
+        └─→ i18n::translate(简体原文) ─→ 查表 ─→ 当前语言
+```
+
+所以新增文案时**不用动调用点**，只要往词典里加一条：
+
+| 文案来自哪 | 改哪个文件 |
+|---|---|
+| C++ 里的字面量（如 `r.text("导出")`） | `scripts/i18n_dict.py` |
+| Rust catalog 下发的（设置页标题/说明、判定原因） | `scripts/i18n_dict_backend.py` |
+
+改完重新生成词条表：
+
+```powershell
+python scripts\gen_i18n.py          # 会报缺译项；把输出 JSON 的 body 写进 cpp/i18n_table.cpp
+python scripts\find_untranslated.py # 列出界面上还会显示中文的位置
+```
+
+`cpp/i18n_table.cpp` 是**自动生成**的，不要手改。
+
+繁体优先查词条，没收录的走逐字简→繁映射兜底；英文没收录时原样显示中文（不会变空白）。
+
+## 动效：调时长/缓动改哪里
+
+所有参数集中在 `cpp/anim.h` 顶部，改一处即全局生效：
+
+```cpp
+constexpr int kHoverMs = 120;      // hover 变色
+constexpr int kRippleMs = 350;     // 点击 ripple
+constexpr float kRippleR = 62.0f;  // ripple 半径
+constexpr int kRowMs = 250;        // 行展开
+constexpr int kRollMs = 430;       // KPI 数字滚动
+constexpr int kToastMs = 220;      // Toast 进出
+constexpr int kNavMs = 200;        // 侧栏指示条滑动
+```
+
+**两个必须遵守的约束**（这是能守住 1 MB 内存预算的原因）：
+
+1. **不要引入 `saveLayer` / 离屏缓冲** —— 一块全屏缓冲就是 5.13 MB，预算直接翻五倍
+2. **帧路径里不要分配** —— 动画池是 64 槽静态数组，满了复用最老的，不要在 `draw()` 里 `new`/`push_back`
+
+渲染出来的中间态可以用 `--animdemo <目录> --frames N --easing quint` 逐帧导出，
+再 `python scripts\make_anim_gif.py` 合成 GIF 看效果。
 
 ## 关于项目背景
 

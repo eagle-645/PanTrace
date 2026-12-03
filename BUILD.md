@@ -230,18 +230,32 @@ cd "<ROOT>"
 
 **版本号只有一个来源**：`rust/Cargo.toml` 的 `version`。
 
+> **本项目（PanTrace）的版本约定：每修正一次，版本号 patch 位 +1** —— 0.1.3 → 0.1.4 → 0.1.5 …
+> 判据是「改动了行为/内容」就算一次修正；纯文档笔误可不升。
+>
+> ⚠ 这条规则**只适用于 PanTrace**，不要套用到其他项目 —— 除非在那些项目里另行确认。
+
+当前版本号出现在下列位置，改的时候要一起对齐（漏一处就会出现
+「exe 是 0.1.4、安装包还是 0.1.3」这种不一致）：
+
+| 文件 | 改什么 |
+|---|---|
+| `rust/Cargo.toml` | `version = "x.y.z"`（**唯一事实来源**） |
+| `rust/Cargo.lock` | `pantrace_core` 那一条的 `version`（**只改它**，别动依赖的 `0.1.15`） |
+| `CMakeLists.txt` | `project(PanTrace VERSION x.y.z …)` + 上方注释 |
+| `cpp/version.rc` | `PT_VERSION_STR` + 注释 |
+| `installer/PanTrace.iss` | `MyAppVersion`（三段）与 `MyAppFileVersion`（四段 `x.y.z.0`） |
+| `scripts/package.ps1` | 兜底的 `$ver = "x.y.z"` |
+| `.github/workflows/build.yml` | 三处 `$ver` + 打标签示例注释 |
+| `README.md` | 标题 `v x.y.z` + 打标签示例 |
+| `BUILD.md` | 发版示例 |
+
 ```powershell
-# 改版本只需改这一处
-#   rust/Cargo.toml → version = "0.2.0"
-.\scripts\package.ps1
-#   → PanTrace-0.2.0-setup.exe / PanTrace-0.2.0-portable.zip
-#   → 安装包属性里 FileVersion = 0.2.0.0、ProductVersion = 0.2.0
+# 改完 Cargo.toml 后
+.\scripts\build.ps1 -SkipSkia      # 重编，exe 属性跟着变
+.\scripts\package.ps1              # 产物名跟着变，并复制进 release\
 ```
 
-`installer/PanTrace.iss` 里的 `MyAppVersion` 只是**直接双击 .iss 编译时的兜底**，
-正常路径由 `package.ps1` 通过 `/DMyAppVersion=` 传入；`FileVersion` 需要的四段数字
-（`0.1.1` → `0.1.1.0`）也由脚本补好再传 `/DMyAppFileVersion=`。
-**不要在 .iss 里手改版本**，那样 package.ps1 会找不到产物并抛 `is missing`。
 **装 Inno Setup**（只需一次）：
 
 ```powershell
@@ -255,8 +269,8 @@ winget install --id JRSoftware.InnoSetup -e
 
 ```powershell
 # 方式一：打标签推送（推荐，Release 标题/附件名都用这个版本号）
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.1.3
+git push origin v0.1.3
 
 # 方式二：Actions 页手动 Run workflow，勾选 make_release
 ```

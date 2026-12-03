@@ -1,4 +1,4 @@
-# 盘迹 PanTrace · v0.1.1
+# 盘迹 PanTrace · v0.1.3
 
 > Windows 文件变更监控工具 · 单进程 · C++ Skia 软件光栅 + Rust 后端 · 零网络请求
 > **完全开源（MIT）**，欢迎贡献。
@@ -104,7 +104,9 @@ log\       ← 运行日志
 ```
 
 版本号只有一个来源：`rust/Cargo.toml` 的 `version`，改它就行，产物名和安装包属性都会跟着变。
-```
+
+> **本项目的版本约定**：每修正一次，版本号 patch 位 +1（0.1.3 → 0.1.4 → 0.1.5 …）。
+> 需要一起对齐的文件清单见 [BUILD.md](BUILD.md) 的「版本号」一节。
 
 ---
 
@@ -207,8 +209,8 @@ GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大�
    → 打标签推送即自动发布：
 
    ```powershell
-   git tag v0.1.1            # 版本号与 rust/Cargo.toml 保持一致
-   git push origin v0.1.1
+   git tag v0.1.3            # 版本号与 rust/Cargo.toml 保持一致
+   git push origin v0.1.3
    ```
 
    也可在 Actions 里手动触发并勾选 `make_release`。
@@ -221,7 +223,8 @@ GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大�
 2. **Actions → 对应 run → Artifacts → `PanTrace-packages`**（每次构建都有，含同样的两个文件；
    Artifacts 下载下来仍是 zip，需要解开）
 
-CI 会先用 winget 装 Inno Setup 6；装不上也不致命，那次只出解压包（步骤里会有 Warning）。
+CI 装 Inno Setup 6 有三档降级：**已装好** → **winget 装** → **直接下载官方安装包静默装**。
+三档都失败也不致命 —— 那次只出解压包，步骤里会有 Warning，Release 少一个附件但 CI 不会红。
 
 想跳过 Skia 编译（已有缓存时调试用）：手动触发时勾选 `skip_skia`。
 
@@ -266,19 +269,32 @@ PanTrace/
 ├── README.md / LICENSE / CONTRIBUTING.md / BUILD.md
 ├── 云端开发交接手册.md / 开发进度与完成度总结.md
 ├── CMakeLists.txt / config.json / rust-toolchain.toml
-├── cpp/                    C++ UI（19 文件）
-├── rust/                   Rust 后端
+├── cpp/                    C++ UI（29 文件）
+│   ├── app* / main.cpp / ui* / theme.h
+│   ├── screen_*.cpp        6 个页面（概览/待复核/设置/扫描/列表/报表）
+│   ├── i18n*               多语言：渲染层整串查表翻译
+│   ├── anim*               交互动效：固定大小动画池 + 脏区表
+│   └── thread_sync_shim.cpp  自建 WaitOnAddress 符号（解耦 SDK）
+├── rust/                   Rust 后端（staticlib）
 │   ├── Cargo.toml / Cargo.lock
 │   ├── .cargo/config.toml
 │   └── src/                ffi / scan / scheduler / monitor / repo /
 │                           rules / learning / retention / hasher / ...（23 文件）
-├── scripts/                build.ps1 / build-skia.ps1 / fetch_assets.py / monitor_soak.py
+├── installer/              单文件安装包（Inno Setup）
+│   ├── PanTrace.iss
+│   └── ChineseSimplified.isl
+├── scripts/                build.ps1 / build-skia.ps1 / package.ps1
+│                           fetch_assets.py / monitor_soak.py
+│                           gen_i18n.py / i18n_dict*.py / wrap_i18n.ps1
 ├── tools/                  iconmatch.py / imgdiff.py
 ├── .github/workflows/      build.yml
-├── docs/                   截图（README 配图）
+├── docs/                   截图（README 配图 4 张）
 ├── data/ log/              运行时生成，不进仓库
 └── ui-state.json           本地 UI 状态，不进仓库
 ```
+
+**产物**：`scripts\package.ps1` 一次产出两个 —— `setup.exe`（单文件安装程序）
+与 `portable.zip`（解压即用，多文件），并复制进 `release\`。
 
 ---
 
@@ -304,7 +320,14 @@ PanTrace/
 
 - 提 Issue：报 bug、提想法、讨论设计都行
 - 提 PR：修 bug、补测试、做打磨项（见 `开发进度与完成度总结.md` 的待办清单）
-- 代码约定：`cargo test --lib --release` 与 `cargo clippy` 必须干净；改 `app.h` 后全量重编
+- 代码约定：`cargo test --lib --release` 与 `cargo clippy` 必须干净；改 `cpp/*.h` 后**全量重编**
+
+新增文案 / 动效时注意两件事（细节见 [CONTRIBUTING.md](CONTRIBUTING.md)）：
+
+| 你要做的 | 去哪改 |
+|---|---|
+| 加一条界面文案的译文 | `scripts/i18n_dict.py`（C++ 侧）或 `i18n_dict_backend.py`（Rust 下发的） |
+| 调动效时长 / 缓动 | `cpp/anim.h` 顶部的 `kHoverMs` 等常量，改一处即全局生效 |
 
 开发者视角的架构、FFI 边界（44 个导出，`cpp/ffi.h` ↔ `rust/src/ffi.rs` 必须同改）、
 SQLite schema 与历史踩坑记录都在 [云端开发交接手册.md](云端开发交接手册.md)，
