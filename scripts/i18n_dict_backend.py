@@ -282,4 +282,104 @@ DICT = {
     "无限重启": ("無限重啟", "restart loop"),
     "重点监控": ("重點監控", "watched"),
     "应用自身目录": ("應用程式自身目錄", "app's own folder"),
+    # ══════════════ 十八、检查器「判定依据」（直接上屏，最优先） ══════════════
+    # 来自 ffi.rs 的 reasons[] 数组，会原样显示在右侧检查器的「04 判定依据」里。
+    "命中高危规则：该路径属于重点资产，任何写入都会进入复核队列。":
+        ("命中高危規則：該路徑屬於重點資產，任何寫入都會進入複核佇列。",
+         "High-risk rule hit: key asset, any write goes to the review queue."),
+    "命中中等风险规则：写入需人工确认后才会归档。":
+        ("命中中等風險規則：寫入需人工確認後才會歸檔。",
+         "Medium-risk rule hit: writes need manual confirmation before archiving."),
+    "该路径已在白名单中，本次变更不再提示。":
+        ("該路徑已在白名單中，本次變更不再提示。",
+         "Path is whitelisted; this change is no longer reported."),
+    "未命中风险规则：本次变更只进入变更流，不进复核队列。":
+        ("未命中風險規則：本次變更只進入變更流，不進複核佇列。",
+         "No rule matched: this change only lands in the stream, not the review queue."),
+    "目录不参与内容哈希：目录变更由子项哈希体现。":
+        ("目錄不參與內容雜湊：目錄變更由子項雜湊體現。",
+         "Directories are not hashed; child hashes reflect the change."),
+    "尚未计算哈希：当前策略未覆盖该文件，内容是否被替换无法判定。":
+        ("尚未計算雜湊：目前策略未覆蓋該檔案，內容是否被替換無法判定。",
+         "Hash not computed: current policy skips this file, so tampering can't be detected."),
+    "哈希校验通过：size / mtime / hash 与索引库记录一致，内容未被替换。":
+        ("雜湊校驗通過：size / mtime / hash 與索引庫記錄一致，內容未被替換。",
+         "Hash OK: size / mtime / hash match the index; content was not swapped."),
+    "哈希与索引库记录不一致：文件内容可能被替换，建议复核。":
+        ("雜湊與索引庫記錄不一致：檔案內容可能被替換，建議複核。",
+         "Hash mismatch: the file may have been replaced; review recommended."),
+    "该文件已标记为重点：后续任何写入都会强制进入复核队列。":
+        ("該檔案已標記為重點：後續任何寫入都會強制進入複核佇列。",
+         "Marked as watched: any further write is forced into the review queue."),
+    "哈希校验已关闭（设置 › 哈希与索引 › 校验模式）。":
+        ("雜湊校驗已關閉（設定 › 雜湊與索引 › 校驗模式）。",
+         "Hash verification is off (Settings › Hash & index › Verify mode)."),
+
+    # ══════════════ 十九、索引页 / 时间线 的数值格式串 ══════════════
+    "{} MB（WAL 模式）": ("{} MB（WAL 模式）", "{} MB (WAL mode)"),
+    "{}（高危 {} · 提醒 {} · 轻微 {}）":
+        ("{}（高危 {} · 提醒 {} · 輕微 {}）",
+         "{} ({} high · {} warning · {} low)"),
+    "{} 条": ("{} 條", "{} rules"),
+    "{} 个 / {} B": ("{} 個 / {} B", "{} / {} B"),
+
+    # ══════════════ 二十、扫描/回收 状态提示（会上屏的短句） ══════════════
+    "监控已按当前扫描根重启（卷变化 / 扫描根调整）":
+        ("監控已按目前掃描根重啟（磁碟區變化 / 掃描根調整）",
+         "Monitoring restarted for the current scan root (volume or root change)"),
+    "扫描结束已清空工作集（私有提交 {} MB / 工作集 {} MB）":
+        ("掃描結束已清空工作集（私有提交 {} MB / 工作集 {} MB）",
+         "Working set cleared after scan (private commit {} MB / working set {} MB)"),
+    "手动回收完成（EmptyWorkingSet={}，私有提交 {} MB / 工作集 {} MB）":
+        ("手動回收完成（EmptyWorkingSet={}，私有提交 {} MB / 工作集 {} MB）",
+         "Manual reclaim done (EmptyWorkingSet={}, private {} MB / working set {} MB)"),
+    # ══════════════ 二十一、错误消息（经 set_err → pt_last_error → Toast/MessageBox 上屏） ══════════════
+    # 这些看起来像日志，实际会显示给用户：保存失败走 setToast("未保存：" + 消息)，
+    # 初始化失败走 MessageBoxW。所以必须翻。
+    "内部错误（panic），已捕获": ("內部錯誤（panic），已擷取", "Internal error (panic), caught"),
+    "尚未初始化": ("尚未初始化", "Not initialized yet"),
+    "不支持的动作": ("不支援的動作", "Unsupported action"),
+    "路径为空": ("路徑為空", "Path is empty"),
+    "导出路径为空": ("匯出路徑為空", "Export path is empty"),
+    "key 为空": ("key 為空", "key is empty"),
+    "非法记录 ID": ("非法記錄 ID", "Invalid record ID"),
+    "非法判定值：{}": ("非法判定值：{}", "Invalid verdict: {}"),
+    "未知配置项：{}": ("未知設定項：{}", "Unknown setting: {}"),
+    "路径不存在，已跳过：{}": ("路徑不存在，已跳過：{}", "Path missing, skipped: {}"),
+    "文件无法读取，未计算哈希：{}": ("檔案無法讀取，未計算雜湊：{}", "Cannot read file, hash skipped: {}"),
+    "操作失败：{}": ("操作失敗：{}", "Operation failed: {}"),
+    "写文件失败：{}": ("寫入檔案失敗：{}", "Write failed: {}"),
+    "写配置失败：{}": ("寫入設定失敗：{}", "Failed to write settings: {}"),
+    "写判定失败：{}": ("寫入判定失敗：{}", "Failed to write verdict: {}"),
+    "回写 config.json 失败：{}": ("回寫 config.json 失敗：{}", "Failed to write config.json: {}"),
+    "哈希落库失败：{}": ("雜湊落庫失敗：{}", "Failed to store hash: {}"),
+    "查询变更失败：{}": ("查詢變更失敗：{}", "Failed to query changes: {}"),
+    "清空基线失败（不影响继续使用）：{}":
+        ("清空基線失敗（不影響繼續使用）：{}", "Failed to clear baseline (still usable): {}"),
+    "规则学习失败：{}": ("規則學習失敗：{}", "Rule learning failed: {}"),
+    "自动归档失败：{}": ("自動歸檔失敗：{}", "Auto-archive failed: {}"),
+    "黑名单学习失败：{}": ("黑名單學習失敗：{}", "Blocklist learning failed: {}"),
+    "打开独立连接做 VACUUM 失败：{}":
+        ("開啟獨立連線做 VACUUM 失敗：{}", "Failed to open a separate connection for VACUUM: {}"),
+    "VACUUM 未完成（库可能仍偏大）：{}":
+        ("VACUUM 未完成（庫可能仍偏大）：{}", "VACUUM incomplete (db may still be large): {}"),
+    "自动扫描未能启动（原因 {}，rc={}）":
+        ("自動掃描未能啟動（原因 {}，rc={}）", "Auto scan could not start (reason {}, rc={})"),
+    "扫描根已变更（{} → 首项 {}），清空旧基线以免误判删除":
+        ("掃描根已變更（{} → 首項 {}），清空舊基線以免誤判刪除",
+         "Scan root changed ({} → {}); old baseline cleared to avoid false deletions"),
+    "旧基线已清空，索引库 {} MB → {} MB（VACUUM={}）；下一轮扫描将按新范围重建":
+        ("舊基線已清空，索引庫 {} MB → {} MB（VACUUM={}）；下一輪掃描將按新範圍重建",
+         "Old baseline cleared, index {} MB → {} MB (VACUUM={}); next scan rebuilds it"),
+    "调度器未就绪，监控事件被丢弃":
+        ("排程器未就緒，監控事件被丟棄", "Scheduler not ready; monitor events dropped"),
+    "扫描调度已启动：{}；监控事件防抖 静默 {}s / 最长 {}s":
+        ("掃描排程已啟動：{}；監控事件防抖 靜默 {}s / 最長 {}s",
+         "Scan scheduler started: {}; debounce quiet {}s / max {}s"),
+    "记录 {} 判定为 {}": ("記錄 {} 判定為 {}", "Record {} set to {}"),
+    "加入白名单：{}（{}）": ("加入白名單：{}（{}）", "Whitelisted: {} ({})"),
+    "列表动作：kind={} id={} action={}":
+        ("清單動作：kind={} id={} action={}", "List action: kind={} id={} action={}"),
+    "日志配置已更新：enabled={} dir={} max={}B":
+        ("日誌設定已更新：enabled={} dir={} max={}B", "Log settings updated: enabled={} dir={} max={}B"),
 }

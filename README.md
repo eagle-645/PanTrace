@@ -1,4 +1,4 @@
-# 盘迹 PanTrace · v0.1.3
+# 盘迹 PanTrace · v0.1.4
 
 > Windows 文件变更监控工具 · 单进程 · C++ Skia 软件光栅 + Rust 后端 · 零网络请求
 > **完全开源（MIT）**，欢迎贡献。
@@ -105,9 +105,6 @@ log\       ← 运行日志
 
 版本号只有一个来源：`rust/Cargo.toml` 的 `version`，改它就行，产物名和安装包属性都会跟着变。
 
-> **本项目的版本约定**：每修正一次，版本号 patch 位 +1（0.1.3 → 0.1.4 → 0.1.5 …）。
-> 需要一起对齐的文件清单见 [BUILD.md](BUILD.md) 的「版本号」一节。
-
 ---
 
 ## 快速开始
@@ -209,8 +206,8 @@ GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大�
    → 打标签推送即自动发布：
 
    ```powershell
-   git tag v0.1.3            # 版本号与 rust/Cargo.toml 保持一致
-   git push origin v0.1.3
+   git tag v0.1.4            # 版本号与 rust/Cargo.toml 保持一致
+   git push origin v0.1.4
    ```
 
    也可在 Actions 里手动触发并勾选 `make_release`。

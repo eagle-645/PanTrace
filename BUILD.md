@@ -230,13 +230,8 @@ cd "<ROOT>"
 
 **版本号只有一个来源**：`rust/Cargo.toml` 的 `version`。
 
-> **本项目（PanTrace）的版本约定：每修正一次，版本号 patch 位 +1** —— 0.1.3 → 0.1.4 → 0.1.5 …
-> 判据是「改动了行为/内容」就算一次修正；纯文档笔误可不升。
->
-> ⚠ 这条规则**只适用于 PanTrace**，不要套用到其他项目 —— 除非在那些项目里另行确认。
-
 当前版本号出现在下列位置，改的时候要一起对齐（漏一处就会出现
-「exe 是 0.1.4、安装包还是 0.1.3」这种不一致）：
+「exe 是 0.1.5、安装包还是 0.1.4」这种不一致）：
 
 | 文件 | 改什么 |
 |---|---|
@@ -269,8 +264,8 @@ winget install --id JRSoftware.InnoSetup -e
 
 ```powershell
 # 方式一：打标签推送（推荐，Release 标题/附件名都用这个版本号）
-git tag v0.1.3
-git push origin v0.1.3
+git tag v0.1.4
+git push origin v0.1.4
 
 # 方式二：Actions 页手动 Run workflow，勾选 make_release
 ```

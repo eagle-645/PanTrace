@@ -712,8 +712,18 @@ DICT = {
     "提醒项": ("提醒項", "warnings"),
     "白名单项": ("白名單項", "whitelisted"),
     "噪声项": ("雜訊項", "noise"),
+    # ══════════════ 二十二、检查器「判定依据」的 demo 兜底文案 ══════════════
+    # 来自 cpp/screen_overview.cpp 04 段：detail.reason 为空时的演示文本。
+    "命中黑名单。该目录被标记为「重点资产」，任何写入都会进入复核队列。":
+        ("命中黑名單。該目錄被標記為「重點資產」，任何寫入都會進入複核佇列。",
+         "Blocklisted. This folder is a key asset; any write goes to the review queue."),
+    "三元组校验通过：size / mtime / hash 与哈希库记录一致，内容未被替换。":
+        ("三元組校驗通過：size / mtime / hash 與雜湊庫記錄一致，內容未被替換。",
+         "Triple check passed: size / mtime / hash match; content was not swapped."),
+    "同一进程写入，与 09:18 的「供应商_华南区.xlsx」来自同一 Excel 实例。":
+        ("同一行程寫入，與 09:18 的「供應商_華南區.xlsx」來自同一 Excel 實例。",
+         "Same process wrote it, same Excel instance as supplier_south_0903.xlsx at 09:18."),
 }
-
 
 # 有意不翻译的：纯语言名（自身就是那个语言写法）、纯符号、字体名
 KEEP_AS_IS = {

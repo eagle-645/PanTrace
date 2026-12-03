@@ -69,9 +69,6 @@ foreach ($l in 'zh-CN','zh-TW','en') {
 - 新功能要有对应单测；改动要更新 `README.md` / `BUILD.md` / 交接文档
 - `scripts/package.ps1`、`scripts/wrap_i18n.ps1` **必须保持纯 ASCII**：
   Windows PowerShell 5.1 按 GBK 读 .ps1，中文注释会被截断甚至导致解析失败
-- **本项目每修正一次，版本号 patch 位 +1**（0.1.3 → 0.1.4 → 0.1.5 …）。
-  改动行为或内容就算一次；升级时要一起对齐的文件见 `BUILD.md` 的「版本号」表格
-  这条规则**仅适用于 PanTrace**，不是通用规范
 
 ## 多语言：加一条译文怎么改
 
