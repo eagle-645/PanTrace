@@ -228,6 +228,20 @@ cd "<ROOT>"
   没有它们的话解压出来看不到 `data\`、`log\`
 - 安装包的卸载**保留 `data\index.db`**（用户资产），只清 `log\`
 
+**版本号只有一个来源**：`rust/Cargo.toml` 的 `version`。
+
+```powershell
+# 改版本只需改这一处
+#   rust/Cargo.toml → version = "0.2.0"
+.\scripts\package.ps1
+#   → PanTrace-0.2.0-setup.exe / PanTrace-0.2.0-portable.zip
+#   → 安装包属性里 FileVersion = 0.2.0.0、ProductVersion = 0.2.0
+```
+
+`installer/PanTrace.iss` 里的 `MyAppVersion` 只是**直接双击 .iss 编译时的兜底**，
+正常路径由 `package.ps1` 通过 `/DMyAppVersion=` 传入；`FileVersion` 需要的四段数字
+（`0.1.1` → `0.1.1.0`）也由脚本补好再传 `/DMyAppFileVersion=`。
+**不要在 .iss 里手改版本**，那样 package.ps1 会找不到产物并抛 `is missing`。
 **装 Inno Setup**（只需一次）：
 
 ```powershell
@@ -241,8 +255,8 @@ winget install --id JRSoftware.InnoSetup -e
 
 ```powershell
 # 方式一：打标签推送（推荐，Release 标题/附件名都用这个版本号）
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 
 # 方式二：Actions 页手动 Run workflow，勾选 make_release
 ```

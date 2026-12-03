@@ -7,6 +7,7 @@
 //   kind 2 = 归档（verdict ∈ whitelist/noise/ignored）行操作：定位文件
 //   kind 3 = 索引库统计（分页无意义）     页操作：立即回收
 #include "app.h"
+#include "i18n.h"
 
 #include <algorithm>
 #include <cmath>
@@ -210,7 +211,7 @@ void drawList(App& a) {
         char buf[96];
         int64_t from = a.listRows.empty() ? 0 : (int64_t)a.st.listOffset + 1;
         int64_t to = (int64_t)a.st.listOffset + (int64_t)a.listRows.size();
-        snprintf(buf, sizeof buf, "共 %lld 条 · 第 %lld-%lld 条", (long long)a.listTotal,
+        snprintf(buf, sizeof buf, i18n::translate("共 %lld 条 · 第 %lld-%lld 条").c_str(), (long long)a.listTotal,
                  (long long)from, (long long)to);
         r.text(buf, x0 + 18, fy + 12, 10.5f, t.Muted, FW::Regular);
 

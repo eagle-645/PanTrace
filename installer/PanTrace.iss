@@ -17,16 +17,37 @@
 
 #define MyAppName "盘迹 PanTrace"
 #define MyAppNameEn "PanTrace"
-#define MyAppVersion "0.1.0"
+
+; 版本号**不再写死**。
+;
+; 默认值 0.1.0 只是"直接双击 .iss 编译"时的兜底；正常路径由 scripts/package.ps1
+; 从 rust/Cargo.toml 读出后传进来：
+;     ISCC.exe /DMyAppVersion=0.1.1 installer\PanTrace.iss
+;
+; 之前这里硬编码 0.1.0，导致"改了 Cargo.toml 版本 → package.ps1 找 0.1.1-setup.exe
+; 但 ISCC 产出的是 0.1.0-setup.exe → 报 missing"。
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.1"
+#endif
+; Windows 文件属性里的"文件版本"必须是 a.b.c.d 四段数字，由 package.ps1
+; 从 0.1.0 补成 0.1.0.0 后传进来（不传则用下面默认值兜底）
+#ifndef MyAppFileVersion
+  #define MyAppFileVersion "0.1.1.0"
+#endif
 #define MyAppPublisher "PanTrace"
 #define MyAppExeName "PanTrace.exe"
-#define MyAppId "{{8F3C2A41-6D5E-4B97-9C1A-2E7D4B8F5A30}"
+#define MyAppId "{{8F3C2A41-6D5E-4B97-9C1A-2E7D4B8F5A30}}"
 
 [Setup]
 AppId={#MyAppId}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
+; 让右键属性里也有版本号（默认只写 ProductVersion，FileVersion 会是空的）
+VersionInfoVersion={#MyAppFileVersion}
+VersionInfoProductName={#MyAppName}
+VersionInfoProductVersion={#MyAppVersion}
+VersionInfoCompany={#MyAppPublisher}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={localappdata}\Programs\{#MyAppNameEn}
 DefaultGroupName={#MyAppName}

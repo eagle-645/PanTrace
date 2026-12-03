@@ -15,6 +15,8 @@
 
 #include "diag.h"
 #include "ffi.h"
+#include "i18n.h"
+#include "anim.h"
 #include "json_lite.h"
 
 namespace pt {
@@ -39,8 +41,8 @@ const LangOption* langOptions() {
     static const LangOption kOpts[] = {
         {"system", "使用系统设置", "推荐"},
         {"zh-CN", "简体中文", ""},
-        {"zh-TW", "繁體中文", "待译"},
-        {"en", "English", "待译"},
+        {"zh-TW", "繁體中文", ""},
+        {"en", "English", ""},
     };
     return kOpts;
 }
@@ -147,9 +149,9 @@ std::string fmtAgo(int64_t ms) {
     int64_t now = (int64_t)time(nullptr) * 1000;
     int64_t d = now - ms;
     if (d < 0) d = 0;
-    if (d < 60'000) return "刚刚";
-    if (d < 3'600'000) return std::to_string(d / 60'000) + "分钟前";
-    if (d < 86'400'000) return std::to_string(d / 3'600'000) + "小时前";
+    if (d < 60'000) return i18n::translate("刚刚");
+    if (d < 3'600'000) return std::to_string(d / 60'000) + i18n::translate("分钟前");
+    if (d < 86'400'000) return std::to_string(d / 3'600'000) + i18n::translate("小时前");
     return std::to_string(d / 86'400'000) + "天前";
 }
 
@@ -920,7 +922,15 @@ void App::loadDemo() {
 }
 
 void App::draw() {
+    // 每帧开头推一次动效时钟。
+    //
+    // 为什么 tick() 里推过这里还要推：首帧（以及 --shot 之类不跑消息循环的路径）
+    // 从没调用过 App::tick，`g_now` 还是 0；这时若有控件在绘制里 start() 一个
+    // 动画，起点时间会被记成 0，下一帧算出"已过去几百万毫秒"→ 动画瞬间跳到终点。
+    // 在绘制入口再推一次，保证任何路径下时钟都有效（幂等，代价可忽略）。
+    anim::tick((int64_t)GetTickCount64());
     static int frameNo = 0;
+
     const bool trace = (frameNo < 3);
     char tag[96];
 
@@ -1009,38 +1019,61 @@ void App::draw() {
     }
 
     // ── 轻提示（Toast）：所有屏幕通用，画在最上层
+    //
+    // 动效参数（2026-12-01 定稿）：220 ms，ease-out cubic，位移 14 px。
+    // 入场/出场都由 anim 池驱动：池是静态数组，不产生堆分配，
+    // 也不保存任何帧图像 —— 只是把 ty 和 alpha 按时间算出来。
     if (!st.toast.empty() && (int64_t)GetTickCount64() < st.toastUntil) {
         const Theme& t = r.t();
         float tw = r.textWidth(st.toast.c_str(), 11.5f, FW::Medium) + 36;
         if (tw > 720) tw = 720;
         float tx = layout::W * 0.5f - tw * 0.5f;
-        float ty = layout::StatusY - 62;
+        const int64_t nowMs = (int64_t)GetTickCount64();
+        const int64_t shownMs = 2500 - (st.toastUntil - nowMs);
 
-        // `ui.animations`：开启时做淡入 + 轻微上浮，关闭时直接出现。
-        //
-        // 之前这个设置只是被读进 `AppState` 就没下文了（纯装饰）。
-        // 这里把它接到唯一真正有"动画"语义的地方：Toast 出现的前 180 ms。
-        // 用 `GetTickCount64` 推进入场时间，不引入额外状态机。
-        int64_t nowMs = (int64_t)GetTickCount64();
-        int64_t shownMs = 2500 - (st.toastUntil - nowMs);
-        if (st.uiAnimations && shownMs >= 0 && shownMs < 180) {
-            float k = (float)shownMs / 180.0f;   // 0 → 1
-            // 由透明到不透明：Skia 里用 alpha 缩放颜色
-            U8CPU a = (U8CPU)(255 * k);
-            ty += (1.0f - k) * 8.0f;             // 从下方 8px 浮上来
+        // 入场进度（0→1）：只在出现后的 kToastMs 内推进
+        float k = 1.0f;
+        if (st.uiAnimations) {
+            k = anim::ease(anim::Curve::OutCubic,
+                           shownMs <= 0 ? 0.0f
+                                        : (float)shownMs / (float)anim::kToastMs);
+            if (k > 1.0f) k = 1.0f;
+        }
+        // 出场：剩余时间不足 kToastMs 时反向淡出
+        const int64_t leftMs = st.toastUntil - nowMs;
+        float out = 1.0f;
+        if (st.uiAnimations && leftMs < (int64_t)anim::kToastMs) {
+            out = anim::ease(anim::Curve::OutCubic,
+                             leftMs <= 0 ? 0.0f : (float)leftMs / (float)anim::kToastMs);
+        }
+        const float a01 = k * out;
+
+        float ty = layout::StatusY - 62 + (1.0f - k) * anim::kToastLift + (1.0f - out) * anim::kToastLift;
+        if (a01 > 0.004f) {
+            const U8CPU a = (U8CPU)(255.0f * a01);
             SkColor bg = t.dark ? t.Card2 : t.Ink;
             SkColor fg = t.dark ? t.Ink : t.Card;
             bg = SkColorSetA(bg, a);
             fg = SkColorSetA(fg, a);
             r.fill(tx, ty, tw, 34, bg, 8);
             r.textEllipsis(st.toast.c_str(), tx + 18, ty + 22, tw - 36, 11.5f, fg, FW::Medium);
-        } else {
-            r.fill(tx, ty, tw, 34, t.dark ? t.Card2 : t.Ink, 8);
-            r.textEllipsis(st.toast.c_str(), tx + 18, ty + 22, tw - 36, 11.5f,
-                           t.dark ? t.Ink : t.Card, FW::Medium);
+            anim::addDirty(tx - 2, ty - 2, tw + 4, 38);
         }
     }
 
+    // ── 动画自驱动：本帧还有动画在跑，就请求下一帧
+    //
+    // 立即模式 UI 默认只在"状态变了"时重绘；动画是时间驱动的，
+    // 不主动请求就会停在第 0 帧（用户看到"没有效果"就是因为这个）。
+    // 这里只在**确实有动画**时才重绘，静止时不产生任何额外帧。
+    if (anim::activeCount() > 0) {
+        if (anim::running(0x4E415600u) || anim::running(0x4B5000u) ||
+            anim::running(0x4B5001u) || anim::running(0x4B5002u) ||
+            anim::running(0x4B5003u) || anim::running(0x4856C000u) ||
+            anim::running(0x52495000u)) {
+            if (hwnd_) SetTimer(hwnd_, 2, 16, nullptr);   // 16 ms ≈ 60 fps
+        }
+    }
     if (trace) diag::stage("draw:end");
     drawCount++;
     frameNo++;
@@ -2124,6 +2157,10 @@ void App::refreshReport() {
 }
 
 void App::onClick(float x, float y) {
+    // 记下这次点击的位置：ripple 要"从手指落点扩散"，而不是永远从控件中心。
+    st.clickX = x;
+    st.clickY = y;
+
     // ── 批量确认/忽略的二次确认状态机
     //
     // 先把当前武装态取快照并清掉：只有"这一次点击正好落在同一个批量按钮上
@@ -2240,7 +2277,19 @@ void App::onClick(float x, float y) {
                 refreshReport();
                 break;
 
-            case Act::StartScan: startScan(); break;
+            case Act::StartScan:
+                // 启动 ripple（350 ms / 半径 62 px）。之前只写了"读取 ripple"的
+                // 绘制代码，却没人 start 它 —— 点下去永远不会扩散。
+                anim::start(0x52495000u, 0.0f, 1.0f, anim::kRippleMs, anim::Curve::OutQuint);
+                {
+                    char d[128];
+                    snprintf(d, sizeof d, "RIPSTART active=%d run=%d en=%d",
+                             anim::activeCount(), anim::running(0x52495000u) ? 1 : 0,
+                             anim::enabled() ? 1 : 0);
+                    diag::stage(d);
+                }
+                startScan();
+                break;
             case Act::PauseScan: pauseScan(); break;
             case Act::CancelScan: cancelScan(); break;
             case Act::MenuExpand:
@@ -2297,15 +2346,13 @@ void App::onClick(float x, float y) {
                 st.uiLanguage = o.code;
                 st.langMenuOpen = false;
                 setSetting("ui.language", st.uiLanguage, nullptr);
-                // 翻译还没接：非简体明确告知，别让人以为点了没反应。
+                // 语言已真正接通：切换后立刻 setLanguage，让 r.text 走新译文
+                i18n::setLanguage(effectiveLanguage(st.uiLanguage));
                 if (lidx == 0) {
                     setToast(std::string("界面语言：跟随系统（当前 ") +
                              langDisplayName(effectiveLanguage(st.uiLanguage)) + "）");
-                } else if (lidx == 1) {
-                    setToast("界面语言：简体中文");
                 } else {
-                    setToast(std::string(o.label) +
-                             " 界面尚未翻译，当前仍按简体中文显示（选择已保存）");
+                    setToast(std::string("界面语言：") + o.label);
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 break;
@@ -3323,7 +3370,8 @@ void App::applyUiSettings() {
             st.uiScrollbarWidth = std::clamp(atoi(val.c_str()), 4, 16);
         } else if (key == "ui.animations") {
             st.uiAnimations = (val != "false");
-        } else if (key == "ui.group_expanded") {
+            st.uiAnimations = (val != "false");
+            anim::setEnabled(st.uiAnimations);
             st.uiGroupExpanded = (val == "true");
         } else if (key == "ui.group_preview_count") {
             // 0 = 折叠即完全收起；1..20 = 预览几行
@@ -3339,8 +3387,23 @@ void App::applyUiSettings() {
         }
     }
 
+    // 界面语言落到 i18n 层：之后所有 r.text() 都会自动查表翻译。
+    // 注意要传**已解析**的语言（system → 实际语言），渲染层不认识 "system"。
+    i18n::setLanguage(effectiveLanguage(st.uiLanguage));
+
     // 界面字体落到 Renderer（内部族名没变会直接返回，不会每帧重建 typeface）
-    r.setFontFamily(st.uiFontFamily);
+    //
+    // 语言相关的默认字体：
+    //   · 用户显式选了字体 → 用它（覆盖下面的一切）
+    //   · 没选 且 界面是英文 → 优先 Segoe UI：拉丁字形比雅黑的拉丁部分更准确，
+    //     中文仍逐字回退到雅黑（FontBank 的缺字回退），不会出方框
+    //   · 其余情况 → 空串，走 FontBank 的默认链（Microsoft YaHei UI）
+    {
+        std::string family = st.uiFontFamily;
+        if (family.empty() && i18n::language() == "en") family = "Segoe UI";
+        r.setFontFamily(family);
+    }
+
 
     // 字体缩放落到 Renderer 上：它改变的是"整体缩放"（fit_ = DPI × 字体缩放），
     // 字号与控件尺寸共用同一个系数，所以 150% 下不会出现文字撑破控件。
@@ -4023,6 +4086,11 @@ void App::setSetting(const std::string& key, const std::string& value, SettingIt
 // ════════════════════════════════════════════════
 
 void App::tick() {
+    // 推进动效时钟（每帧一次）。tick 只做一件事：把到期的动画槽标记完成。
+    // 池是静态数组，这里不分配任何内存。
+    anim::tick((int64_t)GetTickCount64());
+    anim::clearDirty();
+
     if (!backendReady) return;
 
     int32_t pct = 0, state = 0;
@@ -4106,17 +4174,26 @@ void App::tick() {
 // 看起来像"闪一下"而不是滑动。这里只在切换后的 ~200 ms 内临时开一个
 // 高频定时器，结束立刻 KillTimer —— 稳态下没有任何额外开销。
 void App::tickAnim() {
-    if (st.navAnimStart == 0) {
+    // 动画帧驱动：只要还有动画在跑，就以 ~60 fps 重绘，直到全部结束再销毁定时器。
+    //
+    // 【曾经的 bug】动画只在"开始的那一帧"算了一次值，之后没人再请求重绘，
+    // 于是画面停在第 0 帧 —— 用户看到的就是"没有效果"。
+    // 现在：绘制末尾（App::draw）发现有活动动画就 InvalidateRect，
+    // 这个定时器负责在动画期间把时钟推进下去。
+    anim::tick((int64_t)GetTickCount64());
+
+    const bool pageAnim = (st.navAnimStart != 0);
+    if (pageAnim) {
+        const int64_t el = (int64_t)GetTickCount64() - st.navAnimStart;
+        if (el >= 190) st.navAnimStart = 0;
+    }
+
+    if (!pageAnim && anim::activeCount() == 0) {
         KillTimer(hwnd_, 2);
+        // 收尾一帧：让动画结束后落在准确的目标值上
+        InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
-    const int64_t el = (int64_t)GetTickCount64() - st.navAnimStart;
-    if (el >= 190) {
-        st.navAnimStart = 0;
-        KillTimer(hwnd_, 2);
-    }
-    // 动画最后一帧也要重绘：偏移归 0、命中区归位
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
-
 } // namespace pt

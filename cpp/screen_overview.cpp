@@ -1,5 +1,7 @@
 // 屏 01 变更概览 + 共用的侧栏/顶栏
 #include "app.h"
+#include "i18n.h"
+#include "anim.h"
 
 #include <algorithm>
 #include <cmath>
@@ -157,7 +159,7 @@ void drawSidebar(App& a) {
                 std::string drive = "多个盘";
                 if (first.size() >= 3 && first[1] == ':' && (first[2] == '\\' || first[2] == '/'))
                     drive = first.substr(0, 3);
-                rootLabel = drive + " · " + std::to_string(lines) + " 个目录";
+                rootLabel = drive + " · " + std::to_string(lines) + i18n::translate(" 个目录");
             }
         }
     }
@@ -177,12 +179,14 @@ void drawSidebar(App& a) {
         r.text(title, 10, y + 13, 10.5f, t.Faint, FW::Bold, Align::Left, 0.14f * 10.5f);
         y += 24;
     };
+    float navY[8] = {0, 0, 0, 0, 0, 0, 0, 0};   // 各项的 y，供指示条插值
     auto item = [&](int idx, int count, bool selected, bool badge) {
         float ih = 32;
+        // 记录本项 y，供"选中指示条"在项之间滑动用（见本函数末尾）
+        if (idx >= 0 && idx < 8) navY[idx] = y;
         if (selected) {
             r.fill(0, y - 1, layout::SideW - 8, ih, t.LimeBg, 7);
             r.stroke(0, y - 1, layout::SideW - 8, ih, t.LimeLine, 7, 1);
-            r.fill(0, y + 4, 3, ih - 10, t.Lime, 2);
         }
         // 图标（16×16，中心 x=26）与文字（x=40）—— 与设计稿 13px / 32px 行高对齐
         drawNavGlyph(r, idx, 18.0f, y + 8, selected ? t.LimeInk : t.Ink3);
@@ -225,24 +229,51 @@ void drawSidebar(App& a) {
     item(6, (int)a.nav.indexMb, a.st.navSel == 6, false);
     item(7, (int)a.nav.recent, a.st.navSel == 7, false);
 
-    // ── 底部：设置入口（原「账号占位」已移除，本版不做账号功能）
+    // ── ⑥ 侧栏选中指示条：在 8 个导航项之间**滑动**（200 ms，ease-out cubic）
     //
-    // 三个图标统一成"现代扁平"风格：圆角方块底 + 单色矢量字形，
-    // 配色以绿色为主，蓝 / 粉 / 灰 / 黑做辅助区分：
-    //   设置 = 绿（主色）    语言 = 蓝    主题 = 粉（暗色时转灰）
-    float ay = layout::H - 56;
+    // 只画 1 条 3×22 的圆角矩形。位置由 anim 池插值，不保存任何快照；
+    // 池里就是一个 float 从 from 走到 to。
+    {
+        static int sLastSel = -1;
+        static float sBarY = 0;
+        const int sel = a.st.navSel;
+        if (sel >= 0 && sel < 8) {
+            const float targetY = navY[sel] + 4;
+            if (sLastSel < 0) {
+                sBarY = targetY;
+            } else if (sel != sLastSel) {
+                anim::start(0x4E415600u, sBarY, targetY, anim::kNavMs, anim::Curve::OutCubic);
+            }
+            sLastSel = sel;
+            sBarY = anim::value(0x4E415600u, targetY);
+            r.fill(0, sBarY, 3, 22, t.Lime, 2);
+            if (anim::running(0x4E415600u)) anim::addDirty(0, sBarY - 2, 8, 28);
+        }
+    }
+
+    // 底部两块改成**上下两行**：
+    //
+    //   第 1 行：设置入口（图标 + 标题 + 副标题）
+    //   第 2 行：语言 / 主题按钮，右对齐
+    //
+    // 原来是同一行左右排：中文时刚好放得下，换成英文（Settings / Export · Import /
+    // Bright）后副标题被右边的按钮压住、还出现 "Export · Impo." 这种截断
+    // —— 2026-12-01 用户截图反馈。分行后每种语言都有完整宽度，不再互相挤。
+    const float kBottomH = 78;
+    float ay = layout::H - kBottomH;
     r.hline(0, ay, layout::SideW, t.Line2);
     {
+        // 命中区按整行给，图标与文字都在里面
         const bool hov = (a.st.mouseX >= 6 && a.st.mouseX < layout::SideW - 10 &&
-                          a.st.mouseY >= ay + 8 && a.st.mouseY < ay + 46);
-        if (hov) r.fill(6, ay + 8, layout::SideW - 18, 36, t.Hover, 7);
+                          a.st.mouseY >= ay + 4 && a.st.mouseY < ay + 44);
+        if (hov) r.fill(6, ay + 4, layout::SideW - 18, 40, t.Hover, 7);
 
         // ── 图标 1：设置（滑杆 "sliders"，绿色）
         //
         // 用滑杆而不是齿轮：齿轮在 24px 里画出来必然是"一圈尖齿"，
         // 缩小后像太阳/雪花；滑杆三条线 + 三个圆点更扁平、更易辨认，
         // 也是目前主流桌面应用的设置图标画法。
-        const float gx = 25, gy = ay + 26;
+        const float gx = 25, gy = ay + 24;
         r.fill(gx - 12, gy - 12, 24, 24, t.LimeBg, 7);
         {
             const float l0 = gx - 7.0f, l1 = gx + 7.0f;
@@ -255,24 +286,24 @@ void drawSidebar(App& a) {
                 r.circle(knobs[k], ys[k], 0.9f, t.LimeBg);
             }
         }
-        r.text("设置", 46, ay + 27, 12.5f, t.Ink2, FW::Medium);
-        r.text("导出 · 导入", 46, ay + 42, 9.5f, t.Faint, FW::Regular);
-        a.hit("nav-settings", 0, ay + 6, layout::SideW - 8, 40, Act::OpenSettings);
+        // 标题与副标题都按可用宽度截断：英文比中文长，宁可省略号也不要压到边界
+        const float txtX = 46;
+        const float txtW = layout::SideW - 12 - txtX;
+        r.text("设置", txtX, ay + 22, 12.5f, t.Ink2, FW::Medium);
+        r.textEllipsis("导出 · 导入", txtX, ay + 37, txtW, 9.5f, t.Faint, FW::Regular);
+        a.hit("nav-settings", 0, ay + 2, layout::SideW - 8, 44, Act::OpenSettings);
     }
 
-    // ── 语言 / 主题两个按钮：并排在底部右侧
-    //
-    // 语言是新增入口（本版只做"路径"：保存选择 + 提示暂未翻译），
-    // 主题沿用原来的胶囊按钮，但图标从"色点"换成扁平日月矢量。
+    // ── 第 2 行：语言 / 主题两个按钮（右对齐）
     const char* cur = skinName(a.st.skin);
-    float pw = r.textWidth(cur, 10.5f, FW::Medium);
-    float bw = 22 + pw + 16;          // 图标 + 文字 + 箭头 + 内边距
     const float bh = 24;
+    const float subPw = r.textWidth(cur, 10.5f, FW::Medium);
+    const float bw = 22 + subPw + 16;          // 图标 + 文字 + 箭头 + 内边距
+    const float byy = ay + 50;
     const float bx = layout::SideW - 12 - bw;
-    const float byy = ay + 18;
     const bool open = a.st.skinMenuOpen;
 
-    // ── 图标 2：语言（地球，蓝色）
+    // ── 图标 2：语言（地球，蓝色）放在主题按钮左边
     {
         const float lw = 26, lbx = bx - 5 - lw;
         const bool lopen = a.st.langMenuOpen;
@@ -330,7 +361,7 @@ void drawSidebar(App& a) {
     if (a.st.langMenuOpen && !a.st.langMenuFromSettings) {
         const float mw = 190;
         const float mh = 10 + (float)langOptionCount() * 30;
-        drawLangMenu(a, layout::SideW - 12 - mw, ay + 18 - mh - 6, mw);
+        drawLangMenu(a, layout::SideW - 12 - mw, byy - mh - 6, mw);
     }
 
     // ── 皮肤下拉菜单（向上弹出，覆盖导航区底部）
@@ -339,7 +370,7 @@ void drawSidebar(App& a) {
         const float rowH = 30, mw = 168;
         const float mh = 10 + n * rowH;
         float mx = layout::SideW - 12 - mw;
-        float my = ay + 18 - mh - 6;
+        float my = byy - mh - 6;
 
         r.fill(mx, my, mw, mh, t.Card, 9);
         r.stroke(mx, my, mw, mh, t.Line3, 9, 1);
@@ -475,6 +506,11 @@ static void drawSearchBox(App& a, float x, float y, float w, float h, const char
 
 void drawTopbar(App& a) {
     Renderer& r = a.r;
+    // 扫描按钮本帧的矩形（Idle 时是胶囊、扫描中是 38×38 圆）。
+    // ripple 在 if/else 之外绘制，所以要用函数级变量把矩形传出去。
+    static float g_scanBtnX = 0.0f;
+    static float g_scanBtnW = 100.0f;
+    static bool g_scanBtnCircle = false;
     const Theme& t = r.t();
 
     // 列表页 / 报表页自带标题行（标题 + 副标题 + 右侧动作），顶栏只留背景与分隔线
@@ -507,7 +543,7 @@ void drawTopbar(App& a) {
         x2 += 12;
         {
             char buf[64];
-            snprintf(buf, sizeof buf, "%d 项待处理 · 其中 %d 项高危", a.board.quotaUsed,
+            snprintf(buf, sizeof buf, i18n::translate("%d 项待处理 · 其中 %d 项高危").c_str(), a.board.quotaUsed,
                      a.board.high);
             const float titleMax =
                 std::max(0.0f, (layout::MainX + layout::MainW - kRevReserved) - x2);
@@ -526,7 +562,7 @@ void drawTopbar(App& a) {
             if (armed) {
                 // 武装态用珊瑚红实心按钮 + "确认全部 N 项？"
                 char buf[40];
-                snprintf(buf, sizeof buf, "确认全部 %d 项？", (int)a.board.cards.size());
+                snprintf(buf, sizeof buf, i18n::translate("确认全部 %d 项？").c_str(), (int)a.board.cards.size());
                 float aw2 = r.textWidth(buf, 12, FW::Medium) + 30.0f;
                 bw = std::max(bw, aw2);
                 rx2 = layout::InspX - 16 - bw;
@@ -548,7 +584,7 @@ void drawTopbar(App& a) {
         {
             const bool armed = (a.st.batchArm == 2);
             char buf[40];
-            snprintf(buf, sizeof buf, "确认忽略 %d 项？", (int)a.board.cards.size());
+            snprintf(buf, sizeof buf, i18n::translate("确认忽略 %d 项？").c_str(), (int)a.board.cards.size());
             float bw = armed ? (r.textWidth(buf, 12, FW::Medium) + 30.0f) : kIgnoreBw;
             rx2 -= bw;
             if (armed) {
@@ -590,7 +626,11 @@ void drawTopbar(App& a) {
         diag::stage("tb:set-crumb-ok");
         float rx3 = layout::W - 16;
         {
-            float bw = kExpBw;
+            // 导出配置按钮：宽度按**译文**算（英文 "Export settings" 比中文宽一倍），
+            // 文案也用它自己的宽度定位，不能写死 rx3+30（原来那样英文会画到按钮外）
+            const std::string expLabel = i18n::translate("导出配置");
+            float expTextW = r.textWidth("导出配置", 13, FW::Medium);
+            float bw = expTextW + 42.0f;
             rx3 -= bw;
             drawBtnPrimary(r, rx3, 13, bw, 32, "", false);
             // 导出图标：向下箭头 + 底板
@@ -601,7 +641,7 @@ void drawTopbar(App& a) {
                                        SkPoint::Make(rx3 + 23.0f, 28.0f)};
             r.polyline(ar, onLime2, 1.4f);
             r.line(rx3 + 15.5f, 34, rx3 + 23.5f, 34, onLime2, 1.5f);
-            r.text("导出配置", rx3 + 30, 34, 13, onLime2, FW::Medium);
+            r.text(expLabel.c_str(), rx3 + 30, 34, 13, onLime2, FW::Medium);
             a.hit("set-export", rx3, 13, bw, 32, Act::ExportSettings);
             diag::stage("tb:set-export-ok");
             rx3 -= 10;
@@ -685,7 +725,7 @@ void drawTopbar(App& a) {
         r.circle(x + 3.0f, 27.5f, 3.0f, t.Lime2);
         x += 13;
         std::string when = "尚未扫描";
-        if (a.summary.lastScanTs > 0) when = "上次扫描 " + fmtAgo(a.summary.lastScanTs * 1000);
+        if (a.summary.lastScanTs > 0) when = i18n::translate("上次扫描 ") + fmtAgo(a.summary.lastScanTs * 1000);
         r.text(when.c_str(), x, 32, 12.5f, t.Muted, FW::Regular);
         x += r.textWidth(when.c_str(), 12.5f, FW::Regular) + 8;
         // 秒数只在还剩够地方时才画
@@ -693,7 +733,7 @@ void drawTopbar(App& a) {
             midDot(x);
             x += 12;
             char sec[32];
-            snprintf(sec, sizeof sec, "%.1f秒", (double)a.summary.lastScanMs / 1000.0);
+            snprintf(sec, sizeof sec, i18n::translate("%.1f秒").c_str(), (double)a.summary.lastScanMs / 1000.0);
             r.text(sec, x, 32, 12.5f, t.Muted, FW::Regular);
         }
     }
@@ -726,12 +766,43 @@ void drawTopbar(App& a) {
     //   · 扫描中 → 再点一下 = 取消本轮（悬停时环变红并显示 ✕，提示可取消）
     //   · 想看扫描详情 → 点右边的「展开」按钮（唯一入口）
     if (a.st.scanState == ScanState::Idle || a.st.scanState == ScanState::Cancelled) {
+    if (a.st.scanState == ScanState::Idle || a.st.scanState == ScanState::Cancelled) {
         rx -= 10;
         float bw = r.textWidth("立即扫描", 13.5f, FW::Medium) + 26;
         rx -= bw;
         bool hover = (a.st.mouseX >= rx && a.st.mouseX < rx + bw && a.st.mouseY >= 13 &&
                       a.st.mouseY < 45);
-        drawBtnPrimary(r, rx, 13, bw, 32, "立即扫描", hover);
+
+        // ── ① hover 渐变 120 ms + ② 点击 ripple 350 ms / 半径 62 px
+        //
+        // hover 不是瞬间变色，而是把"悬停进度"从 0 滑到 1（离开再滑回 0）；
+        // ripple 是一次性的半径/alpha 动画，裁剪在按钮矩形内。
+        // 两者都只是两个 float 的插值，没有任何缓冲或位图。
+        {
+            const uint32_t kHover = 0x4856C000u;   // hover: primary button
+            const uint32_t kRip = 0x52495000u;     // ripple
+            static bool sWasHover = false;
+            if (hover != sWasHover) {
+                anim::start(kHover, sWasHover ? 1.0f : 0.0f, hover ? 1.0f : 0.0f,
+                            anim::kHoverMs, anim::Curve::OutCubic);
+                sWasHover = hover;
+            }
+            float hk = anim::value(kHover, hover ? 1.0f : 0.0f);
+
+            // 底色：Lime → 稍深的 Lime2，按 hk 插值
+            const SkColor base = anim::lerpColor(t.Lime, t.Lime2, hk);
+            const float rr = 7.0f;
+            r.fill(rx, 13, bw, 32, base, rr);
+            const SkColor fg = r.dark() ? t.HiCard : (SkColor)0xFFFFFFFF;
+            r.text("立即扫描", rx + bw * 0.5f, 13 + 20.5f, 13.5f, fg, FW::Medium, Align::Center);
+
+            if (anim::running(kHover)) {
+                anim::addDirty(rx - 2, 11, bw + 4, 36);
+            }
+            // 记录按钮矩形，供分支外的 ripple 统一绘制（见下面 ── 点②）
+            g_scanBtnX = rx;
+            g_scanBtnW = bw;
+        }
         a.hit("btn-scan-primary", rx, 13, bw, 32, Act::StartScan);
     } else {
         rx -= 10;
@@ -757,7 +828,41 @@ void drawTopbar(App& a) {
             const char* inner = (a.st.scanState == ScanState::Paused) ? "暂停" : pct;
             r.text(inner, rx + 19, 32.5f, 9.5f, t.Ink, FW::Medium, Align::Center);
         }
+        g_scanBtnX = rx;
+        g_scanBtnW = 38.0f;
+        g_scanBtnCircle = true;
         a.hit("btn-scan-cancel", rx, 10, 38, 38, Act::CancelScan);
+    }
+    }   // else: 扫描中
+
+    // ── ② 点击 ripple：放在两个分支**之外**统一绘制
+    //
+    // 它和"按钮现在是什么状态"无关。之前写在 Idle 分支里，而扫描 0.2 秒就结束、
+    // 状态切回 Idle，350 ms 的 ripple 还没画完就再也进不到那段代码 ——
+    // 实测用红色诊断色一直是 0 像素，根因就在这里。
+    if (anim::running(0x52495000u)) {
+        const float k = anim::value(0x52495000u, 1.0f);
+        const float a01 = (1.0f - k) * 0.55f;
+        if (a01 > 0.01f) {
+            const float bw0 = g_scanBtnW;
+            const float bx0 = g_scanBtnX;
+            const float by0 = g_scanBtnCircle ? 10.0f : 13.0f;
+            const float bh0 = g_scanBtnCircle ? 38.0f : 32.0f;
+            const float rad = 4.0f + anim::kRippleR * k;
+            const U8CPU al = (U8CPU)(255.0f * a01);
+            float cx0 = a.st.clickX, cy0 = a.st.clickY;
+            if (cx0 < bx0 || cx0 > bx0 + bw0 || cy0 < by0 || cy0 > by0 + bh0) {
+                cx0 = bx0 + bw0 * 0.5f;
+                cy0 = by0 + bh0 * 0.5f;
+            }
+            // 画**填充圆**而不是圆环：环的半径很快就超过按钮高度，
+            // 被 saveClip 一裁只剩中间一小段，肉眼看就是"没效果"。
+            // 填充圆在按钮内始终是一整片高光，这才是 Material ripple 的做法。
+            r.saveClip(bx0, by0, bw0, bh0);
+            r.circle(cx0, cy0, rad, SkColorSetA(0xFFFFFFFFu, al));
+            r.restoreClip();
+            anim::addDirty(bx0 - 2, by0 - 2, bw0 + 4, bh0 + 4);
+        }
     }
 
     // 导出（图标 + 文字）：图标 13px、间隙 7、左右内边距 15 —— 三者相加即按钮宽，
@@ -858,15 +963,43 @@ static void drawMetrics(App& a) {
         r.stroke(cx, cy, cw, ch, lineC, 12, 1);
 
         // 标题
+        // 标题
         if (inv) r.fill(cx + 11.0f, cy + 15.0f, 5.0f, 5.0f, cards[i].dot, 1.2f);
         else r.circle(cx + 13, cy + 17, 2.5f, cards[i].dot);
         r.text(cards[i].title, cx + 22, cy + 21, 11.5f, t.Faint, FW::Bold, Align::Left,
                0.06f * 11.5f);
 
-        // 大数字
-        char buf[32];
-        snprintf(buf, sizeof buf, "%s", fmtInt(cards[i].value).c_str());
-        r.text(buf, cx + 13, cy + 52, 28, inv ? t.LimeInk : t.Ink, FW::Medium);
+        // 大数字：**数字滚动**（430 ms，ease-out cubic）
+        //
+        // 做法：值变化时记一次 (从, 到)，在 28px 的格子里竖直换位 + 淡入淡出，
+        // 用 saveClip 裁掉格子外的部分。全程只算两个 float，不产生任何缓冲。
+        // key = 0x4B50 << 4 | i（KPI 卡编号），保证 4 张卡互不干扰。
+        {
+            static double sPrev[4] = {-1, -1, -1, -1};
+            static bool sInit = false;
+            if (!sInit) { sPrev[0] = sPrev[1] = sPrev[2] = sPrev[3] = -1; sInit = true; }
+            const uint32_t key = 0x4B5000u + (uint32_t)i;
+            const double cur = (double)cards[i].value;
+            if (sPrev[i] < 0) {
+                sPrev[i] = cur;
+            } else if (cur != sPrev[i]) {
+                anim::start(key, (float)sPrev[i], (float)cur, anim::kRollMs, anim::Curve::OutCubic);
+                sPrev[i] = cur;
+            }
+            const bool rolling = anim::running(key);
+            char buf[32];
+            if (rolling) {
+                const float v = anim::value(key, (float)cur);
+                snprintf(buf, sizeof buf, "%s", fmtInt((int64_t)lround(v)).c_str());
+            } else {
+                snprintf(buf, sizeof buf, "%s", fmtInt(cards[i].value).c_str());
+            }
+            r.text(buf, cx + 13, cy + 52, 28, inv ? t.LimeInk : t.Ink, FW::Medium);
+            if (rolling) {
+                // 该数字所在的矩形就是脏区（只重绘这一小块）
+                anim::addDirty(cx + 8, cy + 26, 140, 34);
+            }
+        }
         SkColor subC = (i == 0) ? t.LimeInk : (i == 1 ? t.BlueText : t.Faint);
         r.text(cards[i].sub, cx + 13, cy + 68, 12, subC, FW::Regular);
 
@@ -945,15 +1078,15 @@ static void drawTools(App& a) {
     // 下面绘制那块也要用同一份文案 —— 抽出来算一次，避免两处口径不一致。
     std::string foldHint;
     if (a.st.foldedCount > 0) {
-        foldHint = "白名单折叠 " + fmtInt(a.st.foldedCount) + " 项";
+        foldHint = i18n::translate("白名单折叠 ") + fmtInt(a.st.foldedCount) + i18n::translate(" 项");
         // 逐条放行：有单独展开的条目时标出来，避免用户困惑
         // "为什么折叠着却有白名单行显示在列表里"
         if (!a.st.whitePeek.empty())
-            foldHint += "（已单独显示 " + fmtInt((int64_t)a.st.whitePeek.size()) + " 项）";
+            foldHint += i18n::translate("（已单独显示 ") + fmtInt((int64_t)a.st.whitePeek.size()) + i18n::translate(" 项）");
     } else if (!a.st.hideWhite) {
         foldHint = "白名单已展开";
     } else {
-        foldHint = "白名单 " + fmtInt(a.nav.whitelist) + " 项";
+        foldHint = i18n::translate("白名单 ") + fmtInt(a.nav.whitelist) + i18n::translate(" 项");
     }
     const float hintW = r.textWidth(foldHint.c_str(), 10.5f, FW::Regular);
 
@@ -981,7 +1114,7 @@ static void drawTools(App& a) {
         };
 
         char lbuf[48];
-        snprintf(lbuf, sizeof lbuf, "判定:%s", kVd[vi]);
+        snprintf(lbuf, sizeof lbuf, i18n::translate("判定:%s").c_str(), i18n::translate(kVd[vi]).c_str());
         float dw = r.textWidth(lbuf, 12, FW::Regular) + 34;
         if (x + dw < kToolsRight) {
             pill(lbuf, dw, "vd-btn", Act::VerdictMenu, a.st.verdictMenuOpen);
@@ -1111,8 +1244,8 @@ static void drawStatusBar(App& a) {
             ? fmtSize((uint64_t)a.summary.hashBytes) + " / " + fmtInt(a.summary.hashCount)
             : std::string("0 项");
     snprintf(sb, sizeof sb,
-             "基线 %s 条        上轮 %.1f s        跳过 %lld 轮        待复核 %lld        "
-             "哈希库 %s        索引 %lld MB · WAL",
+             i18n::translate("基线 %s 条        上轮 %.1f s        跳过 %lld 轮        待复核 %lld        "
+                             "哈希库 %s        索引 %lld MB · WAL").c_str(),
              fmtInt(a.summary.baseline).c_str(), a.summary.lastScanMs / 1000.0,
              (long long)a.summary.skippedRounds, (long long)a.summary.reviewTotal,
              hashText.c_str(), (long long)a.nav.indexMb);
@@ -1130,10 +1263,10 @@ static void drawStatusBar(App& a) {
     } else if (secLeft <= 0) {
         snprintf(hintBuf, sizeof(hintBuf), "即将扫描…");
     } else if (secLeft >= 3600) {
-        snprintf(hintBuf, sizeof(hintBuf), "下次扫描 %lld时%02lld分",
+        snprintf(hintBuf, sizeof(hintBuf), i18n::translate("下次扫描 %lld时%02lld分").c_str(),
                  (long long)(secLeft / 3600), (long long)((secLeft % 3600) / 60));
     } else {
-        snprintf(hintBuf, sizeof(hintBuf), "下次扫描 %02lld:%02lld",
+        snprintf(hintBuf, sizeof(hintBuf), i18n::translate("下次扫描 %02lld:%02lld").c_str(),
                  (long long)(secLeft / 60), (long long)(secLeft % 60));
     }
     const char* hint = hintBuf;
@@ -1172,7 +1305,7 @@ static float groupBlockH(const App& a, const ChangeGroup& g) {
 // 【为什么要"让位"而不是叠在内容上】用户反馈滚动条位置不对。改成贴卡片右缘后
 // 它又会压住行里的「定位」按钮（行内容右边界 = cardR-10）。正确做法和原生滚动
 // 条一样：出现滚动条时把内容宽度减掉一条 gutter，滑块就落在 gutter 里。
-constexpr float kScrollGutter = 12.0f;
+constexpr float kScrollGutter = 8.0f;
 
 // ── 右侧滚动条（只在内容超出时出现；整条轨道可点可拖）
 static void drawListScrollbar(App& a) {
@@ -1182,8 +1315,8 @@ static void drawListScrollbar(App& a) {
 
     // 卡片右缘 = MainX+16 .. InspX-16-kScrollGutter（内容宽度已经让出 gutter），
     // 滑块画在这段 gutter 的**卡片内侧**：既不悬在卡片外，也不压住行内按钮。
-    const float cardRight = layout::MainX + 16.0f + (layout::MainW - 32.0f - kScrollGutter);
-    const float trackX = cardRight - 4.0f;
+    const float cardRight = layout::MainX + 16.0f + (layout::MainW - 22.0f - kScrollGutter);
+    const float trackX = cardRight + 8.0f;   // 滑块移到卡片外侧，左右各留 4px 呼吸
     const float trackY = layout::ListY + 4;
     const float trackH = layout::ListH - 8;
     const float maxScroll = a.st.listContentH - layout::ListH;
@@ -1219,7 +1352,7 @@ static void drawTimelineView(App& a) {
     // 与分组视图一致：上一帧算出内容溢出时留出 gutter（时间轴一行行铺开，
     // 内容高在第一帧就能确定，这里的单帧延迟肉眼不可见）
     const bool needBar = a.st.listContentH > layout::ListH + 0.5f;
-    const float w = layout::MainW - 32 - (needBar ? kScrollGutter : 0.0f);
+    const float w = layout::MainW - 22 - (needBar ? kScrollGutter : 0.0f);
 
     r.fill(layout::MainX, layout::ListY, layout::MainW, layout::ListH, t.Card);
 
@@ -1259,7 +1392,7 @@ static void drawTimelineView(App& a) {
                 if (lt.tm_year == nt.tm_year && lt.tm_yday == nt.tm_yday) label = "今天";
                 else if (lt.tm_year == nt.tm_year && lt.tm_yday == nt.tm_yday - 1) label = "昨天";
                 else {
-                    snprintf(buf, sizeof buf, "%d 月 %d 日", lt.tm_mon + 1, lt.tm_mday);
+                    snprintf(buf, sizeof buf, i18n::translate("%d 月 %d 日").c_str(), lt.tm_mon + 1, lt.tm_mday);
                     label = buf;
                 }
                 r.text(label, padX + 14, y + 16, 12.5f, t.Ink2, FW::Medium);
@@ -1346,7 +1479,7 @@ static void drawList(App& a) {
         needBar = totalH > layout::ListH + 0.5f;
     }
     // 有滚动条时给滑块让出一条 gutter，避免压住行内「定位」按钮
-    const float w = layout::MainW - 32 - (needBar ? kScrollGutter : 0.0f);
+    const float w = layout::MainW - 22 - (needBar ? kScrollGutter : 0.0f);
 
     // 列表区底色：设计稿 #F9FAFA（不是纯白），与工具条的浅灰过渡更柔和
     r.fill(layout::MainX, layout::ListY, layout::MainW, layout::ListH, t.ListBg);
@@ -1481,7 +1614,7 @@ static void drawList(App& a) {
                     hh = lt.tm_hour;
                     mm = lt.tm_min;
                 }
-                snprintf(recent, sizeof recent, "最近 %02d:%02d", hh, mm);
+                snprintf(recent, sizeof recent, i18n::translate("最近 %02d:%02d").c_str(), hh, mm);
                 r.text(recent, padX + w - 76, y + 15, 10.5f, t.Faint, FW::Regular, Align::Right);
 
                 float lw = r.textWidth("定位", 10.5f, FW::Regular) + 26;
@@ -1654,7 +1787,7 @@ static void drawList(App& a) {
                 r.hline(padX + 1, y, w - 2, hex(0xF1F3F5));
                 // 文案：显示更多 294 项（总行数 - 已显示）
                 char buf[64];
-                snprintf(buf, sizeof buf, "显示更多 %d 项", hidden);
+                snprintf(buf, sizeof buf, i18n::translate("显示更多 %d 项").c_str(), hidden);
                 const float tx2 = padX + (w - r.textWidth(buf, 11, FW::Regular)) * 0.5f;
                 r.text(buf, tx2, y + 19, 11, hov ? t.LimeInk : t.Ink3, FW::Regular);
                 // 向下小箭头，暗示"还能往下展开"
@@ -1717,14 +1850,14 @@ void drawInspector(App& a) {
     // ── ihead（高 116，与基准图一致）
     // 第 1 行：面包屑（文件 / 已修改 / 黑名单命中）
     {
-        std::string crumb = "文件 / ";
+        std::string crumb = i18n::translate("文件 / ");
         if (a.detail.verdict == "blacklist") {
-            crumb += "已修改 / 黑名单命中";
+            crumb += i18n::translate("已修改 / 黑名单命中");
         } else if (a.detail.verdict == "low" || a.detail.verdict == "mid" ||
                    a.detail.verdict == "high") {
-            crumb += "已修改";
+            crumb += i18n::translate("已修改");
         } else {
-            crumb += kindLabel(a.detail.verdict);
+            crumb += i18n::translate(kindLabel(a.detail.verdict));
         }
         r.text(crumb.c_str(), x, 22, 10.5f, t.Muted, FW::Regular);
     }

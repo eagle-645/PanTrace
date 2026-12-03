@@ -1,5 +1,6 @@
 // 屏 03 设置
 #include "app.h"
+#include "i18n.h"
 #include "diag.h"
 
 #include <algorithm>
@@ -89,7 +90,7 @@ static void drawEditableField(App& a, const SettingItem& it, float x, float y, f
         }
         std::string first = shown.substr(0, nl);
         char sfx[32];
-        snprintf(sfx, sizeof sfx, "  … +%d 条", extraLines);
+        snprintf(sfx, sizeof sfx, i18n::translate("  … +%d 条").c_str(), extraLines);
         display = first + sfx;
     }
 
@@ -253,8 +254,12 @@ void drawSettings(App& a) {
             r.stroke(nx + 8, ny, nw - 16, 29, t.Line, 6, 1);
         }
         drawSetGlyph(r, i, nx + 12, ny + 7, on ? t.LimeInk : t.Muted);
-        r.text(kGroups[i], nx + 34, ny + 19, 11.5f, on ? t.Ink : t.Ink3,
-               on ? FW::Medium : FW::Regular);
+            // kGroups[i] 同时是"分组键"（下面 uiGroup == kGroups[i] 要用它匹配），
+            // 所以绘制时要**显式翻译**，但绝不改动 kGroups 本身
+            // —— 之前直接让 r.text 自动翻译，结果键被换掉、匹配失败、整页空白。
+            r.text(i18n::translate(kGroups[i]).c_str(), nx + 34, ny + 19, 11.5f,
+                   on ? t.Ink : t.Ink3, on ? FW::Medium : FW::Regular, Align::Left, 0,
+                   /*raw=*/true);
         char c[8];
         snprintf(c, sizeof c, "%d", cnt);
         r.text(c, nx + nw - 22, ny + 19, 10, on ? t.LimeInk : t.Faint, FW::Regular, Align::Right);
@@ -327,8 +332,7 @@ void drawSettings(App& a) {
         // 分组头（36）
         if (cy + 36 > 102 && cy < layout::StatusY) {
             r.fill(mx, cy, mw, 36, t.Sunken);
-            r.hline(mx, cy + 35.5f, mw, t.Line2);
-            r.text(g.uiGroup.c_str(), innerX, cy + 23, 11, t.Ink2, FW::Medium);
+            r.text(i18n::translate(g.uiGroup).c_str(), innerX, cy + 23, 11, t.Ink2, FW::Medium, Align::Left, 0, /*raw=*/true);
             char c[8];
             snprintf(c, sizeof c, "%d", (int)shown.size());
             float cwid = r.textWidth(c, 10, FW::Regular) + 10;
@@ -597,7 +601,7 @@ void drawSettings(App& a) {
             float ex = mx + mw * 0.5f;
             r.circle(ex, 200, 18, t.Card3);
             r.text("没有匹配的设置项", ex, 244, 13, t.Ink2, FW::Medium, Align::Center);
-            std::string m = "当前分组里没有包含「" + a.st.searchText + "」的设置。";
+            std::string m = i18n::translate("当前分组里没有包含「") + a.st.searchText + i18n::translate("」的设置。");
             r.text(m.c_str(), ex, 266, 11, t.Muted, FW::Regular, Align::Center);
             r.text("清空搜索框（×）可恢复全部条目。", ex, 286, 11, t.Faint, FW::Regular,
                    Align::Center);

@@ -59,6 +59,14 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
+# ── 动效演示产物（--animdemo 生成，审阅用，不入库）
+/docs/demo/
+/anim-preview.html
+anim-demo*.gif
+anim-strip*.png
+/frames/
+/frames_q/
+
 # ── 临时
 *.tmp
 *.log.tmp

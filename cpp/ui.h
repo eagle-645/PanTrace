@@ -158,13 +158,23 @@ public:
 
     // ── 文字
     float textWidth(const char* s, float size, FW w, float tracking = 0) const;
+    /// 不翻译的宽度度量（配合 textEllipsisRaw / text(raw=true) 用）
+    float textWidthRaw(const char* s, float size, FW w, float tracking = 0) const;
     // 绘制（y 为基线）
     /// 用**指定 typeface** 绘制一段文字（字体下拉里"每行用自身字体预览"用）。
     /// 缺字仍然逐字回退，不会画成方框。
     void textWithFace(const char* s, float x, float y, float size, SkColor c,
                       sk_sp<SkTypeface> tf, Align a = Align::Left);
+    /// 绘制文字。**默认会按当前语言翻译**（i18n 层整串查表）。
+    ///
+    /// 注意：如果这个字符串是用作**逻辑键**（例如 `uiGroup` 分组名、"通知" 这类
+    /// 要拿去和别处的值比较），必须传 `raw = true` 关掉翻译，否则一翻就匹配不上，
+    /// 界面会整片空白 —— 2026-12-01 实测踩过这个坑。
     void text(const char* s, float x, float y, float size, SkColor c, FW w = FW::Regular,
-              Align a = Align::Left, float tracking = 0);
+              Align a = Align::Left, float tracking = 0, bool raw = false);
+    /// 同上，带省略号截断。`raw = true` 时不翻译。
+    void textEllipsisRaw(const char* s, float x, float y, float maxW, float size, SkColor c,
+                         FW w, Align a = Align::Left, float tracking = 0);
     // 图标字形（Segoe Fluent Icons / MDL2），cx,cy 是图标中心
     void icon(unsigned int codepoint, float cx, float cy, float size, SkColor c);
     // 单行，超宽截断加省略号

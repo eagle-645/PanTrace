@@ -1,4 +1,4 @@
-# 盘迹 PanTrace · v0.1.0
+# 盘迹 PanTrace · v0.1.1
 
 > Windows 文件变更监控工具 · 单进程 · C++ Skia 软件光栅 + Rust 后端 · 零网络请求
 > **完全开源（MIT）**，欢迎贡献。
@@ -47,11 +47,23 @@
 - **数据保留**：`data.retention_days` 清理历史与墓碑，`data.max_db_mb` 限制索引库体积
 - **哈希策略**：关闭 / 仅变化文件 / 全量；大文件首尾采样；`hash.keep_days` 到期重算
 - **多盘 / 多路径**：扫描根支持多行配置；盘符下拉显示剩余空间，快满时标红
-- ** portable 部署**：`exe` / `config.json` / `data\` / `log\` 同层，零网络请求
+- **界面字体可换**：默认跟随系统（微软雅黑 UI），设置里可从 DirectWrite 枚举的
+  系统字体中选择；选了不含中文的字体也**逐字回退**，不会出现方框
+- **多语言**：设置页「语言」行 + 底部栏地球按钮，可选跟随系统 / 简体 / 繁体 / English，
+  切换**即时生效**（无需重启）。词条 **625 条**，覆盖 ① C++ 界面文案 ② Rust 目录下发的
+  设置项标题/说明（57 项全译）③ 后端判定原因；繁体另有逐字简→繁兜底，英文未命中时
+  原样显示中文而不是空白。英文界面默认用 **Segoe UI**（拉丁字形更准），中文逐字回退雅黑
+- **统计报表**：KPI（含环比）、7 / 14 / 30 天可切的堆叠趋势、判定分布环形图、
+  热点目录 / 文件类型（可点跳转筛选）、索引与存储
+- **交互动效**：hover 渐变 120 ms、点击 ripple 350 ms、KPI 数字滚动 430 ms、Toast 220 ms、
+  侧栏指示条滑动 200 ms（ease-out cubic）。实现是固定大小动画池 + 脏区表，
+  **不引入任何全屏缓冲**：实测连渲 40 帧，私有提交增量 0；设置里可整体关闭
+- **portable 部署**：`exe` / `config.json` / `data\` / `log\` 同层，零网络请求
 
 ![待复核](docs/02-review.jpg)
 
-报表页展示 14 天趋势、判定分布与索引占用，全部来自本地真实查询：
+报表页展示 KPI 环比、可切换的堆叠趋势（7 / 14 / 30 天）、判定分布环形图、
+热点目录与索引占用，全部来自本地真实查询：
 
 ![统计报表](docs/04-report.jpg)
 
@@ -86,9 +98,12 @@ log\       ← 运行日志
 
 ```powershell
 .\scripts\build.ps1            # 先编出 PanTrace.exe
-.\scripts\package.ps1          # 同时产出 setup.exe 与 portable.zip
+.\scripts\package.ps1          # 同时产出 setup.exe 与 portable.zip（并复制进 release\）
 # 只要解压版（没装 Inno Setup 时）：
 .\scripts\package.ps1 -Only portable
+```
+
+版本号只有一个来源：`rust/Cargo.toml` 的 `version`，改它就行，产物名和安装包属性都会跟着变。
 ```
 
 ---
@@ -192,8 +207,8 @@ GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大�
    → 打标签推送即自动发布：
 
    ```powershell
-   git tag v0.1.0            # 版本号与 rust/Cargo.toml 保持一致
-   git push origin v0.1.0
+   git tag v0.1.1            # 版本号与 rust/Cargo.toml 保持一致
+   git push origin v0.1.1
    ```
 
    也可在 Actions 里手动触发并勾选 `make_release`。

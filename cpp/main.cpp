@@ -11,6 +11,9 @@
 #include <vector>
 
 #include "app.h"
+#include "anim_demo.h"
+#include "anim.h"
+#include "i18n.h"
 #include "diag.h"
 #include "ffi.h"
 #include "json_lite.h"
@@ -84,6 +87,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     int listScrollY = 0;        // --scroll N：截图时把列表滚到 N 像素（验收裁剪用）
     bool doReset = false;       // --reset <组名|all>：启动时恢复默认（验收用）
     std::wstring resetGroup;
+std::wstring langArg;         // --lang zh-CN|zh-TW|en：强制界面语言（验收多语言用）
+bool hasI18nTest = false;   // --i18ntest：打印若干串的翻译结果后退出
+std::wstring animDemoDir;   // --animdemo <目录>：渲染动效原型帧序列
+int animDemoFrames = 36;    // 帧数
+int animDemoEasing = 0;     // 0=cubic 1=quint
+int shotSleepMs = 0;       // --sleep N：截图/渲染前等待 N ms（看动画中间态用）
+int shotPumpMs = 0;       // --pump N：截屏前像真跑一样处理 N ms 消息（验证动画驱动）
+bool forceRipple = false;  // --ripple：直接触发一次 ripple（不走点击，专测动画）
     int expandGroups = 0;       // --expand N：截图时展开前 N 组（验收卡片样式）
     int sizeW = 0, sizeH = 0;   // --size WxH：强制客户区尺寸，验收缩放布局
     float dpiRatio = 0;         // --dpi：强制 DPI 比例（0 = 跟随系统），验收高 DPI 渲染
@@ -132,6 +143,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                 rangeCount = (unsigned int)wcstoul(argv[++i], nullptr, 10);
             } else if (a == L"--skinmenu") {
                 skinMenu = true;
+            } else if (a == L"--animdemo" && i + 1 < argc) {
+                animDemoDir = argv[++i];
+            } else if (a == L"--frames" && i + 1 < argc) {
+                animDemoFrames = _wtoi(argv[++i]);
+            } else if (a == L"--i18ntest") {
+                hasI18nTest = true;
+            } else if (a == L"--sleep" && i + 1 < argc) {
+                shotSleepMs = _wtoi(argv[++i]);
+            } else if (a == L"--pump" && i + 1 < argc) {
+                shotPumpMs = _wtoi(argv[++i]);
+            } else if (a == L"--easing" && i + 1 < argc) {
+                const std::wstring e = argv[++i];
+                animDemoEasing = (e == L"quint") ? 1 : 0;
+            } else if (a == L"--lang" && i + 1 < argc) {
+                // --lang zh-CN / zh-TW / en：强制界面语言，用于截图验收
+                langArg = argv[++i];
             } else if (a == L"--skin" && i + 1 < argc) {
                 std::wstring v(argv[++i]);
                 pt::Skin sk = pt::Skin::Light;
@@ -357,9 +384,84 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         return rc == 0 ? 0 : 6;
     }
 
+    // --i18ntest：验证翻译层对给定串的实际返回（排查"某些串没翻"用）
+    // ── --animdemo：把动效原型渲染成帧序列（供合成 GIF 审阅）
+    //
+    // 每帧都是"同一块 pixels_ 从头画一遍"，没有离屏层、没有位图资源，
+    // 内存开销只取决于绘制代码里的栈变量 —— 这正是方案里说的 0 额外缓冲。
+    if (!animDemoDir.empty()) {
+        CreateDirectoryW(animDemoDir.c_str(), nullptr);
+        int64_t memBefore = -1;
+        {
+            char mj[256];
+            if (pt_mem_stats(mj, (int32_t)sizeof mj) > 0) {
+                const char* p = strstr(mj, "\"commit_mb\"");
+                if (p) memBefore = (int64_t)(atof(p + 12) * 1024.0);
+            }
+        }
+        pt::setAnimDemoEasing(animDemoEasing);
+        const int n = animDemoFrames < 2 ? 2 : animDemoFrames;
+        for (int k = 0; k < n; k++) {
+            const float t = (float)k / (float)(n - 1);
+            app.r.beginFrame();
+            pt::drawAnimDemo(app.r, t);
+            // 帧间"脏区"演示：这里整帧重绘只为出图；实际运行只重绘 4 个矩形
+            wchar_t file[512];
+            swprintf_s(file, L"%s\\f%03d.jpg", animDemoDir.c_str(), k);
+            app.r.saveJpg(file, 92);
+        }
+        int64_t memAfter = -1;
+        {
+            char mj[256];
+            if (pt_mem_stats(mj, (int32_t)sizeof mj) > 0) {
+                const char* p = strstr(mj, "\"commit_mb\"");
+                if (p) memAfter = (int64_t)(atof(p + 12) * 1024.0);
+            }
+        }
+        FILE* f = nullptr;
+        fopen_s(&f, "animdemo.txt", "wb");
+        if (f) {
+            fprintf(f, "frames=%d\n", n);
+            fprintf(f, "private_commit_before_kb=%lld\n", (long long)memBefore);
+            fprintf(f, "private_commit_after_kb=%lld\n", (long long)memAfter);
+            fprintf(f, "delta_kb=%lld\n", (long long)(memAfter - memBefore));
+            fclose(f);
+        }
+        pt_shutdown();
+        return 0;
+    }
+
+    if (hasI18nTest) {
+        const char* probes[] = {
+            "首次入库", "元数据", "文件 / 修改", "上次扫描", "白名单 ", "全部",
+            "新增 · 纳入基线", "未命中风险规则：本次变更只进入变更流，不进复核队列。",
+            "签名校验已关闭（可在 设置 → 哈希与索引 中开启）", "判定:%s"
+        };
+        std::string dump = std::string("LANG=") + pt::i18n::language() +
+                           " active=" + (pt::i18n::active() ? "1" : "0") + "\n";
+        for (const char* s : probes) {
+            dump += std::string("[") + s + "] -> [" + pt::i18n::translate(s) + "]\n";
+        }
+        FILE* f = nullptr;
+        fopen_s(&f, "i18ntest.txt", "wb");
+        if (f) { fwrite(dump.data(), 1, dump.size(), f); fclose(f); }
+        return 0;
+    }
+
     if (!iconOut.empty()) {
         bool ok = pt::renderIconSheet(app.r, iconOut);
         return ok ? 0 : 4;
+    }
+
+    // --lang：强制界面语言（验收多语言截图用）。
+    //
+    // **必须在 loadDemo / applyUiSettings 之前**：那些函数会调 applyUiSettings，
+    // 而它内部会 setLanguage(effectiveLanguage(st.uiLanguage)) 把语言重置成
+    // settings 里的值。先设后覆盖 = 白设一次（2026-12-01 踩过）。
+    if (!langArg.empty()) {
+        const std::string lang = narrow(langArg);
+        app.st.uiLanguage = lang;
+        pt::i18n::forceLanguage(pt::effectiveLanguage(lang));
     }
 
     if (demo) app.loadDemo();
@@ -624,8 +726,39 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     if (!shotPath.empty()) {
         // 自检模式：画一帧存图后退出，不进入消息循环
-        app.st.navAnimStart = 0;   // 同上：截图要的是稳定版面，不是动画第一帧
-        app.draw();
+        // --sleep N：等 N 毫秒再画，用来截"动画进行中"的中间态
+        // --pump N：像真运行一样跑 N 毫秒消息循环（定时器 + WM_PAINT 都走一遍）
+        // 这是验证"动画自驱动重绘"的唯一可靠方式：--sleep 只推时钟不触发重绘。
+        if (shotPumpMs > 0) {
+            const int64_t t0 = (int64_t)GetTickCount64();
+            MSG msg;
+            // 内层必须带时间判断：动画自驱动重绘会不断产生 WM_PAINT，
+            // 只按"消息队列空"退出会死循环（实测踩过）。
+            while ((int64_t)GetTickCount64() - t0 < shotPumpMs) {
+                int guard = 0;
+                while (guard++ < 16 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    if ((int64_t)GetTickCount64() - t0 >= shotPumpMs) break;
+                }
+                app.tick();
+                app.draw();
+                Sleep(2);
+            }
+        }
+        if (shotSleepMs > 0) {
+            const int64_t t0 = (int64_t)GetTickCount64();
+            while ((int64_t)GetTickCount64() - t0 < shotSleepMs) {
+                pt::anim::tick((int64_t)GetTickCount64());
+                Sleep(8);
+            }
+            pt::anim::tick((int64_t)GetTickCount64());
+        }
+        // pump 已经画过目标时刻的帧，别再清零动画 + 重画，否则中间态白抓
+        if (shotPumpMs <= 0) {
+            app.st.navAnimStart = 0;
+            app.draw();
+        }
         // --dump-layout <file>：把滚动/布局的实测数字写出来。
         // 滚动条"位置和内容对不上"这类问题，靠看截图估像素永远差几像素，
         // 直接把 listScroll / listContentH / ListH 打出来才能算准。

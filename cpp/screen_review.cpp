@@ -1,5 +1,6 @@
 // 屏 02 待复核
 #include "app.h"
+#include "i18n.h"
 
 #include <algorithm>
 #include <cctype>
@@ -55,11 +56,19 @@ void drawReview(App& a) {
 
     float x = layout::MainX + 18;
     // 排序下拉：真实可点（以前 hit 是 Act::None，只是装饰）
+    // 排序下拉：真实可点（以前 hit 是 Act::None，只是装饰）
+    //
+    // 文案里不再拼 "▾"：那个码位在 Segoe UI 里没有字形，英文界面会画成方框。
+    // 改为文字画完后再用两根线画个箭尾，任何字体下都长一样。
     {
-        const char* sortLabel = (a.st.reviewSort == 1) ? "按时间排序 ⌄" : "按风险排序 ⌄";
+        const char* sortLabel = (a.st.reviewSort == 1) ? "按时间排序" : "按风险排序";
         r.text(sortLabel, x, 80, 12, t.Ink2, FW::Medium);
         float lw = r.textWidth(sortLabel, 12, FW::Medium);
-        a.hit("rev-sort", x - 6, 66, lw + 12, 24, Act::ReviewSortMenu);
+        {
+            const float ax = x + lw + 6, ay = 76;
+            r.line(ax, ay, ax + 4, ay + 4, t.Muted, 1.3f);
+            r.line(ax + 4, ay + 4, ax + 8, ay, t.Muted, 1.3f);
+        }
         // 展开的菜单
         if (a.st.reviewSortMenuOpen) {
             const float mw = 120, mh = 2 * 30 + 8;
@@ -98,7 +107,7 @@ void drawReview(App& a) {
     for (int i = 0; i < 3; i++) {
         const bool on = (a.st.reviewFilter == chips[i].level);
         char buf[32];
-        snprintf(buf, sizeof buf, "%s %d", chips[i].label, chips[i].count);
+        snprintf(buf, sizeof buf, "%s %d", i18n::translate(chips[i].label).c_str(), chips[i].count);
         float cw2 = r.textWidth(buf, 10.5f, FW::Medium) + 18;
         SkColor bg = t.Card3, fg = t.Muted;
         if (on) {
@@ -119,7 +128,7 @@ void drawReview(App& a) {
     // 这是「稍后处理」按钮的配套出口 —— 否则暂缓的卡片就再也找不回来了。
     if (!a.st.revDeferred.empty()) {
         char dbuf[48];
-        snprintf(dbuf, sizeof dbuf, "已暂缓 %d ↺", (int)a.st.revDeferred.size());
+        snprintf(dbuf, sizeof dbuf, i18n::translate("已暂缓 %d ↺").c_str(), (int)a.st.revDeferred.size());
         float dw = r.textWidth(dbuf, 10.5f, FW::Medium) + 18;
         const bool hov = (a.st.mouseX >= x && a.st.mouseX < x + dw && a.st.mouseY >= 68 &&
                           a.st.mouseY < 88);
@@ -310,7 +319,7 @@ void drawReview(App& a) {
                Align::Center);
         if (noMatch) {
             if (!a.st.searchText.empty()) {
-                std::string m = "没有路径包含「" + a.st.searchText + "」的待复核项。";
+                std::string m = i18n::translate("没有路径包含「") + a.st.searchText + i18n::translate("」的待复核项。");
                 r.text(m.c_str(), ex, 236, 11.5f, t.Muted, FW::Regular, Align::Center);
                 r.text("搜索作用于全库（不是只搜当前这一页）。", ex, 256, 11.5f, t.Faint,
                        FW::Regular, Align::Center);
@@ -458,7 +467,7 @@ void drawReview(App& a) {
         r.text(q, px, py + 22, 30, t.Ink, FW::Medium);
         float nw = r.textWidth(q, 30, FW::Medium);
         char cap[48];
-        snprintf(cap, sizeof cap, "/ 每轮上限 %d 条", a.board.quotaCap);
+        snprintf(cap, sizeof cap, i18n::translate("/ 每轮上限 %d 条").c_str(), a.board.quotaCap);
         r.text(cap, px + nw + 8, py + 22, 11, t.Faint, FW::Regular);
         py += 34;
         r.fill(px, py, pw, 5, t.Card3, 3);
@@ -476,7 +485,7 @@ void drawReview(App& a) {
     {
         const int shownN = (int)shown.size();
         char head[48];
-        snprintf(head, sizeof head, "为 什 么 是 这 %d 条", shownN);
+        snprintf(head, sizeof head, i18n::translate("为 什 么 是 这 %d 条").c_str(), shownN);
         r.text(head, px, py, 10, t.Faint, FW::Bold, Align::Left, 0.14f * 10);
     }
     py += 18;
@@ -530,7 +539,7 @@ void drawReview(App& a) {
     r.hline(px, by - 10, pw, t.Line2);
     r.circle(px + 3, by + 6, 2.5f, t.Coral);
     char warn[64];
-    snprintf(warn, sizeof warn, "最早一条已堆积 %d 小时", a.board.oldestHours);
+    snprintf(warn, sizeof warn, i18n::translate("最早一条已堆积 %d 小时").c_str(), a.board.oldestHours);
     r.text(warn, px + 12, by + 10, 10, t.Faint, FW::Regular);
 
     // 检查器

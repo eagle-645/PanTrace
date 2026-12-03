@@ -5,6 +5,7 @@
 // 配色沿用主色调：绿为主（新增/正常），蓝（修改）、粉（删除/高风险）、
 // 灰（改名/其它）做区分，全部是扁平矢量，无渐变无阴影。
 #include "app.h"
+#include "i18n.h"
 
 #include <algorithm>
 #include <cmath>
@@ -108,7 +109,7 @@ void drawReport(App& a) {
     r.text("统计报表", x0 + padX, 84, 17, t.Ink, FW::Bold);
     {
         char sub[96];
-        snprintf(sub, sizeof sub, "近 %d 天变更分布 · 本地索引实时聚合", a.report.days);
+        snprintf(sub, sizeof sub, i18n::translate("近 %d 天变更分布 · 本地索引实时聚合").c_str(), a.report.days);
         r.text(sub, x0 + padX + r.textWidth("统计报表", 17, FW::Bold) + 14, 84, 12.5f, t.Muted,
                FW::Regular);
     }
@@ -154,7 +155,7 @@ void drawReport(App& a) {
 
         // 底部右侧：占比
         const std::string share = ktotal > 0 ? pct(kv[i], ktotal) : std::string("—");
-        r.text(("占 " + share).c_str(), kx + kw - 16, ky + 82, 11, t.Faint, FW::Regular,
+        r.text(i18n::fmtf("占 %s", share.c_str()).c_str(), kx + kw - 16, ky + 82, 11, t.Faint, FW::Regular,
                Align::Right);
 
         // 环比（较上一周期）：上期为 0 时显示「—」，不除零
@@ -164,12 +165,10 @@ void drawReport(App& a) {
             std::string delta;
             SkColor dc = t.Faint;
             if (pv <= 0) {
-                delta = "较上期 —";
+                delta = i18n::translate("较上期 —");
             } else {
                 const double chg = 100.0 * (double)(cur - pv) / (double)pv;
-                char buf[32];
-                snprintf(buf, sizeof buf, "较上期 %+.0f%%", chg);
-                delta = buf;
+                delta = i18n::fmtf("较上期 %+.0f%%", chg);
                 // 增/减只是提示方向，不做"好坏"判断：涨用粉、降用绿
                 if (chg > 0.5) dc = t.CoralText;
                 else if (chg < -0.5) dc = t.LimeInk;
@@ -248,10 +247,10 @@ void drawReport(App& a) {
                 totalAll += v;
                 peak = std::max(peak, v);
             }
-            char st[80];
-            snprintf(st, sizeof st, "%d 天柱状合计 %s 条（不含改名）· 峰值 %s", nd,
-                     fmtInt(totalAll).c_str(), fmtInt(peak).c_str());
-            r.text(st, cx + cw - 16, cy + 47, 10.5f, t.Faint, FW::Regular, Align::Right);
+            // 用 fmtf 而不是 snprintf：模板要能被翻译，参数照常填
+            r.text(i18n::fmtf("%d 天柱状合计 %s 条（不含改名）· 峰值 %s", nd,
+                              fmtInt(totalAll).c_str(), fmtInt(peak).c_str()).c_str(),
+                   cx + cw - 16, cy + 47, 10.5f, t.Faint, FW::Regular, Align::Right);
         }
 
         // 绘图区
@@ -318,7 +317,7 @@ void drawReport(App& a) {
 
             // x 轴首末标签
             char first[24];
-            snprintf(first, sizeof first, "%d 天前", nd);
+            snprintf(first, sizeof first, i18n::translate("%d 天前").c_str(), nd);
             r.text(first, px, py + ph + 20, 10, t.Faint, FW::Regular);
             r.text("今天", px + pw, py + ph + 20, 10, t.Faint, FW::Regular, Align::Right);
         }
@@ -335,9 +334,7 @@ void drawReport(App& a) {
 
         int64_t total = 0;
         for (auto& kv : a.report.verdicts) total += kv.second;
-        char tn[32];
-        snprintf(tn, sizeof tn, "共 %s 条", fmtInt(total).c_str());
-        r.text(tn, cx + cw - 16, cy + 26, 11, t.Faint, FW::Regular, Align::Right);
+        r.text(i18n::fmtf("共 %s 条", fmtInt(total).c_str()).c_str(), cx + cw - 16, cy + 26, 11, t.Faint, FW::Regular, Align::Right);
 
         if (a.report.verdicts.empty()) {
             r.text("暂无判定数据", cx + cw * 0.5f, cy + ch * 0.5f, 12, t.Faint, FW::Regular,
@@ -580,7 +577,7 @@ void drawReport(App& a) {
            FW::Regular);
     {
         char right[96];
-        snprintf(right, sizeof right, "统计口径：changes 表 · 最近 %d 天 · %s 条", a.report.days,
+        snprintf(right, sizeof right, i18n::translate("统计口径：changes 表 · 最近 %d 天 · %s 条").c_str(), a.report.days,
                  fmtInt(a.report.changes).c_str());
         r.text(right, innerX + innerW, footY, 10.5f, t.Faint, FW::Regular, Align::Right);
     }

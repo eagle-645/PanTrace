@@ -382,6 +382,8 @@ struct AppState {
 
     // 交互反馈
     float mouseX = 0, mouseY = 0;
+    // 最近一次点击的逻辑坐标（ripple 从点击点扩散用；不进 UI 状态机）
+    float clickX = 0, clickY = 0;
     bool mouseDown = false;
     /// 上一帧鼠标所在位置对应的「悬停目标签名」。
     ///

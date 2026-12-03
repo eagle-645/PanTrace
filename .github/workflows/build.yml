@@ -218,25 +218,64 @@ jobs:
       - name: 安装 Inno Setup
         shell: pwsh
         run: |
-          # 单文件安装包需要 Inno Setup 6 的 ISCC.exe。windows-2022 镜像里没有预装，
-          # 用 winget 装（约 10 秒）。装不上不致命：package.ps1 会自动跳过安装包、
-          # 只出解压即用 zip，并打 Warning。
-          Write-Host "安装 Inno Setup 6..."
-          try {
-            winget install --id JRSoftware.InnoSetup -e `
-              --accept-source-agreements --accept-package-agreements `
-              --disable-interactivity --silent
-          } catch {
-            Write-Warning "winget 安装失败：$_（将只产出解压即用 zip）"
+          # 单文件安装包需要 Inno Setup 6 的 ISCC.exe，windows-2022 镜像没有预装。
+          #
+          # 三条路，前一条失败自动走后面：
+          #   1. winget 装（最快）
+          #   2. 直接下官方安装包静默安装（winget 在某些镜像上不可用/源慢）
+          #   3. 都失败 → 不报错，package.ps1 会跳过安装包只出解压即用 zip
+          #
+          # 注意：装完 ISCC 不在 Program Files，而在
+          #       %LOCALAPPDATA%\Programs\Inno Setup 6\  —— 三个位置都要探。
+          $cands = [System.Collections.Generic.List[string]]::new()
+          $cands.Add("C:\Program Files (x86)\Inno Setup 6\ISCC.exe")
+          $cands.Add("C:\Program Files\Inno Setup 6\ISCC.exe")
+          $cands.Add((Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"))
+
+          function Find-Iscc {
+            foreach ($c in $cands) { if (Test-Path $c) { return $c } }
+            return $null
           }
-          $cands = @(
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe"
-          )
-          $found = $null
-          foreach ($c in $cands) { if (Test-Path $c) { $found = $c; break } }
-          if ($found) { Write-Host "ISCC: $found" }
-          else { Write-Warning "没找到 ISCC.exe，本次不产出安装包" }
+
+          $iscc = Find-Iscc
+          if ($iscc) {
+            Write-Host "已存在 ISCC: $iscc"
+          } else {
+            Write-Host "尝试 winget 安装..."
+            try {
+              winget install --id JRSoftware.InnoSetup -e `
+                --accept-source-agreements --accept-package-agreements --disable-interactivity
+            } catch { Write-Warning "winget 失败：$_" }
+            $iscc = Find-Iscc
+          }
+
+          if (!$iscc) {
+            Write-Host "winget 没装上，改为直接下载官方安装包..."
+            $urls = @(
+              "https://files.jrsoftware.org/is/6/innosetup-6.4.3.exe",
+              "https://jrsoftware.org/download.php/is.exe"
+            )
+            foreach ($u in $urls) {
+              try {
+                $out = Join-Path $env:RUNNER_TEMP "innosetup.exe"
+                Invoke-WebRequest -Uri $u -OutFile $out -TimeoutSec 120 -ErrorAction Stop
+                if ((Get-Item $out).Length -gt 1MB) {
+                  Start-Process -FilePath $out `
+                    -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait
+                  $iscc = Find-Iscc
+                  if ($iscc) { Write-Host "下载安装成功: $iscc"; break }
+                }
+              } catch { Write-Warning "下载 $u 失败：$_" }
+            }
+          }
+
+          if ($iscc) {
+            Write-Host "ISCC 就绪: $iscc"
+            # 供后续步骤直接用（省得每处都探一遍）
+            "ISCC_PATH=$iscc" >> $env:GITHUB_ENV
+          } else {
+            Write-Warning "ISCC 不可用，本次将只产出解压即用 zip"
+          }
 
       - name: 打包（安装包 + 解压即用）
         shell: pwsh
@@ -245,9 +284,15 @@ jobs:
           #   1. PanTrace-<ver>-setup.exe     单文件安装程序（Inno Setup）
           #   2. PanTrace-<ver>-portable.zip  解压即用（多文件，不是单文件）
           # fonts\ 默认不打进去（48 MB，界面已默认系统字体）
-          ./scripts/package.ps1
+          # 上一步探测到的 ISCC 路径显式传进来，省得 package.ps1 再探一遍；
+          # 没有 ISCC 时它会自动跳过安装包、只出解压即用 zip。
+          if ($env:ISCC_PATH) {
+            ./scripts/package.ps1 -IsccPath $env:ISCC_PATH
+          } else {
+            ./scripts/package.ps1
+          }
 
-          $ver = "0.1.0"
+          $ver = "0.1.1"
           $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
                Select-Object -First 1
           if ($m) { $ver = $m.Matches[0].Groups[1].Value }
@@ -276,7 +321,7 @@ jobs:
       # ── GitHub Release：把两个安装包挂到「发布」页，用户点一下就能单独下载
       #
       # 触发（二选一）：
-      #   · 推 v* 标签：git tag v0.1.0 && git push origin v0.1.0
+      #   · 推 v* 标签：git tag v0.1.1 && git push origin v0.1.1
       #   · 手动触发时勾选 make_release
       #
       # 用 runner 自带的 gh CLI，不引第三方 action（少一个供应链依赖）。
@@ -287,12 +332,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ver = "0.1.0"
+          $ver = "0.1.1"
           $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
                Select-Object -First 1
           if ($m) { $ver = $m.Matches[0].Groups[1].Value }
 
-          # 标签名优先（refs/tags/v0.1.0 → v0.1.0）；手动触发就用 v<版本>
+          # 标签名优先（refs/tags/v0.1.1 → v0.1.1）；手动触发就用 v<版本>
           $tag = "${{ github.ref_name }}"
           if (!($tag -like 'v*')) { $tag = "v$ver" }
 
@@ -339,7 +384,7 @@ jobs:
         shell: pwsh
         run: |
           $hit = '${{ steps.skia-cache.outputs.cache-hit }}'
-          $ver = "0.1.0"
+          $ver = "0.1.1"
           $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
                Select-Object -First 1
           if ($m) { $ver = $m.Matches[0].Groups[1].Value }

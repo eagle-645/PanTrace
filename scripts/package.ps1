@@ -34,7 +34,7 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     # Version comes from Cargo.toml so there is a single source of truth
-    $ver = "0.1.0"
+    $ver = "0.1.1"
     $cargo = Join-Path $root "rust\Cargo.toml"
     if (Test-Path $cargo) {
         $m = Select-String -Path $cargo -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -105,13 +105,32 @@ try {
             Write-Warning "Install with: winget install --id JRSoftware.InnoSetup -e"
         } else {
             Write-Host "==> compiling installer (ISCC: $IsccPath)"
-            & $IsccPath "installer\PanTrace.iss" | Out-Null
+            # Pass the version in: the .iss no longer hardcodes it, so bumping
+            # rust/Cargo.toml flows through to the setup filename automatically.
+            # (Hardcoding it there used to break every version bump: package.ps1
+            # looked for PanTrace-<new>-setup.exe while ISCC emitted -0.1.0-. )
+            $parts = $ver.Split("."); while ($parts.Count -lt 4) { $parts += "0" }
+            $quad = ($parts[0..3] -join ".")
+            & $IsccPath "/DMyAppVersion=$ver" "/DMyAppFileVersion=$quad" "installer\PanTrace.iss" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (exit=$LASTEXITCODE)" }
             $setup = Join-Path $root "installer\dist-installer\PanTrace-$ver-setup.exe"
-            if (!(Test-Path $setup)) { throw "compile finished but $setup is missing" }
+            if (!(Test-Path $setup)) {
+                $got = Get-ChildItem (Join-Path $root "installer\dist-installer") -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
+                       ForEach-Object { $_.Name }
+                throw "compile finished but $setup is missing (found: $($got -join ', '))"
+            }
             Copy-Item $setup $root -Force
             $mb = [math]::Round((Get-Item $setup).Length / 1MB, 2)
             Write-Host "==> installer: PanTrace-$ver-setup.exe  ($mb MB)"
+        }
+    }
+    # Also drop the artifacts into release\ so there is exactly one folder to
+    # grab deliverables from (CI only reads the repo root, so this is local-only).
+    $relDir = Join-Path $root "release"
+    if (Test-Path $root -PathType Container) {
+        New-Item -ItemType Directory -Force -Path $relDir | Out-Null
+        Get-ChildItem $root -Filter "PanTrace-$ver-*" -File | ForEach-Object {
+            Copy-Item $_.FullName $relDir -Force
         }
     }
 
@@ -121,6 +140,7 @@ try {
     Get-ChildItem $root -Filter "PanTrace-$ver-*" | ForEach-Object {
         Write-Host ("  {0}  {1} MB" -f $_.Name, [math]::Round($_.Length / 1MB, 2))
     }
+    if (Test-Path $relDir) { Write-Host "  (copied to release\)" }
     Write-Host "==========================================="
 } finally {
     Pop-Location

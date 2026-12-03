@@ -21,6 +21,7 @@
 
 #include "json_lite.h"
 #include "diag.h"
+#include "i18n.h"
 
 namespace pt {
 
@@ -845,16 +846,30 @@ void Renderer::setFontFamily(const std::string& family) {
     diag::stage(fonts_.usedFallback() ? "font:switch-fallback" : "font:switch-ok");
 }
 
-float Renderer::textWidth(const char* s, float size, FW w, float tracking) const {
+float Renderer::textWidthRaw(const char* s, float size, FW w, float tracking) const {
+    if (!s) return 0;
     const float fs = fit_ > 0 ? fit_ : 1.0f;
-    // 与 text() 用同一个字号增补系数，否则量出来的宽度和画出来的对不上
+    const float px = size * fs * kTextBoost;
+    SkFont font(fonts_.face(w), px);
+    font.setSubpixel(true);
+    SkFont fb(fonts_.fallbackFace(), px);
+    fb.setSubpixel(true);
+    return measureCached(s, font, px, tracking * fs, &fb) / fs;
+}
+
+float Renderer::textWidth(const char* s, float size, FW w, float tracking) const {
+    if (!s) return 0;
+    // 走与 text() 相同的翻译，保证"量出来的宽度"就是"画出来的宽度"
+    const std::string txt = i18n::translate(s);
+    const char* t = txt.c_str();
+    const float fs = fit_ > 0 ? fit_ : 1.0f;
     const float px = size * fs * kTextBoost;
     SkFont font(fonts_.face(w), px);
     font.setSubpixel(true);
     // 度量也要带缺字回退，否则含中文的串宽度会偏小、右对齐会错位
     SkFont fb(fonts_.fallbackFace(), px);
     fb.setSubpixel(true);
-    return measureCached(s, font, px, tracking * fs, &fb) / fs;
+    return measureCached(t, font, px, tracking * fs, &fb) / fs;
 }
 
 void Renderer::textWithFace(const char* s, float x, float y, float size, SkColor c,
@@ -909,8 +924,19 @@ void Renderer::textWithFace(const char* s, float x, float y, float size, SkColor
 }
 
 void Renderer::text(const char* s, float x, float y, float size, SkColor c, FW w, Align a,
-                    float tracking) {
+                    float tracking, bool raw) {
     if (!canvas_ || !s || !*s) return;
+    // 翻译结果必须活到函数结束：`s` 会指向它的缓冲区。
+    //
+    // 曾经写成在 if 块里声明局部 `txt` 再 `s = txt.c_str()` —— 块一结束
+    // txt 就析构，s 立刻悬空，后面的 strlen(s) 读到已释放内存，
+    // 表现为**大半个界面的文字全部消失**（2026-12-01 用户截图）。
+    std::string owned;
+    if (!raw) {
+        owned = i18n::translate(s);
+        s = owned.c_str();
+    }
+    if (!s || !*s) return;
     const size_t len = strlen(s);
     const float fs = fit_ > 0 ? fit_ : 1.0f;
     const float pxSize = size * fs * kTextBoost;
@@ -1009,10 +1035,45 @@ void Renderer::icon(unsigned int codepoint, float cx, float cy, float size, SkCo
     canvas_->restore();
 }
 
+/// 不翻译的省略号绘制（用于逻辑键这类不能翻的串）
+void Renderer::textEllipsisRaw(const char* s, float x, float y, float maxW, float size,
+                               SkColor c, FW w, Align a, float tracking) {
+    if (!s || !*s) return;
+    if (maxW <= 0) return;
+    float full = textWidthRaw(s, size, w, tracking);
+    if (full <= maxW) {
+        text(s, x, y, size, c, w, a, tracking, /*raw=*/true);
+        return;
+    }
+    // 二分截断（与 textEllipsis 同算法，只是不翻译）
+    std::string str(s);
+    size_t lo = 0, hi = str.size();
+    std::string best;
+    while (lo <= hi && hi <= str.size()) {
+        size_t mid = (lo + hi) / 2;
+        while (mid > 0 && mid < str.size() && ((unsigned char)str[mid] & 0xC0) == 0x80) mid--;
+        std::string cand = str.substr(0, mid) + "…";
+        if (textWidthRaw(cand.c_str(), size, w, tracking) <= maxW) {
+            best = cand;
+            if (mid >= str.size()) break;
+            lo = std::max(lo + 1, mid + 1);
+        } else {
+            if (mid == 0) break;
+            hi = std::min(hi - 1, mid - 1);
+        }
+    }
+    if (best.empty()) best = "…";
+    text(best.c_str(), x, y, size, c, w, a, tracking, /*raw=*/true);
+}
+
 void Renderer::textEllipsis(const char* s, float x, float y, float maxW, float size, SkColor c,
                             FW w, Align a, float tracking) {
     if (!s || !*s) return;
     if (maxW <= 0) return;
+    // 先翻译再截断：否则会按中文宽度算好、画出来却换成英文而溢出
+    const std::string txt = i18n::translate(s);
+    s = txt.c_str();
+    if (!*s) return;
     float full = textWidth(s, size, w, tracking);
     if (full <= maxW) {
         text(s, x, y, size, c, w, a, tracking);
@@ -1044,11 +1105,17 @@ void Renderer::textEllipsis(const char* s, float x, float y, float maxW, float s
 float Renderer::textBlock(const char* s, float x, float y, float maxW, float lineH, float size,
                           SkColor c, FW w) {
     if (!s) return 0;
+    // **先整段翻译，再折行**。
+    //
+    // 早期是在 flush() 里逐行调 text()（那里再翻译），折出来的每行都是半句话，
+    // 查表永远不中 —— 右侧检查器的长段说明因此一直显示中文。
+    // 折行宽度也必须用译文来量，否则英文比中文长会溢出。
+    std::string owned = i18n::translate(s);
     float cy = y;
     std::string cur;
     // 注意：局部变量不能叫 text —— 会遮蔽成员函数 Renderer::text，
     // 导致 text(cur.c_str(), ...) 报 “项不会计算为接受 N 个参数的函数”。
-    std::string src(s);
+    std::string src(owned);
     size_t i = 0;
     auto flush = [&]() {
         if (!cur.empty()) {

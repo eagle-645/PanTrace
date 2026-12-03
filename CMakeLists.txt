@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-# 项目版本与 rust/Cargo.toml 保持一致（当前 0.1.0）。
-project(PanTrace VERSION 0.1.0 LANGUAGES CXX)
+# 项目版本与 rust/Cargo.toml 保持一致（当前 0.1.1）。
+project(PanTrace VERSION 0.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -90,6 +90,13 @@ set(PT_SOURCES
   # 见文件头注释：不同 Windows SDK 提供这三个符号的 import lib 不同，
   # 硬链某个 lib 在 GitHub runner 上仍然 LNK2019，所以这里自己定义。
   cpp/thread_sync_shim.cpp
+  # 多语言：渲染层整串查表翻译（见 cpp/i18n.cpp 顶部注释）
+  cpp/i18n.cpp
+  # 交互动效原型（--animdemo，仅审阅用）
+  cpp/anim_demo.cpp
+  # 交互动效内核（固定大小动画池 + 脏区表，见 cpp/anim.h 顶部注释）
+  cpp/anim.cpp
+  cpp/i18n_table.cpp
   cpp/version.rc
 )
 

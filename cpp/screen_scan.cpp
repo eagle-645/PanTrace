@@ -1,5 +1,6 @@
 // 屏 04 首次扫描（全屏，无侧栏）
 #include "app.h"
+#include "i18n.h"
 
 #include <algorithm>
 #include <cmath>
@@ -56,7 +57,7 @@ void drawScan(App& a) {
         // 右侧步骤
         float rx = layout::W - 22;
         char step[32];
-        snprintf(step, sizeof step, "第 %d / %d 步", a.summary.stepNow, a.summary.stepTotal);
+        snprintf(step, sizeof step, i18n::translate("第 %d / %d 步").c_str(), a.summary.stepNow, a.summary.stepTotal);
         rx -= r.textWidth(step, 10, FW::Regular);
         r.text(step, rx, 32, 10, t.Muted, FW::Regular);
         rx -= 12 + 52;
@@ -174,7 +175,7 @@ void drawScan(App& a) {
     if (a.summary.stHashed > 0) {
         const float hy = hashY;
         char hbuf[64];
-        snprintf(hbuf, sizeof hbuf, "正在计算文件哈希… 已算 %lld 个",
+        snprintf(hbuf, sizeof hbuf, i18n::translate("正在计算文件哈希… 已算 %lld 个").c_str(),
                  (long long)a.summary.stHashed);
         float hw = r.textWidth(hbuf, 10.5f, FW::Regular);
         float hx = colC - hw * 0.5f;
