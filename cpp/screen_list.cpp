@@ -17,6 +17,9 @@
 
 namespace pt {
 
+// 前置声明：drawList 末尾要调它，定义在文件后面
+void drawAddDialog(App& a);
+
 namespace {
 
 constexpr int kPageRows = 11;
@@ -87,6 +90,19 @@ void drawList(App& a) {
 
     // 右侧动作
     float rx = x0 + w0 - 18;
+    // 「添加」：监控名单和判定规则都支持（归档/索引库没有可添加的东西）
+    if (a.st.listKind == 0 || a.st.listKind == 1) {
+        const float bw = r.textWidth("添加", 11, FW::Medium) + 26;
+        rx -= bw;
+        const bool hov = (a.st.mouseX >= rx && a.st.mouseX < rx + bw && a.st.mouseY >= 66 &&
+                          a.st.mouseY < 94);
+        // 主操作按钮用绿色实底，和「导出」的次级样式区分开
+        r.fill(rx, 66, bw, 28, hov ? t.Lime2 : t.Lime, 5);
+        r.text("添加", rx + bw * 0.5f, 86, 11, r.dark() ? t.HiCard : (SkColor)0xFFFFFFFF,
+               FW::Medium, Align::Center);
+        a.hit("list-add", rx, 66, bw, 28, Act::AddOpen, a.st.listKind);
+        rx -= 10;
+    }
     if (a.st.listKind == 3) {
         float bw = r.textWidth("立即回收内存", 11, FW::Medium) + 26;
         rx -= bw;
@@ -144,10 +160,10 @@ void drawList(App& a) {
                 r.text(fmtTime((int64_t)atoll(row.c.c_str())).c_str(), ax - 84, ry + 30, 10.5f,
                        t.Faint, FW::Regular, Align::Right);
             }
-            float bw = 52;
+            float bw = 44;
             bool bhov = (a.st.mouseX >= ax - bw && a.st.mouseX < ax && a.st.mouseY >= ry + 14 &&
                          a.st.mouseY < ry + 38);
-            drawBtnQuiet(r, ax - bw, ry + 14, bw, 24, "移除", bhov);
+            drawBtnQuiet(r, ax - bw, ry + 14, bw, 24, "删除", bhov);
             char sarg[16];
             snprintf(sarg, sizeof sarg, "0:1");
             a.hit("list-del-watch", ax - bw, ry + 14, bw, 24, Act::ListAction, row.id, sarg);
@@ -181,7 +197,7 @@ void drawList(App& a) {
                 r.text(fmtTime((int64_t)atoll(row.c.c_str())).c_str(), ax - 120, ry + 30, 10.5f,
                        t.Faint, FW::Regular, Align::Right);
             }
-            float bw = 52;
+            float bw = 44;
             {
                 bool bhov = (a.st.mouseX >= ax - 120 && a.st.mouseX < ax - 68 &&
                              a.st.mouseY >= ry + 14 && a.st.mouseY < ry + 38);
@@ -237,6 +253,140 @@ void drawList(App& a) {
     } else {
         r.text("数据全部落在软件根，卸载 = 删目录；回收只压缩内存与缓存，不删记录。", x0 + 18,
                fy + 12, 10.5f, t.Faint, FW::Regular);
+    }
+
+    // 弹层必须画在列表之后（盖住所有列表内容）
+    drawAddDialog(a);
+}
+
+// ════════════════════════════════════════════════
+// 「添加」弹层
+// ════════════════════════════════════════════════
+//
+// 自绘 modal。为什么不用系统对话框：Win32 没有 InputBox，而且规则需要
+// "输入匹配模式 + 选风险等级"两步，用文件对话框反而拼不出来。
+//
+// 交互：Esc / 「取消」关闭；回车 / 「确定」提交；等级三个小按钮切换。
+// 输入复用 handleTextChar 那条路径（弹层打开时 onKey 优先喂给它）。
+void drawAddDialog(App& a) {
+    if (!a.st.addDlgOpen) return;
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    // 半透明遮罩：压暗底层，明确"现在只能操作这个弹层"
+    r.fill(0, 0, layout::W, layout::H, SkColorSetA(t.dark ? 0xFF000000u : 0xFF0E1A12u, 96));
+
+    const float dw = 520, dh = a.st.addDlgKind == 1 ? 250.0f : 196.0f;
+    const float dx = (layout::W - dw) * 0.5f;
+    const float dy = (layout::H - dh) * 0.45f;
+
+    r.fill(dx, dy, dw, dh, t.Card, 12);
+    r.stroke(dx, dy, dw, dh, t.Line3, 12, 1);
+
+    const float px = dx + 24;
+    const float pw = dw - 48;
+    float cy = dy + 24;
+
+    // 标题
+    const char* title = (a.st.addDlgKind == 0) ? "添加到监控名单" : "添加判定规则";
+    r.text(title, px, cy, 15, t.Ink, FW::Bold);
+    cy += 26;
+    const char* hint = (a.st.addDlgKind == 0)
+                           ? "填一个文件或目录路径，命中的变更会被标记为重点。"
+                           : "填一个匹配模式（支持 * 通配），命中后按所选等级判定。";
+    r.text(hint, px, cy, 11, t.Muted, FW::Regular);
+    cy += 24;
+
+    // 输入框
+    const float fh = 36;
+    const bool fhov = (a.st.mouseX >= px && a.st.mouseX < px + pw && a.st.mouseY >= cy &&
+                       a.st.mouseY < cy + fh);
+    r.fill(px, cy, pw, fh, t.Sunken, 6);
+    // 弹层里输入框是唯一焦点，边框恒为激活色（不用 hover 才变色）
+    r.stroke(px, cy, pw, fh, t.Lime, 6, 1);
+    {
+        const std::string& s = a.st.addDlgBuf;
+        if (s.empty()) {
+            const char* ph = (a.st.addDlgKind == 0) ? "C:\\Users\\...\\某个文件或目录"
+                                                    : "C:\\Windows\\Temp\\*";
+            r.textEllipsis(ph, px + 12, cy + 23, pw - 24, 12, t.Faint, FW::Regular);
+        } else {
+            r.textEllipsis(s.c_str(), px + 12, cy + 23, pw - 24, 12, t.Ink, FW::Regular);
+        }
+        // ── 插入光标：**空输入时也要画** ──────────────────────────
+        // 之前这段写在 else（有文字）分支里，弹层刚打开时只有一个灰色
+        // 占位符、没有任何"可以打字了"的提示 —— 用户看不出输入框是活的。
+        {
+            const int caret = std::clamp(a.st.addDlgCaret, 0, (int)s.size());
+            const std::string pre = s.substr(0, (size_t)caret);
+            float cx = px + 12 + r.textWidth(pre.c_str(), 12, FW::Regular);
+            if (cx > px + pw - 12) cx = px + pw - 12;
+            // 记给 IME 定位：弹层输入框的光标位置
+            a.st.caretX = cx;
+            a.st.caretY = cy + 9;
+            a.st.caretH = fh - 18;
+            a.st.caretValid = true;
+            if (((GetTickCount() / 450) & 1) == 0)
+                r.fill(cx, cy + 9, 1.5f, fh - 18, t.Ink, 1);
+        }
+        // 点输入框 = 聚焦到末尾（弹层里没有多框切换，直接给末尾最省事）
+        a.hit("add-dlg-input", px, cy, pw, fh, Act::None);
+    }
+    cy += fh + 16;
+
+    // 等级选择（只有规则需要）
+    if (a.st.addDlgKind == 1) {
+        r.text("风险等级", px, cy + 4, 11, t.Muted, FW::Regular);
+        const float lx0 = px + 70;
+        static const char* kLv[] = {"高危", "提醒", "轻微"};
+        static const char* kLvVal[] = {"high", "mid", "low"};
+        float lx = lx0;
+        for (int i = 0; i < 3; i++) {
+            const float bw = r.textWidth(kLv[i], 11, FW::Medium) + 26;
+            const bool on = (a.st.addDlgLevel == i);
+            const bool hov = (a.st.mouseX >= lx && a.st.mouseX < lx + bw &&
+                              a.st.mouseY >= cy - 4 && a.st.mouseY < cy + 26);
+            SkColor bg = on ? t.LimeBg : (hov ? t.Hover : t.Sunken);
+            SkColor fg = on ? t.LimeInk : t.Ink3;
+            r.fill(lx, cy - 4, bw, 30, bg, 6);
+            if (on) r.stroke(lx, cy - 4, bw, 30, t.LimeLine, 6, 1);
+            r.text(kLv[i], lx + bw * 0.5f, cy + 16, 11, fg, on ? FW::Medium : FW::Regular,
+                   Align::Center);
+            a.hit("add-dlg-lv", lx, cy - 4, bw, 30, Act::AddLevel, i);
+            lx += bw + 8;
+        }
+        (void)kLvVal;
+        cy += 40;
+    }
+
+    // 错误提示
+    if (!a.st.addDlgErr.empty()) {
+        r.textEllipsis(a.st.addDlgErr.c_str(), px, cy + 2, pw, 11, t.Coral, FW::Regular);
+    }
+
+    // 底部按钮（右对齐）
+    const float byy = dy + dh - 22 - 32;
+    float bx = dx + dw - 24;
+    {
+        const float bw = r.textWidth("确定", 11.5f, FW::Medium) + 34;
+        bx -= bw;
+        const bool hov = (a.st.mouseX >= bx && a.st.mouseX < bx + bw && a.st.mouseY >= byy &&
+                          a.st.mouseY < byy + 32);
+        r.fill(bx, byy, bw, 32, hov ? t.Lime2 : t.Lime, 6);
+        r.text("确定", bx + bw * 0.5f, byy + 21, 11.5f,
+               r.dark() ? t.HiCard : (SkColor)0xFFFFFFFF, FW::Medium, Align::Center);
+        a.hit("add-dlg-ok", bx, byy, bw, 32, Act::AddSubmit);
+        bx -= 10;
+    }
+    {
+        const float bw = r.textWidth("取消", 11.5f, FW::Regular) + 34;
+        bx -= bw;
+        const bool hov = (a.st.mouseX >= bx && a.st.mouseX < bx + bw && a.st.mouseY >= byy &&
+                          a.st.mouseY < byy + 32);
+        r.fill(bx, byy, bw, 32, hov ? t.Hover : t.Sunken, 6);
+        r.stroke(bx, byy, bw, 32, t.Line2, 6, 1);
+        r.text("取消", bx + bw * 0.5f, byy + 21, 11.5f, t.Ink2, FW::Regular, Align::Center);
+        a.hit("add-dlg-cancel", bx, byy, bw, 32, Act::AddCancel);
     }
 }
 

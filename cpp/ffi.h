@@ -77,6 +77,10 @@ int32_t pt_get_review_board_ex(const char* query, int32_t level, char* buf, int3
 // ── 判定 / 白名单 / 监控
 int32_t pt_set_verdict(const char* id, const char* verdict);
 int32_t pt_add_whitelist(const char* path, const char* reason);
+
+// 新增一条判定规则：pattern = 匹配模式（如 C:\Windows\Temp\*），
+// verdict = high / mid / low。返回 0 成功。
+int32_t pt_add_rule(const char* pattern, const char* verdict, const char* note);
 int32_t pt_toggle_watch(const char* path, int32_t on);
 int32_t pt_locate_file(const char* path);
 int32_t pt_export_report(const char* path, int32_t kind);

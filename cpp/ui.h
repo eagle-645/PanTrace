@@ -87,6 +87,8 @@ public:
 
     void setDark(bool dark);
     void setSkin(Skin s);
+    /// 系统高对比度：为 true 时把分隔线/次要文字推向主色。
+    void setHighContrast(bool on);
     Skin skin() const { return skin_; }
     bool dark() const { return theme_.dark; }
     const Theme& t() const { return theme_; }
@@ -211,6 +213,7 @@ private:
     bool dark_ = false;
     Theme theme_{};
     Skin skin_ = Skin::Light;
+    bool highContrast_ = false;   // setHighContrast 维护
     FontBank fonts_;
 
     SkImageInfo info_{};

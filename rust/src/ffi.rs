@@ -1927,6 +1927,43 @@ pub extern "C" fn pt_add_whitelist(path: *const c_char, reason: *const c_char) -
     })
 }
 
+/// 新增一条判定规则。
+///
+/// `verdict`: high / mid / low。UI 只给这三个选项，这里再校验一次 ——
+/// 非法值会让规则引擎判定失败，属于必须挡住的输入。
+#[no_mangle]
+pub extern "C" fn pt_add_rule(pattern: *const c_char, verdict: *const c_char, note: *const c_char) -> i32 {
+    guard(|| {
+        let p = cstr_to_string(pattern);
+        let v = cstr_to_string(verdict);
+        let n = cstr_to_string(note);
+        if p.trim().is_empty() {
+            set_err("匹配模式为空");
+            return -5;
+        }
+        if v != "high" && v != "mid" && v != "low" {
+            set_err(format!("非法判定值：{}", v));
+            return -5;
+        }
+        let Ok(c) = ctx().lock() else { return -99 };
+        let Some(db) = c.db.as_ref() else { return -2 };
+        match repo::rule_add(&db.conn, p.trim(), &v) {
+            Ok(_) => {
+                logger::log(
+                    logger::Level::Info,
+                    "rule",
+                    format!("新增判定规则：{} → {}（{}）", p, v, n),
+                );
+                0
+            }
+            Err(e) => {
+                set_err(format!("添加规则失败：{}", e));
+                -3
+            }
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn pt_toggle_watch(path: *const c_char, on: i32) -> i32 {
     guard(|| {

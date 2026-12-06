@@ -112,13 +112,39 @@ void drawSidebar(App& a) {
     r.vline(layout::SideW - 0.5f, 0, layout::H, t.Line2);
 
     // ── 品牌区
-    float lx = 16, ly = 16;
-    r.fill(lx, ly, 30, 30, t.Card3, 9);
-    r.stroke(lx, ly, 30, 30, t.Line, 9, 1);
-    // logo：简化图形（方块 + 斜线），避免依赖图片解码器
-    r.line(lx + 9, ly + 21, lx + 21, ly + 9, t.Lime, 2.0f);
-    r.circle(lx + 21, ly + 9, 2.2f, t.Lime);
-    r.stroke(lx - 4, ly - 4, 38, 38, t.Halo, 12, 1);
+    //
+    // 官方 logo（logo/盘迹-logo/README.txt）：
+    //   主色 #C8E33C 青柠 / 墨色 #151513
+    //   形状 = 圆角方块（墨色描边）+ 内部墨色圆环 + 左上延伸的笔画
+    // 官方 SVG 是 115 条路径的位图描摹，内嵌不现实，这里按位图量出的
+    // 比例用几何复刻 —— 不引入图片解码器，任意尺寸都清晰。
+    {
+        // 官方 logo（logo/盘迹-logo/README.txt）：
+        //   主色 #C8E33C 青柠 / 墨色 #151513
+        //   字形 = 粗竖笔自顶部下垂，右下接一个整圆环，左上方留缺口（"b"）
+        //
+        // 几何比例全部从 logo-512.png 逐行扫描量出（见下方注释的原始像素）：
+        //   外框 46..466（420/512 = 0.82 边长），描边 15/512
+        //   竖笔 x 161..191（宽 30/512），圆环圆心 (257,280) 外径 110 环宽 29
+        // 不用位图：本项目 Skia 关闭了全部图片编解码器，且 Renderer 没有图片通道。
+        const float lx = 16, ly = 16, S = 30;
+        const Color brandLime = 0xFFC8E33Cu;
+        const Color brandInk = 0xFF151513u;
+        // 以 512 画布为基准的归一化系数
+        const float u = S / 512.0f;
+
+        // ① 青柠底块（满幅，圆角 = 外框圆角）
+        const float rr = 92.0f * u;
+        r.fill(lx, ly, S, S, brandLime, rr);
+        // ② 墨色外框：46..466 → 相对 0.09..0.91，描边 15/512
+        r.stroke(lx + 46 * u, ly + 46 * u, 420 * u, 420 * u, brandInk, rr, 15 * u);
+        // ③ 竖笔：x 161..191，从顶部 y=64 落到圆环上沿
+        const float stemX = lx + 161 * u;
+        const float stemW = 30 * u;
+        r.fill(stemX, ly + 62 * u, stemW, 148 * u, brandInk, 0.0f);
+        // ④ 圆环：圆心 (257,280)，外半径 110，环宽 29
+        r.ring(lx + 257 * u, ly + 280 * u, 110 * u, brandInk, 29 * u);
+    }
 
     r.textEllipsis("盘迹 PanTrace", 56, 32, layout::SideW - 66, 15.5f, t.Ink, FW::Medium);
     r.text("FILE LEDGER", 56, 47, 10.5f, t.Faint, FW::Regular, Align::Left, 0.1f * 10.5f);
@@ -246,6 +272,8 @@ void drawSidebar(App& a) {
             }
             sLastSel = sel;
             sBarY = anim::value(0x4E415600u, targetY);
+            // 指示条：纵向插值已经是 300 ms 的缓动，幅度够看，不再叠横向偏移
+            // （横向位移在 3px 宽的条上会显得轻浮）。
             r.fill(0, sBarY, 3, 22, t.Lime, 2);
             if (anim::running(0x4E415600u)) anim::addDirty(0, sBarY - 2, 8, 28);
         }
@@ -477,14 +505,25 @@ static void drawSearchBox(App& a, float x, float y, float w, float h, const char
         }
         r.textEllipsis(s.c_str(), textX, y + h * 0.5f + 6.5f, textW, 11, t.Ink2, FW::Regular);
         // 光标画在 searchCaret 处（支持左右移动 / Home / End 后的位置）
-        if (focused && !a.st.searchSelAll) {
-            int caret = a.st.searchCaret;
-            if (caret < 0) caret = 0;
-            if (caret > (int)s.size()) caret = (int)s.size();
-            std::string prefix = s.substr(0, (size_t)caret);
-            float cx = textX + r.textWidth(prefix.c_str(), 11, FW::Regular);
-            if (cx > textX + textW) cx = textX + textW;
-            if (((GetTickCount() / 500) & 1) == 0) r.fill(cx, y + 9, 1.5f, h - 18, t.Ink2, 1);
+    }
+
+    // ── 插入光标：**空输入时也要画** ────────────────────────
+    // 以前这段写在 `else`（有文字）分支里，于是刚点进搜索框时
+    // 只有一个灰色占位词、没有任何光标 —— 用户看不出"能打字了"。
+    // 现在挪到 if/else 之外统一处理。
+    if (focused && !a.st.searchSelAll) {
+        const int caret = std::clamp(a.st.searchCaret, 0, (int)s.size());
+        const std::string prefix = s.substr(0, (size_t)caret);
+        float cx = textX + r.textWidth(prefix.c_str(), 11, FW::Regular);
+        if (cx > textX + textW) cx = textX + textW;
+            // 把真实光标矩形记给 IME 定位（候选框要贴这里）
+            a.st.caretX = cx;
+            a.st.caretY = y + 9;
+            a.st.caretH = h - 18;
+            a.st.caretValid = true;
+        // 闪烁 450ms（150ms 重绘 × 3），每次重绘都落在明确区间
+        if (((GetTickCount() / 450) & 1) == 0) {
+            r.fill(cx, y + 9, 1.5f, h - 18, t.Ink, 1);
         }
     }
 
@@ -1286,9 +1325,30 @@ static void drawStatusBar(App& a) {
 //   · maxScroll 只有几十像素，滚两下就"到底"，再滚一帧内容高又变大，
 //     滑块突然跳位 —— 位置和内容完全对不上
 // 现在改成 O(分组数) 直接算，与滚动位置/视口无关。
+
+// ── 概览列表的几何常量（**groupBlockH 与 drawList 必须共用同一组值**）
+//
+// 【2026-12-06 用户要求】组里展开的文件行原来是"和组头连成一整块"的：
+// 组头一块浅底 + 下面 N 行白底首尾相接，视觉上像一张长表。
+// 现在改成**每条一行都是独立圆角小卡片**：组头一张卡，下面每行各一张卡，
+// 卡与卡之间留 4px 缝 —— 和参考图里"每个项目各自一块圆角"的样子一致。
+constexpr float kHeadH = 31.0f;      // 组头卡高
+constexpr float kRowHNormal = 36.0f; // 常规行卡高
+constexpr float kRowHHot = 30.0f;    // 告警组行卡高（基准图实测 564..594）
+constexpr float kRowCardGap = 6.0f;  // 行卡之间的缝（要让"各自一块"看得出来）
+constexpr float kHeadToRow = 6.0f;   // 组头卡 → 第一张行卡的缝
+constexpr float kMoreCardH = 30.0f;  // 「显示更多 N 项」卡高
+constexpr float kGrpGapAfter = 10.0f; // 组与组之间的留白
+constexpr float kHeadCardR = 10.0f;  // 组头卡圆角
+constexpr float kRowCardR = 10.0f;   // 行卡圆角（与组头卡同曲率，看起来是同一套）
+// 【2026-12-06 用户要求】组内子项要**缩进**画，不能和组头等宽并排 ——
+// 等宽并排看起来是几条并列的独立条目，看不出「这两条落在这个目录里」。
+// 缩进 + 保留圆角 = 「组内的一块」，层级归属一眼可见。
+constexpr float kRowIndent = 22.0f;   // 子项左侧缩进（相对组头）
+
 static float groupBlockH(const App& a, const ChangeGroup& g) {
-    const float gh = 31.0f;
-    const float rowH = g.alert ? 30.0f : 36.0f;
+    const float gh = kHeadH;
+    const float rowH = g.alert ? kRowHHot : kRowHNormal;
     const int previewN =
         g.collapsed ? std::min((int)g.rows.size(), std::max(0, a.st.uiGroupPreview)) : 0;
     const int shownRows = g.collapsed ? previewN : (int)g.rows.size();
@@ -1296,8 +1356,18 @@ static float groupBlockH(const App& a, const ChangeGroup& g) {
     // preview = 0（默认）时收起就是**只有一行组头**，连「显示更多」都不加，
     // 展开入口是组头本身（◯ 箭头 / 「展开」文字 / 整行都可点）。
     const bool needMore = g.collapsed && previewN > 0 && shownRows < (int)g.rows.size();
-    if (g.collapsed && previewN == 0) return gh + 9.0f;
-    return gh + (float)shownRows * rowH + (needMore ? 30.0f : 0.0f) + 5.0f + 9.0f;
+    if (g.collapsed && previewN == 0) return gh + kGrpGapAfter;
+    // 组头卡 → kHeadToRow → 行卡 × shownRows（卡间 kRowCardGap）
+    // → （可选）kRowCardGap + 「显示更多」卡 → 整组外留白
+    float h = gh;
+    if (shownRows > 0) {
+        h += kHeadToRow + (float)shownRows * rowH + (float)(shownRows - 1) * kRowCardGap;
+    }
+    if (needMore) {
+        if (shownRows > 0) h += kRowCardGap;
+        h += kMoreCardH;
+    }
+    return h + kGrpGapAfter;
 }
 
 // 滚动条预留的宽度（内容溢出时从卡片右侧让出来）
@@ -1341,6 +1411,105 @@ static void drawListScrollbar(App& a) {
     float bw = hot ? baseW + 3.0f : baseW;
     r.fill(trackX - bw * 0.5f, thumbY, bw, thumbH, hot ? t.Ink2 : t.Muted, bw * 0.5f);
     a.hit("list-scrollbar", trackX - 9, trackY, 14, trackH, Act::ScrollList);
+}
+
+// ── 变更流视图：平铺列表，一行一条
+//
+// 与「概览」的区别：
+//   概览 = 按目录分组的卡片（每组可折叠，带组头徽标）
+//   流   = 扁平清单，不带组头、不折叠，按时间倒序一条条铺开
+//
+// 这就是"流"的本义：用户来这里是为了**顺着时间看发生了什么**，
+// 不需要目录分组这层结构。
+static void drawStreamView(App& a) {
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    const float padX = layout::MainX + 16;
+    const bool needBar = a.st.listContentH > layout::ListH + 0.5f;
+    const float w = layout::MainW - 22 - (needBar ? kScrollGutter : 0.0f);
+
+    r.fill(layout::MainX, layout::ListY, layout::MainW, layout::ListH, t.Card);
+    r.saveClip(layout::MainX, layout::ListY, layout::MainW, layout::ListH);
+
+    // 先把所有行拉平成一维序列（按时间倒序）
+    struct FlatRow {
+        const ChangeRow* row;
+        const std::string* dir;
+    };
+    std::vector<FlatRow> flat;
+    for (const auto& g : a.groups)
+        for (const auto& row : g.rows) flat.push_back({&row, &g.path});
+    std::stable_sort(flat.begin(), flat.end(), [](const FlatRow& x, const FlatRow& y) {
+        return x.row->mtime > y.row->mtime;
+    });
+
+    const float rowH = 34.0f;
+    a.st.listContentH = flat.size() * rowH + 12.0f;
+    const float maxScroll = std::max(0.0f, a.st.listContentH - layout::ListH);
+    if (a.st.listScroll > maxScroll) a.st.listScroll = maxScroll;
+    if (a.st.listScroll < 0.0f) a.st.listScroll = 0.0f;
+
+    float by = layout::ListY - a.st.listScroll + 6.0f;
+    for (size_t i = 0; i < flat.size(); i++) {
+        const ChangeRow& row = *flat[i].row;
+        const std::string& dir = *flat[i].dir;
+        if (by + rowH > layout::ListY && by < layout::StatusY) {
+            // 隔行底色，长列表更好跟行
+            if (i % 2 == 1) r.fill(layout::MainX, by, layout::MainW, rowH, t.Sunken);
+            // 时间（左列，等宽对齐）
+            char tb[16];
+            time_t tt = (time_t)(row.mtime / 1000);
+            struct tm tmv {};
+            localtime_s(&tmv, &tt);
+            snprintf(tb, sizeof tb, "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+            r.text(tb, padX, by + 22, 11.5f, t.Faint, FW::Regular);
+
+            // 文件名 + 所在目录（一行内两段）
+            const float nameX = padX + 46;
+            const float nameW = w - 46 - 150;
+            r.textEllipsis(row.name.c_str(), nameX, by + 15, nameW, 12.5f, t.Ink, FW::Medium);
+            r.textEllipsis(dir.c_str(), nameX, by + 28, nameW, 10.5f, t.Faint, FW::Regular);
+
+            // 右侧：类型标签 + 大小
+            const char* kindLabel = "";
+            SkColor kindBg = t.Sunken, kindFg = t.Ink3;
+            if (row.kind == "added") { kindLabel = "新增"; kindBg = t.LimeBg; kindFg = t.LimeInk; }
+            else if (row.kind == "modified") { kindLabel = "修改"; kindBg = t.BlueBg; kindFg = t.BlueText; }
+            else if (row.kind == "deleted") { kindLabel = "删除"; kindBg = t.CoralBg; kindFg = t.CoralText; }
+            else if (row.kind == "renamed") { kindLabel = "改名"; kindBg = t.VioletBg; kindFg = t.VioletText; }
+            if (kindLabel[0]) {
+                const float lw = r.textWidth(kindLabel, 10.0f, FW::Medium) + 16;
+                const float lx = padX + w - 140;
+                r.fill(lx, by + 9, lw, 18, kindBg, 5);
+                r.text(kindLabel, lx + lw * 0.5f, by + 21, 10.0f, kindFg, FW::Medium, Align::Center);
+            }
+            // 大小：优先用后端给的展示文本，没有就自己格式化
+            std::string sizeTxt = row.sizeText;
+            if (sizeTxt.empty() && row.size > 0) {
+                char sb[32];
+                if (row.size >= 1024ull * 1024ull)
+                    snprintf(sb, sizeof sb, "%.1f MB", (double)row.size / (1024.0 * 1024.0));
+                else if (row.size >= 1024ull)
+                    snprintf(sb, sizeof sb, "%.0f KB", (double)row.size / 1024.0);
+                else
+                    snprintf(sb, sizeof sb, "%llu B", (unsigned long long)row.size);
+                sizeTxt = sb;
+            }
+            if (!sizeTxt.empty())
+                r.text(sizeTxt.c_str(), padX + w - 12, by + 21, 10.5f, t.Faint, FW::Regular,
+                       Align::Right);
+        }
+        by += rowH;
+        if (by > layout::StatusY + rowH) break;
+    }
+
+    if (flat.empty()) {
+        r.text("暂无变更记录", layout::MainX + layout::MainW * 0.5f, layout::ListY + 120, 13,
+               t.Faint, FW::Regular, Align::Center);
+    }
+
+    r.restoreClip();
 }
 
 // ── 时间轴视图：按天分组、时间倒序
@@ -1403,7 +1572,8 @@ static void drawTimelineView(App& a) {
 
         const float rowH = 44;
         if (y + rowH > layout::ListY && y < layout::StatusY) {
-            bool sel = (a.st.selFileId == it.row->fileId);
+            // 判选用 changeId：同 fileId 的多条变更记录只该亮一条
+            bool sel = (a.st.selChangeId == it.row->changeId);
             if (sel) {
                 r.fill(padX, y, w, rowH, t.Active, 0);
                 r.fill(padX, y + 4, 3, rowH - 8, t.Lime, 2);
@@ -1433,7 +1603,8 @@ static void drawTimelineView(App& a) {
                 it.row->sizeText.empty() ? fmtSize(it.row->size) : it.row->sizeText;
             r.text(szs.c_str(), tx - 10, y + 23, 10.5f, t.Muted, FW::Regular, Align::Right);
 
-            a.hit("tl-row", padX, y, w, rowH, Act::SelectRow, it.row->fileId);
+            a.hit("tl-row", padX, y, w, rowH, Act::SelectRow, it.row->fileId,
+               std::to_string(it.row->changeId));
             r.hline(padX, y + rowH, w, t.Line2);
         }
         y += rowH;
@@ -1456,6 +1627,10 @@ static void drawList(App& a) {
 
     if (a.st.viewMode == ViewMode::Timeline) {
         drawTimelineView(a);
+        return;
+    }
+    if (a.st.viewMode == ViewMode::Stream) {
+        drawStreamView(a);
         return;
     }
 
@@ -1489,8 +1664,7 @@ static void drawList(App& a) {
 
     for (auto& g : a.groups) {
         if (y > layout::StatusY) break;
-        const float gh = 31;
-        const float rowH0 = g.alert ? 30.0f : 36.0f;
+        const float gh = kHeadH;
         // `ui.group_preview_count`：折叠时预览前 N 行。
         // **默认 0**：收起时只有一行组头，一行文件都不显示，也不加「显示更多」
         // —— 展开入口是组头本身（圆圈箭头 / 「展开」文字 / 整行都可点）。
@@ -1500,21 +1674,16 @@ static void drawList(App& a) {
         const int shownRows = g.collapsed ? previewN : (int)g.rows.size();
         // 只有"用户主动要预览"（preview > 0 且确实被截断）才加「显示更多」
         const bool needMore = g.collapsed && previewN > 0 && shownRows < (int)g.rows.size();
-        const float moreH = needMore ? 30.0f : 0.0f;
-        const float bodyH = (float)shownRows * rowH0;
-        const float cardH = gh + bodyH + moreH + (g.collapsed ? 0.0f : 5.0f);
+        const float moreH = needMore ? kMoreCardH : 0.0f;
 
-        // 每组是一张完整卡片：白底 + 极淡描边 + 10 圆角。
-        // 组头和它展开的文件行属于同一张卡，不再是散开的独立行。
-        if (y + cardH > layout::ListY) {
-            r.fill(padX, y, w, cardH, t.Card, 10);
-            r.stroke(padX, y, w, cardH, t.Line2, 10, 1);
-        }
-        // 组头（基准：箭头 + 文件夹图标 + 路径 + 三个增量徽标 + 折叠 + 右侧"最近 hh:mm" + 定位按钮）
+        // ── 组头卡（独立圆角，高度 gh）
+        //
+        // 【2026-12-06】不再是"一整组一张大卡 + 组头浅底接文件行"：
+        // 组头单独一张卡（Card2 浅底 + 描边 + 四角全圆），展开的文件行
+        // 在下面各自成卡、互不相连。
         if (y + gh > layout::ListY) {
-            // 组头底色：上圆角、下方接文件行（内缩 1px 留出卡片描边）
-            r.fill(padX + 1, y + 1, w - 2, gh - 1, t.Card2, 9);
-            if (!g.collapsed) r.fill(padX + 1, y + gh - 9, w - 2, 9, t.Card2, 0);
+            r.fill(padX, y, w, gh, t.Card2, kHeadCardR);
+            r.stroke(padX, y, w, gh, t.Line2, kHeadCardR, 1);
 
             // 折叠按钮：圆形底 + 箭头，24×24 可点热区
             //
@@ -1631,47 +1800,62 @@ static void drawList(App& a) {
             // 【必须最先登记】命中区是逆序匹配、命中一个就返回，后登记的在上层。
             // 这条以前放在组头末尾，把「定位」按钮整个盖住了（点定位 = 折叠）。
             a.hit("grp-dir", padX, y, w - 140, gh, Act::ToggleGroup, g.dirKey);
-
-            r.hline(padX + 1, y + gh, w - 2, t.Line2);
         }
         y += gh;
 
-        if (g.collapsed && previewN == 0) {
-            y += 9;
+        // 没有行可画（收起且预览 0，或本组确实没有行）：只有组头卡 + 组间距。
+        // 这里必须和 groupBlockH 的 `gh + kGrpGapAfter` 严格对齐，否则
+        // 「展开但 0 行」的组每出现一次，内容总高就比实际多算 5px，
+        // 滑块位置会随分组数量越差越多。
+        if (shownRows == 0) {
+            y += kGrpGapAfter;
             continue;
         }
+
+        // 组头卡与第一张行卡之间留一道缝（卡片各自独立，不再连成一块）
+        y += kHeadToRow;
+        // 树形引导线的起点 = 组头卡底边（下面循环结束后从这里垂到最后一个子项）
+        const float guideTop = y;
 
         // 行：告警组行高 30（实测基准 564..594），常规 36
         // 折叠态只画前 previewN 行（ui.group_preview_count）；
         // 用下标循环而不是 range-for，才能在折叠时提前截断。
-        const float rowH = g.alert ? 30.0f : 36.0f;
+        const float rowH = g.alert ? kRowHHot : kRowHNormal;
         for (size_t ri = 0; ri < g.rows.size(); ++ri) {
             if (ri >= (size_t)shownRows) break;
             auto& row = g.rows[ri];
+            // 子项卡片相对组头内缩：左 kRowIndent、右 kRowCardGap
+            const float rX = padX + kRowIndent;
+            const float rW = w - kRowIndent - kRowCardGap;
             if (y + rowH > layout::ListY && y < layout::StatusY) {
-                bool sel = (a.st.selFileId == row.fileId);
+                // 判选用 changeId：同 fileId 的多条变更记录（同文件先新增后修改等）
+                // 只该亮一条，否则用户会看到"一次选中了两个"
+                bool sel = (a.st.selChangeId == row.changeId);
                 // 悬停态：整行是命中区，但以前完全没有鼠标反馈，看起来像
                 // "贴上去的静态图"。现在悬停给一层浅底 + 左侧指示条，
                 // 和选中态（更深的 Active + 绿色条）区分开。
-                const bool rowHov = (a.st.mouseX >= padX && a.st.mouseX < padX + w &&
+                const bool rowHov = (a.st.mouseX >= rX && a.st.mouseX < rX + rW &&
                                      a.st.mouseY >= y && a.st.mouseY < y + rowH);
-                // 行底：纯白（卡片内容区）；最后一行的下边留白给卡片圆角
-                r.fill(padX + 1, y, w - 2, rowH, t.Card, 0);
-                if (&row != &g.rows.back())
-                    r.hline(padX + 1, y + rowH, w - 2, hex(0xF1F3F5));
+                // ── 每一行都是一张独立的圆角小卡（2026-12-06 用户要求）
+                //
+                // 底色始终是 Card（白），描边 Line2；选中/悬停只换底色，
+                // 卡片轮廓不变 —— 这样"每行一块"的结构在任何状态下都成立。
+                r.fill(rX, y, rW, rowH, sel ? t.Active : (rowHov ? t.Hover : t.Card),
+                       kRowCardR);
+                r.stroke(rX, y, rW, rowH, sel ? t.LimeLine : t.Line2, kRowCardR, 1);
                 if (sel) {
-                    r.fill(padX + 1, y, w - 2, rowH, t.Active, 0);
-                    r.fill(padX + 1, y + 4, 3, rowH - 8, t.Lime, 2);
+                    // 选中指示条画在卡片内侧左边，圆角跟着卡片走
+                    r.fill(rX + 1, y + 4, 3, rowH - 8, t.Lime, 2);
                 } else if (rowHov) {
-                    r.fill(padX + 1, y, w - 2, rowH, t.Hover, 0);
-                    r.fill(padX + 1, y + 6, 2.5f, rowH - 12, t.LimeLine, 1.5f);
+                    r.fill(rX + 1, y + 6, 2.5f, rowH - 12, t.LimeLine, 1.5f);
                 } else if (g.alert) {
-                    r.fill(padX + 1, y, 3, rowH, t.Coral, 0);
+                    // 告警行：左侧一条珊瑚色竖条（贴卡片内侧，避免切掉圆角）
+                    r.fill(rX + 1, y + 4, 3, rowH - 8, t.Coral, 1.5f);
                 }
 
-                // 行首：文件类型小图标（基准：文档轮廓图标 x≈padX+14）
+                // 行首：文件类型小图标（基准：文档轮廓图标 x≈rX+14）
                 {
-                    const float dx0 = padX + 15.0f, dy0 = y + 11.0f;
+                    const float dx0 = rX + 15.0f, dy0 = y + 11.0f;
                     std::vector<SkPoint> doc = {
                         SkPoint::Make(dx0 + 0.8f, dy0 + 0.8f), SkPoint::Make(dx0 + 6.4f, dy0 + 0.8f),
                         SkPoint::Make(dx0 + 10.2f, dy0 + 4.6f),
@@ -1685,17 +1869,17 @@ static void drawList(App& a) {
                     r.polyline(fold, t.Line3, 1.1f);
                 }
 
-                // 文件名（基准从 x≈padX+38 起）；宽度随卡片宽度自适应，给胶囊留位置
+                // 文件名（基准从 x≈rX+38 起）；宽度随卡片宽度自适应，给胶囊留位置
                 const std::string nameTxt = row.name;
-                const float nameMax = std::max(80.0f, (padX + w - 310) - (padX + 35) - 90);
-                r.textEllipsis(nameTxt.c_str(), padX + 35, y + 23, nameMax, 11.5f,
+                const float nameMax = std::max(80.0f, (rX + rW - 310) - (rX + 35) - 90);
+                r.textEllipsis(nameTxt.c_str(), rX + 35, y + 23, nameMax, 11.5f,
                                sel ? t.Ink : t.Ink2, sel ? FW::Medium : FW::Regular);
 
                 // 行内角标（新/可执行、扩展名不符…）：紧跟文件名之后
                 if (!row.tag.empty()) {
                     float nw2 = r.textWidth(nameTxt.c_str(), 12.5f,
                                             sel ? FW::Medium : FW::Regular);
-                    float tx2 = padX + 38 + nw2 + 8;
+                    float tx2 = rX + 38 + nw2 + 8;
                     float tgw = r.textWidth(row.tag.c_str(), 9.5f, FW::Regular) + 10;
                     r.fill(tx2, y + 11, tgw, 15, t.LimeBg, 3);
                     r.text(row.tag.c_str(), tx2 + tgw * 0.5f, y + 22, 9.5f, t.LimeInk,
@@ -1704,7 +1888,7 @@ static void drawList(App& a) {
 
                 // 行尾各列：全部相对卡片右缘计算。
                 // 原来写死 753/980/1036/1042，一旦拖动侧栏/检查器就会整体错位。
-                const float cardR = padX + w;
+                const float cardR = rX + rW;
                 {
                     // 判定小标：宽度按文字算（以前固定 21px，baseline 这种长值会溢出）
                     const VerdictBadge vb = verdictBadge(t, row.verdict);
@@ -1752,7 +1936,8 @@ static void drawList(App& a) {
                 //
                 // 注意顺序：整行命中区（row-file）先登记，按钮后登记。
                 // 反过来的话整行会把「收起此项」盖住（逆序命中，一个就返回）。
-                a.hit("row-file", padX, y, w, rowH, Act::SelectRow, row.fileId);
+                a.hit("row-file", rX, y, rW, rowH, Act::SelectRow, row.fileId,
+                       std::to_string(row.changeId));
                 if (row.whiteHit) {
                     const float bw2 = 66;
                     const float bx2 = cardR + 8 - bw2;
@@ -1770,6 +1955,8 @@ static void drawList(App& a) {
                 }
             }
             y += rowH;
+            // 下一行是另一张卡：只有还有行要画时才补这道缝
+            if (ri + 1 < (size_t)shownRows) y += kRowCardGap;
         }
 
         // ── 「显示更多 N 项」：折叠态下把剩下的行一次展开
@@ -1778,17 +1965,24 @@ static void drawList(App& a) {
         // 入口**：用户想看完一组的 300 个文件，只能把整组展开再把所有组一起
         // 展开，列表瞬间变成几千行。现在每组底部给一个明确的、只针对本组的
         // 展开按钮，点它 = 把这一组的 collapsed 置 false。
+        //
+        // 【2026-12-06】它现在也是一张**独立的圆角卡**，和上面的行卡之间留缝，
+        // 不再挂在最后一行下面。
+            // 「显示更多」也是组内的一块：同样缩进，别和组头等宽
+            const float rMX = padX + kRowIndent;
+            const float rMW = w - kRowIndent - kRowCardGap;
         if (needMore) {
             const int hidden = (int)g.rows.size() - shownRows;
+            if (shownRows > 0) y += kRowCardGap;
             if (y + moreH > layout::ListY && y < layout::StatusY) {
-                const bool hov = (a.st.mouseX >= padX && a.st.mouseX < padX + w &&
+                const bool hov = (a.st.mouseX >= rMX && a.st.mouseX < rMX + rMW &&
                                   a.st.mouseY >= y && a.st.mouseY < y + moreH);
-                r.fill(padX + 1, y, w - 2, moreH, hov ? t.Hover : t.Card, 0);
-                r.hline(padX + 1, y, w - 2, hex(0xF1F3F5));
+                r.fill(rMX, y, rMW, moreH, hov ? t.Hover : t.Card, kRowCardR);
+                r.stroke(rMX, y, rMW, moreH, t.Line2, kRowCardR, 1);
                 // 文案：显示更多 294 项（总行数 - 已显示）
                 char buf[64];
                 snprintf(buf, sizeof buf, i18n::translate("显示更多 %d 项").c_str(), hidden);
-                const float tx2 = padX + (w - r.textWidth(buf, 11, FW::Regular)) * 0.5f;
+                const float tx2 = rMX + (rMW - r.textWidth(buf, 11, FW::Regular)) * 0.5f;
                 r.text(buf, tx2, y + 19, 11, hov ? t.LimeInk : t.Ink3, FW::Regular);
                 // 向下小箭头，暗示"还能往下展开"
                 {
@@ -1798,13 +1992,21 @@ static void drawList(App& a) {
                         SkPoint::Make(ax + 3.2f, y + 12.5f)};
                     r.polyline(chv, hov ? t.LimeInk : t.Muted, 1.3f);
                 }
-                a.hit("grp-more", padX, y, w, moreH, Act::ToggleGroup, g.dirKey);
+                a.hit("grp-more", rMX, y, rMW, moreH, Act::ToggleGroup, g.dirKey);
             }
             y += moreH;
         }
 
-        y += 5;   // 卡片底部留白，让下圆角露出来
-        y += 9;   // 组间距
+        // ── 树形引导线 ──────────────────────────────────────
+        // 从组头底边垂到最后一张子项卡的底边，画在子项左侧的缩进留白里。
+        // 作用：不看缩进也能一眼看出「这些行属于上面那个目录」。
+        if (shownRows > 0) {
+            const float gx = padX + kRowIndent * 0.45f;
+            // 用 Line3（比 Line2 深一档）而不是最淡的 Line2 —— 1px 淡线在浅底上几乎看不见
+            r.fill(gx, guideTop, 1.5f, y - guideTop, t.Line3, 0);
+        }
+
+        y += kGrpGapAfter;   // 组间距（每块卡片自己带圆角，不再需要"底部留白"）
     }
 
     // 空态

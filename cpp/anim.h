@@ -43,15 +43,20 @@ enum class Curve : uint8_t {
 };
 
 // ── 定稿参数（改这里就改全局手感） ────────────────────────────────
-constexpr int kHoverMs = 120;      // ① hover 变色
-constexpr int kRippleMs = 350;     // ② ripple 扩散
-constexpr float kRippleR = 62.0f;  //    ripple 半径
-constexpr int kRowMs = 250;        // ③ 行展开 / 折叠
-constexpr float kRowGrowH = 52.0f; //    展开高度
-constexpr int kRollMs = 430;       // ④ 数字滚动
-constexpr int kToastMs = 220;      // ⑤ Toast 进出
-constexpr float kToastLift = 14.0f; //    Toast 位移
-constexpr int kNavMs = 200;        // ⑥ 侧栏指示条滑动
+//
+// 2026-12-06 用户要求"动画调得更明显"，统一次放大：
+//   时长 +40%~60%（保证肉眼能看清过程）
+//   位移/半径 +50%~100%（幅度要看得出来）
+// 曲线不变，仍是 ease-out cubic —— 只是把"量"加上去，不改变观感性格。
+constexpr int kHoverMs = 180;       // ① hover 变色（120 → 180）
+constexpr int kRippleMs = 520;      // ② ripple 扩散（350 → 520）
+constexpr float kRippleR = 96.0f;   //    ripple 半径（62 → 96）
+constexpr int kRowMs = 380;         // ③ 行展开 / 折叠（250 → 380）
+constexpr float kRowGrowH = 78.0f;  //    展开高度（52 → 78）
+constexpr int kRollMs = 620;        // ④ 数字滚动（430 → 620）
+constexpr int kToastMs = 320;       // ⑤ Toast 进出（220 → 320）
+constexpr float kToastLift = 26.0f; //    Toast 位移（14 → 26）
+constexpr int kNavMs = 300;         // ⑥ 侧栏指示条滑动（200 → 300）
 
 /// 每帧开头调用一次：推进所有动画（传 GetTickCount64 之类的毫秒时钟）
 void tick(int64_t nowMs);

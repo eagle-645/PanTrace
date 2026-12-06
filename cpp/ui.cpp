@@ -437,7 +437,14 @@ void Renderer::setDark(bool dark) {
 void Renderer::setSkin(Skin s) {
     skin_ = s;
     dark_ = skinIsDark(s);
-    theme_ = makeSkin(s);
+    theme_ = makeSkin(s, highContrast_);
+}
+
+void Renderer::setHighContrast(bool on) {
+    if (highContrast_ == on) return;
+    highContrast_ = on;
+    theme_ = makeSkin(skin_, highContrast_);
+    purgeCaches();
 }
 
 float Renderer::hairX(float x) const {

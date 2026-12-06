@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-# 项目版本与 rust/Cargo.toml 保持一致（当前 0.1.4）。
-project(PanTrace VERSION 0.1.4 LANGUAGES CXX)
+# 项目版本与 rust/Cargo.toml 保持一致（当前 0.1.16）。
+project(PanTrace VERSION 0.1.16 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -131,6 +131,8 @@ target_link_libraries(PanTrace PRIVATE
   "${RUST_LIB}"
   dwrite d2d1 d3d11 dxgi dwmapi uxtheme
   user32 gdi32 shell32 ole32 oleaut32 uuid
+  # imm32：搜索框聚焦时把中文输入法的候选窗定位到光标处（WM_IME_STARTCOMPOSITION）
+  imm32
   ws2_32 userenv bcrypt ntdll advapi32
   shlwapi comdlg32 wintrust crypt32
   # psapi：reclaim::empty_working_set() 用到 EmptyWorkingSet（扫描结束/手动回收时清工作集）

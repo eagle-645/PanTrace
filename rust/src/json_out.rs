@@ -258,7 +258,8 @@ pub fn changes_page_json(
                     None => "null".into(),
                 };
                 format!(
-                    "{{\"file_id\":{},\"name\":{},\"kind\":{},\"size\":{},\"size_delta\":{},\"mtime\":{},\"verdict\":{},\"white\":{}}}",
+                    "{{\"id\":{},\"file_id\":{},\"name\":{},\"kind\":{},\"size\":{},\"size_delta\":{},\"mtime\":{},\"verdict\":{},\"white\":{}}}",
+                    c.id,
                     c.file_id,
                     q(&name),
                     q(c.kind.tag()),

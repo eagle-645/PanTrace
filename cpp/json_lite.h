@@ -259,4 +259,15 @@ inline std::wstring utf8ToW(const std::string& s) {
     return std::wstring(u.begin(), u.end());
 }
 
+/// UTF-16 → UTF-8。拖放 / 文件对话框拿到的都是宽字符，进数据层前要转。
+inline std::string wToUtf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    const int need = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(),
+                                         nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return std::string();
+    std::string out((size_t)need, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &out[0], need, nullptr, nullptr);
+    return out;
+}
+
 } // namespace pt

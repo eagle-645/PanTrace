@@ -33,6 +33,8 @@ struct Theme {
     Color WarnTint, WarnText;
     Color Hover, Divider45;
     int glowRadius;
+    // 系统高对比度是否生效（由 applyHighContrast 置位）。
+    bool highContrast = false;
 };
 
 inline Color rgb(uint8_t r, uint8_t g, uint8_t b) {
@@ -264,13 +266,41 @@ inline Theme makeSand() {
     return t;
 }
 
-inline Theme makeSkin(Skin s) {
+// 高对比度增强：把分隔线/次要文字往主文字方向推。
+// 不去替换整套配色 —— 那会和系统里其它应用观感断裂，也会让既有设计稿失真。
+// 目标只是"看得清"，不是"变成另一个程序"。
+inline Theme applyHighContrast(Theme t) {
+    t.highContrast = true;
+    auto push = [](Color c, Color toward, float k) {
+        auto mix = [&](int sh) {
+            const int a = (int)((c >> sh) & 0xFF);
+            const int b = (int)((toward >> sh) & 0xFF);
+            int v = a + (int)((b - a) * k);
+            if (v < 0) v = 0;
+            if (v > 255) v = 255;
+            return (Color)(unsigned)v;
+        };
+        return (Color)((mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0));
+    };
+    const Color anchor = t.Ink;
+    t.Line = push(t.Line, anchor, 0.45f);
+    t.Line2 = push(t.Line2, anchor, 0.45f);
+    t.Line3 = push(t.Line3, anchor, 0.35f);
+    t.Faint = push(t.Faint, anchor, 0.40f);
+    t.Muted = push(t.Muted, anchor, 0.40f);
+    return t;
+}
+
+inline Theme makeSkin(Skin s, bool highContrast = false) {
+    Theme t;
     switch (s) {
-        case Skin::Dark: return makeDark();
-        case Skin::Navy: return makeNavy();
-        case Skin::Sand: return makeSand();
-        default: return makeLight();
+        case Skin::Dark: t = makeDark(); break;
+        case Skin::Navy: t = makeNavy(); break;
+        case Skin::Sand: t = makeSand(); break;
+        default: t = makeLight(); break;
     }
+    if (highContrast) t = applyHighContrast(t);
+    return t;
 }
 
 namespace radius {

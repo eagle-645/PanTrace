@@ -184,6 +184,152 @@ static std::string fetchFixed(int32_t (*fn)(char*, int32_t), int32_t cap = 64 * 
 // ════════════════════════════════════════════════
 
 static const wchar_t* kClass = L"PanTraceMainWnd";
+// 用户明确的退出意图。托盘菜单「退出」/ Ctrl+Q 会置位，WM_CLOSE 据此放行；
+// 其它来源（注入的 IME / Restart Manager / taskkill）不置位，一律忽略。
+static bool g_closingFromUser = false;
+
+// ════════════════════════════════════════════════
+// 系统托盘
+// ════════════════════════════════════════════════
+//
+// 【为什么要有】监控工具跑起来后用户的动作是"最小化然后忘掉它"。
+// 没有托盘就只能占着任务栏，或者关掉 —— 而关掉等于停止监控。
+//
+// 【图标为什么运行时画】仓库里没有 .ico。塞二进制进版本库要维护多尺寸，
+// 不如按品牌色现画 16/32 两张，高 DPI 下由系统挑合适的那张。
+
+static const UINT kTrayMsg = WM_APP + 10;
+static const UINT kTrayId = 1;
+
+HICON App::makeTrayIcon(int size) {
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = size;
+    bi.bV5Height = -size;          // 负数 = 自上而下
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    void* bits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP color = CreateDIBSection(hdc, (BITMAPINFO*)&bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, hdc);
+    if (!color || !bits) return nullptr;
+
+    const float c0 = (size - 1) * 0.5f;
+    const float rOuter = size * 0.46f;
+    const float rInner = size * 0.34f;
+    auto* px = (uint32_t*)bits;
+    for (int y = 0; y < size; y++) {
+        for (int x = 0; x < size; x++) {
+            const float dx = x - c0, dy = y - c0;
+            const float d = sqrtf(dx * dx + dy * dy);
+            float aOuter = (rOuter - d) / 1.5f;   // 1.5px 软边，圆不锯齿
+            if (aOuter > 1) aOuter = 1;
+            if (aOuter < 0) aOuter = 0;
+            float aInner = (rInner - d) / 1.5f;
+            if (aInner > 1) aInner = 1;
+            if (aInner < 0) aInner = 0;
+            const uint32_t edge = 0xFF1F3A2A;     // 深绿描边：浅色任务栏上也看得见
+            const uint32_t core = 0xFF7CC576;     // 主题 Lime
+            const float r = ((edge >> 16) & 0xFF) * (1 - aInner) + ((core >> 16) & 0xFF) * aInner;
+            const float g = ((edge >> 8) & 0xFF) * (1 - aInner) + ((core >> 8) & 0xFF) * aInner;
+            const float b = (edge & 0xFF) * (1 - aInner) + (core & 0xFF) * aInner;
+            const uint32_t alpha = (uint32_t)(aOuter * 255.0f + 0.5f);
+            px[y * size + x] = (alpha << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        }
+    }
+
+    HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmColor = color;
+    ii.hbmMask = mask;
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(color);
+    DeleteObject(mask);
+    return icon;
+}
+
+void App::addTrayIcon() {
+    if (trayAdded_ || !hwnd_) return;
+    nid_ = {};
+    nid_.cbSize = sizeof nid_;
+    nid_.hWnd = hwnd_;
+    nid_.uID = kTrayId;
+    nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid_.uCallbackMessage = kTrayMsg;
+    nid_.hIcon = makeTrayIcon(GetSystemMetrics(SM_CXSMICON));
+    wcscpy_s(nid_.szTip, L"盘迹 PanTrace —— 正在后台监控");
+    if (Shell_NotifyIconW(NIM_ADD, &nid_)) {
+        trayAdded_ = true;
+        diag::stage("tray:added");
+    } else {
+        diag::stage("tray:add-failed");
+    }
+}
+
+void App::removeTrayIcon() {
+    if (!trayAdded_) return;
+    Shell_NotifyIconW(NIM_DELETE, &nid_);
+    if (nid_.hIcon) DestroyIcon(nid_.hIcon);
+    nid_.hIcon = nullptr;
+    trayAdded_ = false;
+    diag::stage("tray:removed");
+}
+
+void App::restoreFromTray() {
+    if (!hwnd_) return;
+    ShowWindow(hwnd_, SW_SHOW);
+    ShowWindow(hwnd_, SW_RESTORE);
+    SetForegroundWindow(hwnd_);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    diag::stage("tray:restore");
+}
+
+void App::showTrayMenu() {
+    HMENU m = CreatePopupMenu();
+    if (!m) return;
+    const bool running = (st.scanState == ScanState::Running);
+    const bool paused = (st.scanState == ScanState::Paused);
+
+    AppendMenuW(m, MF_STRING, 1, L"显示主窗口");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    if (running) {
+        AppendMenuW(m, MF_STRING, 2, L"取消扫描");
+    } else if (paused) {
+        AppendMenuW(m, MF_STRING, 4, L"继续扫描");
+    } else {
+        AppendMenuW(m, MF_STRING, 4, L"立即扫描");
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 5, L"退出 盘迹");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    // 必须先 SetForegroundWindow，否则点菜单外面不会消失（经典 Win32 坑）
+    SetForegroundWindow(hwnd_);
+    const UINT cmd = (UINT)TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                                          pt.x, pt.y, 0, hwnd_, nullptr);
+    DestroyMenu(m);
+    PostMessageW(hwnd_, WM_NULL, 0, 0);
+
+    switch (cmd) {
+        case 1: restoreFromTray(); break;
+        case 2: cancelScan(); break;
+        case 4: startScan(); break;
+        case 5:
+            g_closingFromUser = true;
+            removeTrayIcon();
+            DestroyWindow(hwnd_);
+            break;
+        default: break;
+    }
+}
 
 bool App::create(HINSTANCE inst, const std::wstring& root) {
     diag::stage("create:begin");
@@ -298,7 +444,13 @@ bool App::create(HINSTANCE inst, const std::wstring& root) {
     // 标题栏会停在系统默认色。
     applySkin(st.skin);
 
-    SetTimer(hwnd_, 1, 150, nullptr); // 扫描进度轮询
+    // 启动即建托盘：即使窗口在前台，用户也知道"它在后台跑着"。
+    // 创建失败（Explorer 未就绪等）不影响主流程，只是暂时没有托盘。
+    addTrayIcon();
+    // 允许把文件/目录拖进窗口 → 在列表里定位到它。
+    DragAcceptFiles(hwnd_, TRUE);
+
+    SetTimer(hwnd_, 1, 150, nullptr);   // 扫描进度轮询
     ShowWindow(hwnd_, SW_SHOW);
     UpdateWindow(hwnd_);
     return true;
@@ -323,8 +475,6 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     //
     // 用文件级静态量而不是 App 成员：单实例程序（有全局互斥量），
     // 不需要按窗口区分；也避免了改 app.h 后必须全量重编。
-    static bool g_closingFromUser = false;
-
     App* self = nullptr;
     if (m == WM_NCCREATE) {
         auto* cs = (CREATESTRUCTW*)l;
@@ -435,16 +585,88 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_KEYDOWN: {
-            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            // Ctrl+Q = 退出（唯一不经过托盘的键盘退出路径）
+            if (ctrl && w == 'Q') {
+                g_closingFromUser = true;
+                self->removeTrayIcon();
+                DestroyWindow(h);
+                return 0;
+            }
             self->onKey((int)w, ctrl);
+            // 【必须透传】自绘窗口如果直接 return 0，中文输入法（IME）收不到
+            // 方向键/退格等按键，无法维护组合状态 —— 表现就是"退格删不掉字"
+            // 和"候选框不跟随光标"。DefWindowProc 会把这些转给活动 IME。
+            // 我们的 onKey 已经处理过编辑逻辑，这里透传不会造成重复删除
+            // （IME 只在组合态才会消费按键）。
+            return DefWindowProcW(h, m, w, l);
+        }
+        // ── 托盘图标回调 ───────────────────────────────────────
+        // 左键单击 / 双击 = 还原窗口；右键 = 弹出菜单。
+        case kTrayMsg: {
+            switch (LOWORD(l)) {
+                case WM_LBUTTONUP:
+                case WM_LBUTTONDBLCLK:
+                    self->restoreFromTray();
+                    break;
+                case WM_RBUTTONUP:
+                case WM_CONTEXTMENU:
+                    self->showTrayMenu();
+                    break;
+                default: break;
+            }
             return 0;
         }
         // 搜索框真正可输入：字符走 WM_CHAR（含中文输入法上屏），
         // 退格 / Esc / Enter 在 onKey 里处理。
-        case WM_CHAR: {
-            self->handleTextChar((wchar_t)w);
+        // ── 拖放文件进来：在列表里定位到该文件 ─────────────────
+        // 多选没有明确语义（一屏没法同时定位多个），取第一个。
+        case WM_DROPFILES: {
+            HDROP drop = (HDROP)w;
+            if (DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0) > 0) {
+                wchar_t buf[1024]{};
+                if (DragQueryFileW(drop, 0, buf, (UINT)(sizeof buf / sizeof buf[0])) > 0) {
+                    self->focusPath(pt::wToUtf8(buf));
+                }
+            }
+            DragFinish(drop);
             return 0;
         }
+        case WM_CHAR: {
+            self->handleTextChar((wchar_t)w);
+            // 同样透传：非组合态下 DefWindowProc 对 WM_CHAR 基本无副作用，
+            // 但组合态时它负责把字符交给 IME 缓冲。
+            return DefWindowProcW(h, m, w, l);
+        }
+        // ── IME 定位 ────────────────────────────────────────────
+        //
+        // 【顺序是关键】必须先让 DefWindowProc 处理完，**再**设置位置。
+        // DefWindowProc 对 WM_IME_STARTCOMPOSITION 的默认处理会重置组合
+        // 窗口位置（它按"窗口有没有系统 caret"来推），先设置会被它冲掉。
+        // 上一版就是"先 set 后 passthrough"，所以代码看着对、候选框还是飘。
+        case WM_IME_STARTCOMPOSITION: {
+            const LRESULT r0 = DefWindowProcW(h, m, w, l);
+            self->updateImePos(h);
+            return r0;
+        }
+        // 组合过程中光标随拼音变长而移动，每次都要跟一次
+        case WM_IME_COMPOSITION: {
+            const LRESULT r0 = DefWindowProcW(h, m, w, l);
+            if (l & GCS_COMPSTR) self->updateImePos(h);
+            return r0;
+        }
+        // 候选列表打开 / 翻页时再补一次，防止输入法自己挪位置
+        case WM_IME_NOTIFY: {
+            const LRESULT r0 = DefWindowProcW(h, m, w, l);
+            if (w == IMN_OPENCANDIDATE || w == IMN_CHANGECANDIDATE) self->updateImePos(h);
+            return r0;
+        }
+        // 窗口失焦：把系统 caret 收起来。
+        // CreateCaret/ShowCaret 是进程级状态，窗口切到后台后它不会自己消失，
+        // 会残留在屏幕上（用户看到"不是输入框的地方有条竖线"）。
+        case WM_KILLFOCUS:
+            if (self->caretCreated_) HideCaret(h);
+            return 0;
         case WM_TIMER:
             if (w == 1) self->tick();
             else if (w == 2) self->tickAnim();   // 页面切换动画帧（仅动画期间存在）
@@ -452,8 +674,14 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         // 系统切深浅色时会广播 WM_SETTINGCHANGE，lParam 指向 "ImmersiveColorSet"。
         // 只有当前选的是"跟随系统"才需要重绘，否则用户的自选皮肤不该被系统改掉。
         case WM_SETTINGCHANGE: {
-            if (l && wcscmp((const wchar_t*)l, L"ImmersiveColorSet") == 0) {
+            // lParam 可能是不同区段名，也可能是空（= 所有设置都变了）。
+            const wchar_t* sect = (const wchar_t*)l;
+            const bool any = (sect == nullptr || sect[0] == L'\0');
+            if (any || wcscmp(sect, L"ImmersiveColorSet") == 0) {
                 self->onOsThemeChanged();
+            }
+            if (any || wcscmp(sect, L"Accessibility") == 0) {
+                self->refreshOsAccessibility();
             }
             return 0;
         }
@@ -499,6 +727,8 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             // 诊断：退出路径留痕。曾经遇到"程序自己退出（exit=0）"，
             // 只有记下 WM_CLOSE / 会话结束 / WM_DESTROY 谁先到才能定位。
             diag::stage("win:destroy");
+            // 托盘图标必须显式删，否则进程退出后会在托盘里留一个死图标
+            self->removeTrayIcon();
             PostQuitMessage(0);
             return 0;
         case WM_QUERYENDSESSION:
@@ -509,7 +739,7 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_ENDSESSION:
             diag::stage(w ? "win:endsession-true" : "win:endsession-false");
             return 0;
-        case WM_SYSCOMMAND:
+        case WM_SYSCOMMAND: {
             // 只有经过**系统菜单**的关闭才算"用户真的要关"：
             // 标题栏 ✕、Alt+F4、任务栏右键「关闭窗口」都会先发
             // WM_SYSCOMMAND(SC_CLOSE)，再转成 WM_CLOSE。
@@ -523,11 +753,25 @@ LRESULT CALLBACK App::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             //
             // 现在：WM_SYSCOMMAND(SC_CLOSE) → 标记后再放行到 WM_CLOSE；
             // 直接来的 WM_CLOSE 一律忽略并留痕。
-            if ((w & 0xFFF0) == SC_CLOSE) {
-                g_closingFromUser = true;
-                diag::stage("win:sysclose");
+            // 【0.1.5 行为变更】标题栏 ✕ / Alt+F4 = **收到托盘**，不退出。
+            //
+            // 监控工具的价值在"长期在后台看着"：以前点 ✕ 直接退出，后台
+            // 监控跟着停，等于一关就失去监控能力。现在收到托盘继续跑。
+            // 真退出走托盘菜单「退出」或 Ctrl+Q —— 那条路径会置位
+            // g_closingFromUser，WM_CLOSE 才放行。
+            const UINT sc = (UINT)(w & 0xFFF0);
+            if (sc == SC_CLOSE || sc == SC_MINIMIZE) {
+                diag::stage(sc == SC_CLOSE ? "win:sysclose-to-tray" : "win:minimize-to-tray");
+                self->addTrayIcon();
+                ShowWindow(h, SW_HIDE);
+                if (sc == SC_CLOSE && !self->trayHintShown_) {
+                    self->trayHintShown_ = true;
+                    self->setToast("已收到系统托盘，监控继续运行。要退出请右键托盘图标。");
+                }
+                return 0;
             }
             return DefWindowProcW(h, m, w, l);
+        }
         case WM_CLOSE: {
             // 不是用户意图（没经过系统菜单）→ 忽略这次关闭请求。
             //
@@ -854,7 +1098,7 @@ void App::loadDemo() {
     // 第一组按当前「默认展开分组」设置决定初始状态：默认收起（预览 6 行 +
     // 「显示更多」），这样 demo 与真实数据路径的表现一致。
     size_t g1 = mkGroup("C:\\Users\\demo\\Documents\\示例科技", 342, 0, false,
-                        !st.uiGroupExpanded);
+                        true);
     addRow(g1, 101, "2026Q4_物料备货清单.xlsx", "added", "", "24.6 KB", "09:32", "灰");
     addRow(g1, 102, "门店SI定稿.ai", "added", "", "18.2 MB", "09:28", "灰");
     addRow(g1, 103, "供应商_华东区.xlsx", "modified", "", "512 KB", "09:21", "黑");
@@ -871,18 +1115,18 @@ void App::loadDemo() {
     groups[g1].modCount = 38;
     groups[g1].delCount = 3;
 
-    size_t g2 = mkGroup("C:\\Program Files\\Blender", 38, 0, false, false);
+    size_t g2 = mkGroup("C:\\Program Files\\Blender", 38, 0, false, true);
     addRow(g2, 201, "blender_agent.exe", "added", "新/可执行", "126 MB", "09:10", "灰");
     addRow(g2, 202, "resources.pak", "modified", "", "7.4 MB", "09:10", "灰");
 
     groups[g2].addCount = 38;
     groups[g2].modCount = 12;
 
-    size_t g3 = mkGroup("C:\\Windows\\System32\\drivers", 1, 0, true, false);
+    size_t g3 = mkGroup("C:\\Windows\\System32\\drivers", 1, 0, true, true);
     addRow(g3, 301, "rtkaudmav.sys", "added", "新", "1.2 MB", "08:44", "黑");
 
     size_t g4 = mkGroup("C:\\Users\\demo\\AppData\\Local\\Temp", 1344, 0, false, true);
-    size_t g5 = mkGroup("C:\\Users\\demo\\Downloads", 57, 0, false, false);
+    size_t g5 = mkGroup("C:\\Users\\demo\\Downloads", 57, 0, false, true);
     addRow(g5, 501, "receipt_2026.pdf", "added", "扩展名不符", "842 KB", "08:36", "灰");
     addRow(g5, 502, "示例科技_季度复盘.pptx", "modified", "", "4.8 MB", "08:31", "灰");
     addRow(g5, 503, "setup_x64.tmp", "added", "", "—", "08:29", "白");
@@ -922,6 +1166,10 @@ void App::loadDemo() {
 }
 
 void App::draw() {
+    // 每帧先假定"没有输入焦点"，由 drawSearchBox / drawAddDialog 按实际
+    // 绘制位置置位。这样光标消失时 IME 也不会沿用上一帧的旧坐标。
+    st.caretValid = false;
+
     // 每帧开头推一次动效时钟。
     //
     // 为什么 tick() 里推过这里还要推：首帧（以及 --shot 之类不跑消息循环的路径）
@@ -966,6 +1214,7 @@ void App::draw() {
     }
 
     hits.clear();
+    resetTabOrder();   // Tab 顺序每帧重建，跟上当前页面的控件
 
     if (st.screen == Screen::Scan) {
         // 扫描页是全屏接管（自带侧栏/顶栏），动画时整体滑入
@@ -1075,6 +1324,38 @@ void App::draw() {
         }
     }
     if (trace) diag::stage("draw:end");
+
+    // ── 系统 caret 与自绘光标同步 ──────────────────────────────
+    //
+    // 上一版给 IME 建了系统 caret 之后就忘了收回：CreateCaret + ShowCaret
+    // 是**进程级**状态，不会因为"这次没画光标"就自动消失 ——
+    // 于是切到没有输入框的页面（待复核、统计报表…）时，那条竖线还杵在
+    // 上一次的位置上。现在每帧按 caretValid 决定显示/隐藏，跟着走。
+    if (caretCreated_ && hwnd_) {
+        if (st.caretValid) {
+            ShowCaret(hwnd_);
+        } else {
+            HideCaret(hwnd_);
+        }
+    }
+
+    // ── 键盘焦点环 ──────────────────────────────────────────────
+    // 只在用过 Tab 之后才画（tabNavActive）：鼠标用户不该看到一个
+    // 自己没要求的框，这是 Windows 的惯例。画在最后 = 盖在所有控件之上。
+    if (st.tabNavActive && st.tabIndex >= 0 && st.tabIndex < (int)st.tabOrder.size()) {
+        const int hi = st.tabOrder[(size_t)st.tabIndex];
+        if (hi >= 0 && hi < (int)hits.size()) {
+            const HitItem& f = hits[(size_t)hi];
+            if (f.alive) {
+                const Theme& t = r.t();
+                // 双色描边：外圈主题绿、内圈半透明白，任何底色上都看得见
+                r.stroke(f.x - 2, f.y - 2, f.w + 4, f.h + 4, t.Lime, 6, 2.0f);
+                r.stroke(f.x - 1, f.y - 1, f.w + 2, f.h + 2, SkColorSetA(0xFFFFFFFFu, 140), 5,
+                         1.0f);
+            }
+        }
+    }
+
     drawCount++;
     frameNo++;
 }
@@ -1138,7 +1419,89 @@ void App::hit(const char* id, float x, float y, float w, float h, Act a, int64_t
     it.arg = arg;
     it.sarg = sarg;
     hits.push_back(std::move(it));
+
+    // 同时登记到 Tab 顺序：只收"真的能操作"的命中区。
+    //   · Act::None 是纯占位（点了没反应），Tab 不该停在上面
+    //   · 太小的（<12px）多半是装饰性命中区
+    // 顺序 = 绘制顺序 = 视觉从上到下。
+    const HitItem& last = hits.back();
+    if (last.act != Act::None && last.w >= 12.0f && last.h >= 12.0f) {
+        st.tabOrder.push_back((int)hits.size() - 1);
+    }
 }
+
+void App::resetTabOrder() { st.tabOrder.clear(); }
+void App::updateImePos(HWND h) {
+    // IME 的组合窗口和候选框都要**屏幕坐标**。
+    //
+    // 【为什么可能要临时画一帧】caret 矩形是绘制时算出来的（依赖字体度量、
+    // 滚动偏移、搜索框实际宽度…），而 IME 消息和 WM_PAINT 是异步的 ——
+    // 用户刚点进输入框就打拼音时，两次 draw 之间可能根本没有有效坐标。
+    // 这时主动画一帧把坐标刷出来，比"读不到就放弃、让候选框飘着"可靠。
+    // （这一帧只算不呈现，没有 BitBlt，代价可以忽略。）
+    if (!st.caretValid) {
+        if (st.searchBox.empty() && !st.addDlgOpen) return;   // 确实没有输入焦点
+        draw();
+    }
+    if (!st.caretValid) return;
+    HIMC imc = ImmGetContext(h);
+    if (!imc) return;
+
+    // 逻辑坐标 → 客户区像素（系统 caret 用客户区坐标）
+    const int ccx = (int)(st.caretX * r.dpiScale());
+    const int ccy = (int)((st.caretY + st.caretH) * r.dpiScale());
+
+    // ── ① 系统 caret：**这是关键** ──────────────────────────────
+    // 本程序全程自绘，从来没有 CreateCaret/SetCaretPos。结果：基于 TSF
+    // 的输入法（微软拼音、Chatterfly 等）找不到系统 caret，就按自己的默认
+    // 逻辑放候选框 —— 无论 ImmSet* 怎么设置都会飘。
+    // 建一个 1px 宽、与光标同高的 caret 摆到位置，输入法才有锚点可依。
+    if (!caretCreated_) {
+        CreateCaret(h, nullptr, 1, (int)(st.caretH * r.dpiScale()));
+        caretCreated_ = true;
+    }
+    SetCaretPos(ccx, ccy);
+
+    POINT pt{};
+    pt.x = ccx;
+    pt.y = ccy;
+    ClientToScreen(h, &pt);
+
+    // 组合串（还没上屏的拼音）贴着光标
+    COMPOSITIONFORM cf{};
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos = pt;
+    ImmSetCompositionWindow(imc, &cf);
+
+    // 候选框（选字列表）。**以前从没调用过这个** —— 系统就把它放在默认
+    // 位置，用户看到的就是"候选框飘在别处"。
+    CANDIDATEFORM cdf{};
+    cdf.dwIndex = 0;
+    cdf.dwStyle = CFS_CANDIDATEPOS;
+    cdf.ptCurrentPos = pt;
+    ImmSetCandidateWindow(imc, &cdf);
+
+    ImmReleaseContext(h, imc);
+}
+
+float App::searchCaretScreenX() const {
+    // 搜索框的矩形每帧登记在 hits 里（id = tb-search / rev-search / set-search）。
+    // 直接从那里取，避免在第二处重算顶栏的右→左累加布局 —— 那种重复计算
+    // 只要顶栏按钮宽度一变就会错位（IME 候选框飘到别处）。
+    const char* want = (st.searchBox == "review")  ? "rev-search"
+                       : (st.searchBox == "settings") ? "set-search"
+                                                      : "tb-search";
+    for (const auto& h : hits) {
+        if (h.id != want) continue;
+        // 文本起点 = 框左边 + 32（放大镜占位，与 drawSearchBox 的 textX 一致）
+        const float textX = h.x + 32.0f;
+        const int caret = std::clamp(st.searchCaret, 0, (int)st.searchText.size());
+        const std::string prefix = st.searchText.substr(0, (size_t)caret);
+        return textX + r.textWidth(prefix.c_str(), 11, FW::Regular);
+    }
+    return 0.0f;
+}
+
 
 // ════════════════════════════════════════════════
 // 事件
@@ -1181,6 +1544,16 @@ void App::persistPaneWidths() { persistUiState(); }
 
 // 系统当前是深色还是浅色：HKCU\...\Themes\Personalize\AppsUseLightTheme
 // 0 = 深色，1 = 浅色；键不存在时按浅色处理。
+// ── 系统无障碍偏好 ─────────────────────────────────────────────
+// 只读高对比度。**不读**"减少动画"：动效是本产品的一部分，
+// 跟随系统通用偏好静默关闭会让人以为功能坏了 —— 要关用设置里的 uiAnimations。
+static bool readOsHighContrast() {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof hc;
+    if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0)) return false;
+    return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
+
 static bool readOsDarkMode() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
@@ -1196,6 +1569,23 @@ static bool readOsDarkMode() {
 }
 
 // 系统主题变了：只在"跟随系统"时真正换肤，其他情况只更新 osDark 备用
+void App::applyAnimEnabled() {
+    // 动效只由用户在本程序里的设置决定（ui.animations）。
+    //
+    // 【刻意不跟随系统"减少动画"】系统的那个偏好是给跨应用的通用设置，
+    // 但本程序的动效（hover 渐变 / ripple / 数字滚动 / 指示条滑动）是
+    // 产品的一部分，静默关掉会让人以为功能坏了。要关请用设置页开关。
+    anim::setEnabled(st.uiAnimations);
+}
+
+void App::refreshOsAccessibility() {
+    const bool nowHc = readOsHighContrast();
+    if (nowHc == st.osHighContrast) return;
+    st.osHighContrast = nowHc;
+    r.setHighContrast(st.osHighContrast);
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void App::onOsThemeChanged() {
     bool nowDark = readOsDarkMode();
     if (nowDark == st.osDark) return;   // 值没变（比如只改了标题栏色），不动
@@ -1208,9 +1598,14 @@ void App::onOsThemeChanged() {
 void App::applySkin(Skin s) {
     st.skin = s;                        // 记住用户的选择（可能是 System）
     st.osDark = readOsDarkMode();
+    // 高对比度也在这里刷一次：applySkin 在启动与换肤时都会跑，
+    // 是"系统状态 → 界面状态"的天然同步点。
+    st.osHighContrast = readOsHighContrast();
+
     Skin real = resolveSkin(s, st.osDark);   // 解析出真正要用的色板
     st.dark = skinIsDark(real);
     r.setSkin(real);
+    r.setHighContrast(st.osHighContrast);
     r.purgeCaches();
     syncTitlebarTheme();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1482,6 +1877,41 @@ void App::onMouseWheel(float x, float y, int delta) {
 }
 
 void App::onKey(int vk, bool ctrl) {
+    // 弹层打开时它独占键盘：路径输入里按 Ctrl+R 不该触发扫描
+    if (st.addDlgOpen) { addDlgKey(vk, ctrl); return; }
+
+    // ── Tab / Shift+Tab：键盘焦点遍历 ─────────────────────────
+    // 放最前面：编辑态之外都能用。设置页字段编辑中 Tab = 跳到下一个字段，
+    // 归 setEditHandleKey 管，所以要先排除它。
+    if (vk == VK_TAB && st.setEditKey.empty()) {
+        if (st.tabOrder.empty()) return;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        st.tabNavActive = true;
+        const int n = (int)st.tabOrder.size();
+        if (st.tabIndex < 0) {
+            st.tabIndex = shift ? n - 1 : 0;
+        } else {
+            st.tabIndex += shift ? -1 : 1;
+            if (st.tabIndex >= n) st.tabIndex = 0;      // 循环
+            if (st.tabIndex < 0) st.tabIndex = n - 1;
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    // Enter / Space：激活当前焦点控件（等价于鼠标点它一下）
+    if ((vk == VK_RETURN || vk == VK_SPACE) && st.tabNavActive && st.setEditKey.empty() &&
+        st.searchBox.empty() && st.tabIndex >= 0 && st.tabIndex < (int)st.tabOrder.size()) {
+        const int hi = st.tabOrder[(size_t)st.tabIndex];
+        if (hi >= 0 && hi < (int)hits.size()) {
+            const HitItem h = hits[(size_t)hi];   // 拷贝：处理时 hits 会重建
+            if (h.alive && h.act != Act::None) {
+                onClick(h.x + h.w * 0.5f, h.y + h.h * 0.5f);   // 复用鼠标点击路径
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+        }
+    }
+
     // 设置页字段编辑优先吃按键：回车提交、Esc 放弃、其余编辑键归它。
     // 必须放在最前面，否则 Ctrl+R（重新扫描）之类的全局快捷键
     // 会在用户正打字时把扫描启动起来。
@@ -1731,6 +2161,9 @@ void App::onKey(int vk, bool ctrl) {
 // 搜索框字符输入：把 UTF-16 单元转成 UTF-8 追加到 searchText。
 // 只接受可打印字符；控制字符（除退格外）在 onKey 处理。
 void App::handleTextChar(wchar_t ch) {
+    // 弹层最优先：它有自己的缓冲
+    if (st.addDlgOpen) { addDlgChar(ch); return; }
+
     // 设置页字段编辑优先吃字符（它有自己的缓冲，与搜索框互斥）
     if (!st.setEditKey.empty()) {
         setEditHandleChar(ch);
@@ -2239,7 +2672,9 @@ void App::onClick(float x, float y) {
                 st.screen = Screen::Overview;
                 st.navSel = 1;
                 st.filter = FilterKind::All;
-                st.viewMode = ViewMode::List;
+                // 变更流用**平铺**视图：一行一条往下流，不分组不折叠。
+                // 这就是它和「变更概览」（按目录分组的卡片）的本质区别。
+                st.viewMode = ViewMode::Stream;
                 st.listScroll = 0;
                 beginNavAnim();
                 refreshChanges();
@@ -2315,7 +2750,11 @@ void App::onClick(float x, float y) {
                 st.searchCaret = (int)st.searchText.size();
                 st.searchSelFrom = 0;
                 st.searchSelTo = st.searchCaret;
-                st.searchBox = "top";
+                // 【不设 searchBox】这里是从下拉菜单选了个筛选条件，不是
+                // 用户点进搜索框。以前把焦点硬塞给 "top"，搜索框会一直挂着
+                // 绿色聚焦描边，直到用户点别处 —— 用户看到的就是"明明没点
+                // 搜索框，边框却是绿的"。
+                st.searchBox.clear();
                 refreshChanges();
                 setToast((it->arg == 0 ? "筛选目录：" : "筛选类型：") + it->sarg);
                 break;
@@ -2425,6 +2864,8 @@ void App::onClick(float x, float y) {
             }
             case Act::SelectRow:
                 st.selFileId = it->arg;
+                // sarg 里带的是 changeId（同一 fileId 可能对应多条变更记录）
+                st.selChangeId = it->sarg.empty() ? 0 : (int64_t)atoll(it->sarg.c_str());
                 refreshDetail(it->arg);
                 break;
             case Act::ToggleGroup:
@@ -2861,6 +3302,19 @@ void App::onClick(float x, float y) {
                 }
                 break;
             }
+            case Act::AddOpen:
+                addDlgOpenFor((int)it->arg);
+                break;
+            case Act::AddLevel:
+                st.addDlgLevel = (int)it->arg;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            case Act::AddSubmit:
+                addDlgSubmit();
+                break;
+            case Act::AddCancel:
+                addDlgClose();
+                break;
             case Act::ListPage: {
                 int64_t no = (int64_t)st.listOffset + (int64_t)it->arg * 11;
                 if (no < 0) no = 0;
@@ -3114,6 +3568,7 @@ void App::refreshChanges() {
         for (size_t k = 0; k < rows.size(); k++) {
             const Json& rj = rows.at(k);
             ChangeRow row;
+            row.changeId = rj["id"].asInt();   // 变更记录唯一 id（选中态用）
             row.fileId = rj["file_id"].asInt();
             row.name = rj["name"].asStr();
             row.kind = rj["kind"].asStr();
@@ -3166,9 +3621,10 @@ void App::refreshChanges() {
     bool stillThere = false;
     for (auto& g : groups)
         for (auto& row : g.rows)
-            if (row.fileId == st.selFileId && st.selFileId != 0) stillThere = true;
+            if (row.changeId == st.selChangeId && st.selChangeId != 0) stillThere = true;
     if (!stillThere) {
         st.selFileId = 0;
+        st.selChangeId = 0;
         detail.valid = false;
         const ChangeRow* pick = nullptr;
         for (auto& g : groups) {
@@ -3190,6 +3646,7 @@ void App::refreshChanges() {
         }
         if (pick) {
             st.selFileId = pick->fileId;
+            st.selChangeId = pick->changeId;   // 同步选中态锚点
             refreshDetail(st.selFileId);
         }
     }
@@ -3370,8 +3827,10 @@ void App::applyUiSettings() {
             st.uiScrollbarWidth = std::clamp(atoi(val.c_str()), 4, 16);
         } else if (key == "ui.animations") {
             st.uiAnimations = (val != "false");
-            st.uiAnimations = (val != "false");
             anim::setEnabled(st.uiAnimations);
+        } else if (key == "ui.group_expanded") {
+            // 分组默认展开。注意：以前这行被误写进 ui.animations 分支，
+            // 导致读动画设置时把分组也设成"展开"，分组永远收不起来。
             st.uiGroupExpanded = (val == "true");
         } else if (key == "ui.group_preview_count") {
             // 0 = 折叠即完全收起；1..20 = 预览几行
@@ -3420,14 +3879,13 @@ void App::applyUiSettings() {
 }
 
 float App::pageSlide() const {
-    if (!st.uiAnimations || st.navAnimStart == 0) return 0.0f;
-    const int64_t dur = 190;   // ms
-    int64_t el = (int64_t)GetTickCount64() - st.navAnimStart;
-    if (el < 0 || el >= dur) return 0.0f;
-    float k = (float)el / (float)dur;          // 0 → 1
-    // ease-out：开头快、结尾慢，观感上比线性"稳"
-    float e = 1.0f - (1.0f - k) * (1.0f - k);
-    return (1.0f - e) * 22.0f;                 // 从右侧 22px 滑入
+    // 【已停用】切页时"整块主区从右往左滑入"。
+    //
+    // 用户反馈：从变更概览切到时间轴/待复核/统计报表时，右侧内容整体
+    // 横向平移，显得晃眼且没有必要 —— 侧栏已经明确指示了当前页。
+    // 现在恒返回 0：页面切换是瞬时换内容，不再平移。
+    // 函数保留是为了不改两处调用点的结构（它们还要处理 pageOffset_ 归零）。
+    return 0.0f;
 }
 
 void App::beginNavAnim() {
@@ -3663,6 +4121,29 @@ void App::locate(const std::string& path) {
         return;
     }
     pt_locate_file(path.c_str());
+}
+
+void App::focusPath(const std::string& path) {
+    if (path.empty()) return;
+    // 用文件名做过滤词：拖进来的可能是目录或文件，完整路径通常匹配不到
+    // （列表只存显示名），文件名最稳。
+    std::string name = path;
+    const size_t sp = name.find_last_of("\\/");
+    if (sp != std::string::npos && sp + 1 < name.size()) name = name.substr(sp + 1);
+    if (name.empty()) name = path;
+
+    st.screen = Screen::Overview;
+    st.navSel = 1;
+    st.viewMode = ViewMode::List;
+    st.listScroll = 0;
+    st.listOffset = 0;
+    st.searchText = name;
+    st.searchBox.clear();        // 别让搜索框抢焦点，否则键盘导航被吃掉
+    beginNavAnim();
+    refreshChanges();
+
+    setToast("已定位：" + name);
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void App::exportReport() {
@@ -4044,6 +4525,148 @@ void App::importSettings() {
     if (applied < 0) lastError = report;
 }
 
+// ───────────────────────── 「添加」弹层 ─────────────────────────
+
+void App::addDlgOpenFor(int kind) {
+    st.addDlgOpen = true;
+    st.addDlgKind = kind;
+    st.addDlgBuf.clear();
+    st.addDlgCaret = 0;
+    st.addDlgLevel = 1;      // 默认「提醒」：规则里最常见的一档
+    st.addDlgErr.clear();
+    // 弹层抢走键盘焦点，别让搜索框继续吃字符
+    st.searchBox.clear();
+    st.setEditKey.clear();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::addDlgClose() {
+    st.addDlgOpen = false;
+    st.addDlgErr.clear();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::addDlgSubmit() {
+    std::string v = st.addDlgBuf;
+    // 去掉首尾空白：用户从别处复制路径常常带空格或换行
+    auto trim = [](std::string& s) {
+        const char* ws = " \t\r\n";
+        const size_t b = s.find_first_not_of(ws);
+        if (b == std::string::npos) { s.clear(); return; }
+        const size_t e = s.find_last_not_of(ws);
+        s = s.substr(b, e - b + 1);
+    };
+    trim(v);
+    if (v.empty()) {
+        st.addDlgErr = (st.addDlgKind == 0) ? "路径不能为空" : "匹配模式不能为空";
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    int32_t rc = -1;
+    if (st.addDlgKind == 0) {
+        // 监控名单：路径必须像路径（含分隔符或盘符），否则用户填个词就进去了
+        const bool looksPath = (v.find('\\') != std::string::npos) ||
+                               (v.find('/') != std::string::npos) ||
+                               (v.size() >= 2 && v[1] == ':');
+        if (!looksPath) {
+            st.addDlgErr = "请填完整路径（如 C:\\Users\\me\\文档\\a.docx）";
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        rc = pt_add_whitelist(v.c_str(), "手动添加");
+    } else {
+        static const char* kVal[] = {"high", "mid", "low"};
+        const int lv = std::clamp(st.addDlgLevel, 0, 2);
+        rc = pt_add_rule(v.c_str(), kVal[lv], "手动添加");
+    }
+
+    if (rc == 0) {
+        st.addDlgOpen = false;
+        st.addDlgErr.clear();
+        refreshList();
+        refreshNav();
+        setToast((st.addDlgKind == 0 ? "已加入监控名单：" : "已添加规则：") + v);
+    } else {
+        std::string e(256, '\0');
+        const int32_t n = pt_last_error(&e[0], (int32_t)e.size());
+        if (n > 0) { e.resize((size_t)n); st.addDlgErr = e; }
+        else { st.addDlgErr = "添加失败"; }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+bool App::addDlgKey(int vk, bool ctrl) {
+    if (!st.addDlgOpen) return false;
+    if (vk == VK_ESCAPE) { addDlgClose(); return true; }
+    if (vk == VK_RETURN) { addDlgSubmit(); return true; }
+    if (vk == VK_BACK) {
+        int& c = st.addDlgCaret;
+        if (c > 0) {
+            int from = c - 1;
+            while (from > 0 && ((unsigned char)st.addDlgBuf[(size_t)from] & 0xC0) == 0x80) from--;
+            st.addDlgBuf.erase((size_t)from, (size_t)(c - from));
+            c = from;
+            st.addDlgErr.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return true;
+    }
+    if (vk == VK_DELETE) {
+        int& c = st.addDlgCaret;
+        if (c < (int)st.addDlgBuf.size()) {
+            int to = c + 1;
+            while (to < (int)st.addDlgBuf.size() &&
+                   ((unsigned char)st.addDlgBuf[(size_t)to] & 0xC0) == 0x80) to++;
+            st.addDlgBuf.erase((size_t)c, (size_t)(to - c));
+            st.addDlgErr.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return true;
+    }
+    if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_HOME || vk == VK_END) {
+        int& c = st.addDlgCaret;
+        if (vk == VK_LEFT && c > 0) {
+            int from = c - 1;
+            while (from > 0 && ((unsigned char)st.addDlgBuf[(size_t)from] & 0xC0) == 0x80) from--;
+            c = from;
+        } else if (vk == VK_RIGHT && c < (int)st.addDlgBuf.size()) {
+            int to = c + 1;
+            while (to < (int)st.addDlgBuf.size() &&
+                   ((unsigned char)st.addDlgBuf[(size_t)to] & 0xC0) == 0x80) to++;
+            c = to;
+        } else if (vk == VK_HOME) {
+            c = 0;
+        } else if (vk == VK_END) {
+            c = (int)st.addDlgBuf.size();
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    // 弹层打开时其它键一律吃掉：避免 Ctrl+R 之类全局快捷键在输入路径时触发扫描
+    (void)ctrl;
+    return true;
+}
+
+bool App::addDlgChar(wchar_t ch) {
+    if (!st.addDlgOpen) return false;
+    if (ch < 32 || ch == 127) return true;   // 控制字符吞掉
+    if (ch >= 0xD800 && ch <= 0xDFFF) return true;
+    char buf[8]{};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, &ch, 1, buf, (int)sizeof buf - 1, nullptr,
+                                      nullptr);
+    if (n <= 0) return true;
+    int& c = st.addDlgCaret;
+    if (c < 0) c = 0;
+    if (c > (int)st.addDlgBuf.size()) c = (int)st.addDlgBuf.size();
+    if (st.addDlgBuf.size() + (size_t)n > 500) return true;   // 路径上限
+    st.addDlgBuf.insert((size_t)c, buf, (size_t)n);
+    c += n;
+    st.addDlgErr.clear();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return true;
+}
+
 void App::setSetting(const std::string& key, const std::string& value, SettingItem* item) {
     int32_t rc = pt_set_setting(key.c_str(), value.c_str());
     if (rc == 0) {
@@ -4151,6 +4774,10 @@ void App::tick() {
     // 用 TRUE 会让每 150 ms 都触发一次 WM_ERASEBKGND + 全窗口重绘，
     // 在低配机器上有可感知的额外开销。
     if (!st.searchBox.empty()) InvalidateRect(hwnd_, nullptr, FALSE);
+
+    // 「添加」弹层的输入框同样要闪光标：它没有自己的定时器，
+    // 靠这条 150ms 的 tick 重绘驱动明灭。漏了它光标就定格在某一帧。
+    if (st.addDlgOpen) InvalidateRect(hwnd_, nullptr, FALSE);
 
     // 批量确认的武装态超时（10 秒）→ 按钮回到普通态
     if (st.batchArm != 0 && (int64_t)GetTickCount64() >= st.batchArmUntil) {

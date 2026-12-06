@@ -1215,6 +1215,19 @@ pub fn delete_rule(conn: &Connection, id: i64) -> rusqlite::Result<usize> {
     conn.execute("DELETE FROM rules WHERE id=?1", [id])
 }
 
+/// 新增一条判定规则。
+///
+/// `verdict` 必须是 high / mid / low 三者之一，由调用方保证（UI 只给这三个选项）。
+/// `learned=0` 表示手工添加；`layer=0` 是用户层（比内置层优先级高）。
+pub fn rule_add(conn: &Connection, pattern: &str, verdict: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO rules (layer,pattern,exception,verdict,enabled,learned,created_at)
+         VALUES (0,?1,NULL,?2,1,0,?3)",
+        params![pattern, verdict, chrono_now_ms()],
+    )?;
+    Ok(())
+}
+
 /// 归档分页：白名单 / 噪声 / 已忽略的旧变更。
 pub fn archive_page(conn: &Connection, offset: i32, limit: i32) -> rusqlite::Result<Vec<ListRow>> {
     let mut st = conn.prepare(

@@ -1,6 +1,7 @@
 // 应用状态与主窗口
 #pragma once
 #include <windows.h>
+#include <shellapi.h>   // NOTIFYICONDATAW / Shell_NotifyIconW（系统托盘）
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -39,6 +40,12 @@ struct Summary {
 };
 
 struct ChangeRow {
+    /// 变更记录自身的唯一 id（changes.id）。
+    ///
+    /// 【为什么需要它】选中态以前用 fileId 判定，但同一个文件可以有多条
+    /// 变更记录（先新增再修改、删除后重建…），它们的 fileId 完全相同 ——
+    /// 于是选中一条会把同路径的几条全部点亮。用 changeId 才是真正唯一。
+    int64_t changeId = 0;
     int64_t fileId = 0;
     std::string name;
     std::string kind; // added / modified / deleted / renamed
@@ -189,7 +196,10 @@ struct ReportData {
 enum class Screen { Overview, Review, Settings, Scan, List, Report };
 enum class ScanState { Idle = 0, Running = 1, Paused = 2, Cancelled = 3 };
 enum class FilterKind { All = 0, Added = 1, Modified = 2, Deleted = 3, Renamed = 4, Untracked = 5 };
-enum class ViewMode { List, Timeline };
+// List     = 概览的分组卡片视图（默认）
+// Stream   = 变更流的平铺视图：一行一条，不分组不折叠
+// Timeline = 时间轴视图（按天分组）
+enum class ViewMode { List, Stream, Timeline };
 enum class ThemeMode { System, Light, Dark };
 
 struct AppState {
@@ -207,7 +217,31 @@ struct AppState {
     FilterKind filter = FilterKind::All;
     ViewMode viewMode = ViewMode::List;
     int navSel = 0;              // 侧栏选中：0概览 1变更流 2时间轴 3待复核 4-7 其它
-    int64_t selFileId = 0;
+    int64_t selFileId = 0;      // 当前选中文件的 file_id（详情面板按它查）
+    /// 当前选中**变更记录**的 id（changes.id）。
+    /// 选中态判定用它而不是 selFileId：同一文件的多条变更共享 fileId，
+    /// 用 fileId 会把同路径的几条一起点亮。0 = 未选中。
+    int64_t selChangeId = 0;
+
+    // ── 「添加」弹层（判定规则 / 监控名单共用） ──────────────────
+    //
+    // 自绘 modal：项目没有系统输入框（Win32 无 InputBox），而且列表页
+    // 需要"输入 + 选等级"两步，用系统对话框反而拼不出来。
+    bool addDlgOpen = false;
+    int  addDlgKind = 1;        // 0 = 监控名单，1 = 判定规则
+    std::string addDlgBuf;      // 用户输入的路径 / 匹配模式
+    int  addDlgCaret = 0;       // 光标位置（UTF-8 字节）
+    int  addDlgLevel = 1;       // 规则等级：0=high 1=mid 2=low（名单不用）
+    std::string addDlgErr;      // 校验失败提示
+
+    // ── 当前文本输入光标（IME 定位用） ──────────────────────────
+    //
+    // 由 drawSearchBox / drawAddDialog 每帧按**实际绘制位置**写入。
+    // 之前 IME 定位是"从 hits 里找搜索框矩形 + 硬编码 y"，一旦当前页没有
+    // 搜索框（列表页、弹层输入）就找不到 → 返回 0 → 候选框飘到左上角。
+    // 改成记录真实光标矩形后，位置永远跟着画出来的光标走。
+    float caretX = 0, caretY = 0, caretH = 0;   // 逻辑坐标
+    bool caretValid = false;
     float listScroll = 0;
     float inspScroll = 0;
     float listContentH = 0;      // 列表内容总高（drawList 每帧写回）
@@ -220,6 +254,14 @@ struct AppState {
 
     // ── 搜索与筛选（真实可用：输入 + 关键词过滤 + 判定/时间下拉）
     std::string searchBox;      // 当前获得焦点的搜索框："top" / "review" / "settings"；空 = 无焦点
+    // ── 键盘导航（Tab / Shift+Tab / Enter） ─────────────────────
+    //
+    // 立即模式 UI 没有控件树，Tab 只能按**绘制顺序**走：App::hit() 每生效一次
+    // 就把该命中区下标推进 tabOrder，Tab 只移动 tabIndex。这样不用改任何
+    // 已有控件代码，顺序也正好等于视觉从上到下。
+    std::vector<int> tabOrder;   // hits 的下标，按绘制顺序
+    int tabIndex = -1;           // -1 = 没有键盘焦点
+    bool tabNavActive = false;   // 用过 Tab 才画焦点环（鼠标用户不该看到）
     int searchCaret = 0;        // 光标在 searchText 里的字节位置（UTF-8 边界）
     bool searchSelAll = false;  // Ctrl+A 全选态：下一次输入/退格直接替换全部
     /// 鼠标拖选：按下时的字节位置（-1 = 没在拖）。与 searchCaret 组成选区。
@@ -284,7 +326,12 @@ struct AppState {
     int uiScrollbarWidth = 8;
     // ui.animations：界面动效开关（关闭后 Toast/环进度不做渐入）
     bool uiAnimations = true;
-    // ui.group_expanded：列表分组是否默认展开。默认**收起**，列表紧凑。
+    // 系统高对比度（WM_SETTINGCHANGE 时重读）。
+    // 注意：系统的"减少动画"偏好**刻意不生效** —— 动效是本产品的一部分，
+    // 静默关掉会让人以为功能坏了；要关请用上面的 uiAnimations。
+    bool osHighContrast = false;
+    // ui.group_expanded：列表分组是否默认展开。
+    // **默认收起**（用户明确要求）：一屏能看到更多分组，需要细节再点开。
     bool uiGroupExpanded = false;
     // ui.group_preview_count：收起时预览几行（默认 6），其余行用卡片底部的
     // 「显示更多 N 项」展开。0 = 收起时一行都不显示。
@@ -427,6 +474,8 @@ enum class Act {
     WhitePeek, WhiteUnpeek,
     // 列表页（名单 / 规则 / 归档 / 索引库）
     ListAction, ListPage, ReclaimNow,
+    // 「添加」弹层：打开 / 切换等级 / 提交 / 取消
+    AddOpen, AddLevel, AddSubmit, AddCancel,
     // 判定
     Verdict, Whitelist, Watch, Locate, Export, CopyPath,
     // 设置
@@ -542,6 +591,25 @@ public:
     void syncTitlebarTheme();
     void applySkin(Skin s);
     void onOsThemeChanged();
+    /// 重读系统无障碍偏好（只关心高对比度）。
+    void refreshOsAccessibility();
+    /// 动画总开关的唯一入口（受 uiAnimations 控制，不叠加系统偏好）。
+    void applyAnimEnabled();
+    /// 把某个路径"找出来"：切到变更流并按文件名过滤。拖放走这条路。
+    void focusPath(const std::string& path);
+    /// 每帧绘制开始时清空 Tab 顺序（由 draw 调用）。
+    void resetTabOrder();
+    // ── 「添加」弹层的行为 ──────────────────────────────────
+    void addDlgOpenFor(int kind);   // 打开（kind: 0=名单 1=规则）
+    void addDlgClose();
+    void addDlgSubmit();
+    bool addDlgKey(int vk, bool ctrl);      // 返回 true = 已消费
+    bool addDlgChar(wchar_t ch);            // 返回 true = 已消费
+    float searchCaretScreenX() const;
+    /// 把 IME 组合窗口与候选框定位到当前输入光标处。
+    /// 没有输入焦点（caretValid=false）时什么都不做 —— 宁可不动，
+    /// 也不要像以前那样把候选框甩到 (0,0)。
+    void updateImePos(HWND h);
     void persistUiState();
     void persistPaneWidths();
     void loadPaneWidths();
@@ -625,6 +693,20 @@ public:
 
 private:
     HWND hwnd_ = nullptr;
+
+    // ── 系统托盘 ────────────────────────────────────────────────
+    // 监控工具的价值在"长期在后台看着"，所以点 ✕ 默认收到托盘而非退出。
+    // 真退出走托盘菜单「退出」或 Ctrl+Q。
+    // 系统 caret 是否已创建。自绘界面用它给输入法一个锚点。
+    bool caretCreated_ = false;
+    NOTIFYICONDATAW nid_{};
+    bool trayAdded_ = false;
+    bool trayHintShown_ = false;   // "已收到托盘"提示只弹一次
+    void addTrayIcon();
+    void removeTrayIcon();
+    void showTrayMenu();
+    void restoreFromTray();
+    static HICON makeTrayIcon(int size);
     HINSTANCE inst_ = nullptr;
     HDC hdc_ = nullptr;
 
