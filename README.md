@@ -1,4 +1,4 @@
-# 盘迹 PanTrace · v0.1.16
+# 盘迹 PanTrace · v0.2.3
 
 > Windows 文件变更监控工具 · 单进程 · C++ Skia 软件光栅 + Rust 后端 · 零网络请求
 > **完全开源（MIT）**，欢迎贡献。
@@ -211,8 +211,8 @@ GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大�
    → 打标签推送即自动发布：
 
    ```powershell
-   git tag v0.1.16            # 版本号与 rust/Cargo.toml 保持一致
-   git push origin v0.1.16
+   git tag v0.2.3            # 版本号与 rust/Cargo.toml 保持一致
+   git push origin v0.2.3
    ```
 
    也可在 Actions 里手动触发并勾选 `make_release`。
@@ -290,13 +290,24 @@ PanTrace/
 │                           gen_i18n.py / i18n_dict*.py / wrap_i18n.ps1
 ├── tools/                  iconmatch.py / imgdiff.py
 ├── .github/workflows/      build.yml
-├── docs/                   截图（README 配图 4 张）
+├── docs/                   配色规范.md（唯一配色依据）
+│                           截图（README 配图 4 张）
 ├── data/ log/              运行时生成，不进仓库
 └── ui-state.json           本地 UI 状态，不进仓库
 ```
 
 **产物**：`scripts\package.ps1` 一次产出两个 —— `setup.exe`（单文件安装程序）
 与 `portable.zip`（解压即用，多文件），并复制进 `release\`。
+
+**文档索引**：
+
+| 文档 | 内容 |
+|---|---|
+| [docs/配色规范.md](docs/配色规范.md) | **配色唯一依据**：主/辅色调、51 个令牌 × 四套皮肤色值、状态语义映射 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 代码约定、提交前自检、配色规则 |
+| [BUILD.md](BUILD.md) | 构建、打包、发版流程 |
+| [云端开发交接手册.md](云端开发交接手册.md) | 架构决策与踩坑记录 |
+| [开发进度与完成度总结.md](开发进度与完成度总结.md) | 功能完成度盘点 |
 
 ---
 

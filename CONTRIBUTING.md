@@ -70,6 +70,34 @@ foreach ($l in 'zh-CN','zh-TW','en') {
 - `scripts/package.ps1`、`scripts/wrap_i18n.ps1` **必须保持纯 ASCII**：
   Windows PowerShell 5.1 按 GBK 读 .ps1，中文注释会被截断甚至导致解析失败
 
+### 配色：唯一依据是 `docs/配色规范.md`
+
+**禁止在绘制代码里写裸色值**（`0xFF7CC576`、`SkColorSetARGB(...)` 都不行）。
+所有颜色必须走 `Theme` 令牌，通过 `r.t()` 取：
+
+```cpp
+// ✗ 错：换皮肤时这个颜色不会变
+r.fill(x, y, w, h, 0xFF7CC576, 6);
+
+// ✓ 对
+const Theme& t = r.t();
+r.fill(x, y, w, h, t.Lime, 6);
+```
+
+新增颜色的完整流程：
+
+1. 先在 `docs/配色规范.md` 里定义语义与令牌名
+2. `cpp/theme.h` 的 `struct Theme` 加字段
+3. `makeLight()` 和 `makeDark()` **各给一个值**（缺任一套 = 暗色下不可读）
+4. 深蓝 `makeNavy()` / 暖沙 `makeSand()` 按需覆盖
+5. 重跑 `build/extract_theme.py` 刷新文档，确认四套皮肤色值都写进去了
+
+主色调（绿/蓝/青/红/黄/粉/白/黑）可用于大面积与主操作；
+辅色调（紫/橙/棕/灰/淡蓝/淡红）只能小面积点缀。详见文档 §1。
+
+状态语义有唯一映射（§12）：成功用 `Lime`、高危用 `Coral`、提醒用 `Amber`、
+轻微用 `Blue`。**不要交叉使用** —— `Amber` 被误读为高危是实际发生过的误解。
+
 ## 多语言：加一条译文怎么改
 
 翻译是**在渲染层拦截**的，不是逐个改调用点：

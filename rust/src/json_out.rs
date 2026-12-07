@@ -577,10 +577,12 @@ pub fn all_settings_json(values: &Values) -> String {
 }
 
 pub fn settings_json(values: &Values, navsum: &[(&str, String)], progress: i32) -> String {
-    use crate::settings::{catalog, UI_LOG, UI_RULE, UI_SCAN, UI_STORE, UI_UI, UI_WATCH, UI_HASH};
+    use crate::settings::{
+        catalog, UI_BASE, UI_HASH, UI_LOG, UI_RULE, UI_SCAN, UI_STORE, UI_UI, UI_WATCH,
+    };
 
     // 展示组顺序固定（与屏 03 导航一致）
-    let order = [UI_SCAN, UI_WATCH, UI_RULE, UI_HASH, UI_STORE, UI_UI, UI_LOG];
+    let order = [UI_BASE, UI_SCAN, UI_WATCH, UI_RULE, UI_HASH, UI_STORE, UI_UI, UI_LOG];
 
     let mut groups = Vec::new();
     for ui in order {
@@ -660,12 +662,12 @@ mod tests {
     use super::*;
     use crate::settings::{with_defaults, Values};
 
-    /// 导出必须是**全量 56 项**（含不进 UI 的高级项），否则跨机器导入会丢配置。
+    /// 导出必须是**全量 58 项**（含不进 UI 的高级项），否则跨机器导入会丢配置。
     #[test]
     fn all_settings_export_covers_whole_catalog() {
         let v = with_defaults(&Values::new());
         let js = all_settings_json(&v);
-        assert!(js.starts_with("{\"count\":57,"), "导出条数应为 57: {}", &js[..40.min(js.len())]);
+        assert!(js.starts_with("{\"count\":58,"), "导出条数应为 58: {}", &js[..40.min(js.len())]);
         // 抽查：UI 不暴露的高级项也必须出现
         for k in [
             "\"scan.root\"",

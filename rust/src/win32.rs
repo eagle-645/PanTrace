@@ -12,6 +12,12 @@ pub type BOOL = i32;
 pub type DWORD = u32;
 pub type HRESULT = i32;
 
+// ── 注册表（autostart.rs 用） ──────────────────────────────────
+pub type HKEY = *mut c_void;
+pub const KEY_READ: u32 = 0x20019;
+pub const KEY_SET_VALUE: u32 = 0x0002;
+pub const REG_SZ: u32 = 1;
+
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
 // ── 文件属性

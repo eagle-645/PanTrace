@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::app_paths::AppPaths;
+use crate::autostart;
 use crate::config_json::RawConfig;
 use crate::db::Db;
 use crate::model::*;
@@ -178,6 +179,18 @@ pub extern "C" fn pt_init_ex(config_path: *const c_char, db_override: *const c_c
             }
         }
         let values = settings::with_defaults(&stored);
+
+        // 开机自启：以**注册表真实状态**为准，反向覆盖数据库里的值。
+        // 原因：用户可能在「任务管理器 → 启动」里手动禁用，或换了 exe 路径；
+        // 那种情况下库里还写着 true，界面会显示"已开启"但实际不会自启。
+        let mut values = values;
+        {
+            let real = autostart::is_enabled();
+            values.insert(
+                "app.autostart".to_string(),
+                if real { "true".to_string() } else { "false".to_string() },
+            );
+        }
 
         // 内置规则 seed
         {
@@ -2276,6 +2289,22 @@ pub extern "C" fn pt_set_setting(key: *const c_char, value: *const c_char) -> i3
         }
 
         let _ = corrected_note;
+
+    // 开机自启：这是**注册表副作用**，写库之外还要真的改系统状态。
+    // 失败时把错误抛回界面 —— 吞掉会让用户以为设置生效了，
+    // 但实际上重启后程序没起来，属于最难排查的那类"静默失败"。
+    if k == "app.autostart" {
+        let on = v != "false";
+        if let Err(e) = autostart::set_enabled(on) {
+            set_err(e);
+            return -6;
+        }
+        logger::log(
+            logger::Level::Info,
+            "config",
+            format!("开机自启：{}", if on { "已开启" } else { "已关闭" }),
+        );
+    }
 
         // 路径类：同步回写 config.json（否则下次启动 config 反过来盖掉界面改动）
         if (k == "data.db_path" || k == "log.directory") && !v.is_empty() {

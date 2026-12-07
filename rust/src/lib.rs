@@ -50,6 +50,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub mod win32;
+pub mod autostart;
 pub mod app_paths;
 pub mod config_json;
 pub mod logger;

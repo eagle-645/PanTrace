@@ -279,15 +279,14 @@ void drawSidebar(App& a) {
         }
     }
 
-    // 底部两块改成**上下两行**：
+    // 底部原来是**上下两行**：设置入口 + 语言/主题按钮。
     //
-    //   第 1 行：设置入口（图标 + 标题 + 副标题）
-    //   第 2 行：语言 / 主题按钮，右对齐
+    // 2026-12-07 起只留设置入口一行 —— 语言和主题在设置页「基础设置」组
+    // 里已有同一份，底栏再放一套等于两个入口做同一件事。
     //
-    // 原来是同一行左右排：中文时刚好放得下，换成英文（Settings / Export · Import /
-    // Bright）后副标题被右边的按钮压住、还出现 "Export · Impo." 这种截断
-    // —— 2026-12-01 用户截图反馈。分行后每种语言都有完整宽度，不再互相挤。
-    const float kBottomH = 78;
+    // 历史：早先设置入口和按钮挤在同一行，英文界面下副标题会被压住
+    // （"Export · Impo."，2026-12-01 用户截图反馈），因此拆成两行过。
+    const float kBottomH = 56;   // 去掉第二行按钮后不再需要 78
     float ay = layout::H - kBottomH;
     r.hline(0, ay, layout::SideW, t.Line2);
     {
@@ -301,7 +300,7 @@ void drawSidebar(App& a) {
         // 用滑杆而不是齿轮：齿轮在 24px 里画出来必然是"一圈尖齿"，
         // 缩小后像太阳/雪花；滑杆三条线 + 三个圆点更扁平、更易辨认，
         // 也是目前主流桌面应用的设置图标画法。
-        const float gx = 25, gy = ay + 24;
+        const float gx = 25, gy = ay + 22;
         r.fill(gx - 12, gy - 12, 24, 24, t.LimeBg, 7);
         {
             const float l0 = gx - 7.0f, l1 = gx + 7.0f;
@@ -317,140 +316,12 @@ void drawSidebar(App& a) {
         // 标题与副标题都按可用宽度截断：英文比中文长，宁可省略号也不要压到边界
         const float txtX = 46;
         const float txtW = layout::SideW - 12 - txtX;
-        r.text("设置", txtX, ay + 22, 12.5f, t.Ink2, FW::Medium);
-        r.textEllipsis("导出 · 导入", txtX, ay + 37, txtW, 9.5f, t.Faint, FW::Regular);
-        a.hit("nav-settings", 0, ay + 2, layout::SideW - 8, 44, Act::OpenSettings);
-    }
-
-    // ── 第 2 行：语言 / 主题两个按钮（右对齐）
-    const char* cur = skinName(a.st.skin);
-    const float bh = 24;
-    const float subPw = r.textWidth(cur, 10.5f, FW::Medium);
-    const float bw = 22 + subPw + 16;          // 图标 + 文字 + 箭头 + 内边距
-    const float byy = ay + 50;
-    const float bx = layout::SideW - 12 - bw;
-    const bool open = a.st.skinMenuOpen;
-
-    // ── 图标 2：语言（地球，蓝色）放在主题按钮左边
-    {
-        const float lw = 26, lbx = bx - 5 - lw;
-        const bool lopen = a.st.langMenuOpen;
-        const bool lhov = (a.st.mouseX >= lbx && a.st.mouseX < lbx + lw &&
-                           a.st.mouseY >= byy && a.st.mouseY < byy + bh);
-        r.fill(lbx, byy, lw, bh, lopen ? t.BlueBg : (lhov ? t.Hover : t.Card), 6);
-        r.stroke(lbx, byy, lw, bh, lopen ? t.Blue : t.Line, 6, 1);
-
-        const float icx = lbx + lw * 0.5f, icy = byy + bh * 0.5f;
-        const Color blue = (t.dark ? t.BlueText : t.Blue);
-        r.ring(icx, icy, 6.2f, blue, 1.5f);            // 外圈
-        r.hline(icx - 6.2f, icy, 12.4f, blue);         // 赤道
-        // 两条经线：短竖线（矢量画，避免依赖图标字体）
-        r.line(icx - 2.7f, icy - 5.3f, icx - 2.7f, icy + 5.3f, blue, 1.2f);
-        r.line(icx + 2.7f, icy - 5.3f, icx + 2.7f, icy + 5.3f, blue, 1.2f);
-        a.hit("lang-btn", lbx, byy, lw, bh, Act::LangMenu);
-    }
-
-    // ── 图标 3：主题（日月，粉色系）
-    {
-        r.fill(bx, byy, bw, bh, open ? t.Card2 : t.Card, 6);
-        r.stroke(bx, byy, bw, bh, open ? t.LimeLine : t.Line, 6, 1);
-
-        // 日月图标画在按钮左侧（替代原来的色点）
-        const float icx = bx + 12, icy = byy + bh * 0.5f;
-        const Color pink = (t.dark ? t.CoralText : t.Coral);
-        if (a.st.dark) {
-            // 暗色：月牙 = 实心圆 + 一个背景色圆遮出缺口
-            r.circle(icx, icy, 5.2f, pink);
-            r.circle(icx + 2.8f, icy - 1.8f, 4.4f, open ? t.Card2 : t.Card);
-        } else {
-            // 亮色：太阳 = 实心圆 + 8 条短射线（射线与圆之间留缝，避免"雪花"感）
-            r.circle(icx, icy, 3.4f, pink);
-            for (int k = 0; k < 8; k++) {
-                const float ang = (float)k * 3.14159265f / 4.0f;
-                r.line(icx + cosf(ang) * 5.0f, icy + sinf(ang) * 5.0f, icx + cosf(ang) * 6.0f,
-                       icy + sinf(ang) * 6.0f, pink, 1.6f);
-            }
-        }
-
-        r.text(cur, bx + 21, byy + 16, 10.5f, t.Ink2, FW::Medium);
-
-        // 上下箭头（矢量，避免字形缺失）
-        float axx = bx + bw - 10, ayy = byy + 12;
-        // 菜单向上弹：展开时箭头朝上
-        std::vector<SkPoint> chv = {SkPoint::Make(axx - 3.0f, ayy + (open ? 2.0f : -2.0f)),
-                                    SkPoint::Make(axx, ayy + (open ? -1.5f : 1.5f)),
-                                    SkPoint::Make(axx + 3.0f, ayy + (open ? 2.0f : -2.0f))};
-        r.polyline(chv, t.Muted, 1.2f);
-
-        a.hit("skin-btn", bx, byy, bw, bh, Act::SkinMenu);
-    }
-
-    // ── 语言下拉（向上弹出；菜单本体与设置页共用 drawLangMenu）
-    if (a.st.langMenuOpen && !a.st.langMenuFromSettings) {
-        const float mw = 190;
-        const float mh = 10 + (float)langOptionCount() * 30;
-        drawLangMenu(a, layout::SideW - 12 - mw, byy - mh - 6, mw);
-    }
-
-    // ── 皮肤下拉菜单（向上弹出，覆盖导航区底部）
-    if (a.st.skinMenuOpen) {
-        const int n = skinCount();
-        const float rowH = 30, mw = 168;
-        const float mh = 10 + n * rowH;
-        float mx = layout::SideW - 12 - mw;
-        float my = byy - mh - 6;
-
-        r.fill(mx, my, mw, mh, t.Card, 9);
-        r.stroke(mx, my, mw, mh, t.Line3, 9, 1);
-
-        for (int i = 0; i < n; i++) {
-            Skin sk = skinAt(i);
-            float iy = my + 5 + i * rowH;
-            bool sel = (a.st.skin == sk);
-            bool hov = (a.st.mouseX >= mx && a.st.mouseX < mx + mw && a.st.mouseY >= iy &&
-                        a.st.mouseY < iy + rowH - 2);
-            if (sel) {
-                r.fill(mx + 4, iy, mw - 8, rowH - 4, t.LimeBg, 5);
-            } else if (hov) {
-                r.fill(mx + 4, iy, mw - 8, rowH - 4, t.Hover, 5);
-            }
-
-            if (sk == Skin::System) {
-                // 跟随系统：左右各取一个真实色板做"分割预览"
-                Theme pd = makeSkin(Skin::Dark);
-                Theme pl = makeSkin(Skin::Light);
-                r.fill(mx + 12, iy + 8, 14, 12, pl.Card, 3);
-                r.stroke(mx + 12, iy + 8, 14, 12, pl.Line, 3, 1);
-                r.fill(mx + 12, iy + 8, 7, 12, pd.Card, 3);
-                r.fill(mx + 15, iy + 11, 4, 6, a.st.osDark ? pd.Lime : pl.Lime, 1);
-            } else {
-                Theme pv = makeSkin(sk);
-                r.fill(mx + 12, iy + 8, 14, 12, pv.Card, 3);
-                r.stroke(mx + 12, iy + 8, 14, 12, pv.Line, 3, 1);
-                r.fill(mx + 17, iy + 11, 4, 6, pv.Lime, 1);
-            }
-
-            r.text(skinName(sk), mx + 36, iy + 18, 11.5f, sel ? t.Ink : t.Ink2,
-                   sel ? FW::Medium : FW::Regular);
-
-            // 跟随系统这行标出系统当前状态。注意右侧要给对勾留位置，
-            // 否则"浅色"和对勾会叠在一起（选中行才有对勾）。
-            if (sk == Skin::System) {
-                const char* os = a.st.osDark ? "深色" : "浅色";
-                r.text(os, mx + mw - 34, iy + 18, 9.5f, t.Faint, FW::Regular, Align::Right);
-            }
-
-            // 选中打勾（矢量）
-            if (sel) {
-                std::vector<SkPoint> ck = {SkPoint::Make(mx + mw - 22, iy + 15),
-                                           SkPoint::Make(mx + mw - 19, iy + 18.5f),
-                                           SkPoint::Make(mx + mw - 13, iy + 10)};
-                r.polyline(ck, t.Lime2, 1.6f);
-            }
-            a.hit("skin-pick", mx + 4, iy, mw - 8, rowH - 4, Act::SkinPick, (int64_t)i);
-        }
+        r.text("设置", txtX, ay + 20, 12.5f, t.Ink2, FW::Medium);
+        r.textEllipsis("导出 · 导入", txtX, ay + 35, txtW, 9.5f, t.Faint, FW::Regular);
+        a.hit("nav-settings", 0, ay + 2, layout::SideW - 8, kBottomH - 6, Act::OpenSettings);
     }
 }
+
 
 // ════════════════════════════════════════════════
 // 顶栏（x=216, y=0, w=852, h=58）

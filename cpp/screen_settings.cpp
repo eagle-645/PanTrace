@@ -19,8 +19,8 @@ static SkColor dim(SkColor c, float k) {
     return (a << 24) | (rr << 16) | (gg << 8) | bb;
 }
 
-static const char* kGroups[] = {"扫描与频率", "名单管理", "判定与复核", "哈希与索引",
-                                "占用与清理", "主题与界面", "通知"};
+static const char* kGroups[] = {"基础设置", "扫描与频率", "名单管理", "判定与复核",
+                                "哈希与索引", "占用与清理", "主题与界面", "通知"};
 
 /// 枚举值的**中文显示名**。
 ///
@@ -34,8 +34,10 @@ static std::string enumLabel(const std::string& key, const std::string& value) {
     // ui.theme
     if (key == "ui.theme") {
         if (value == "system") return "跟随系统";
-        if (value == "light") return "浅色";
-        if (value == "dark") return "深色";
+        if (value == "light") return "明亮";
+        if (value == "dark") return "暗黑";
+        if (value == "navy") return "深蓝";
+        if (value == "sand") return "暖沙";
     }
     // hash.mode
     if (key == "hash.mode") {
@@ -126,16 +128,27 @@ static void drawEditableField(App& a, const SettingItem& it, float x, float y, f
 // 设置导航图标（16×16 线稿自绘，不依赖图标字体码位）
 static void drawSetGlyph(Renderer& r, int idx, float bx, float by, SkColor c) {
     switch (idx) {
-        case 0: {  // 扫描与频率：圆环 + 扫线
+        case 0: {  // 基础设置：齿轮（8 个齿的简化画法 + 中心孔）
+            r.ring(bx + 8, by + 8, 4.4f, c, 1.3f);
+            r.circle(bx + 8, by + 8, 1.6f, c);
+            // 四个方向的齿：上/下/左/右
+            r.line(bx + 8, by + 1.6f, bx + 8, by + 3.4f, c, 1.4f);
+            r.line(bx + 8, by + 12.6f, bx + 8, by + 14.4f, c, 1.4f);
+            r.line(bx + 1.6f, by + 8, bx + 3.4f, by + 8, c, 1.4f);
+            r.line(bx + 12.6f, by + 8, bx + 14.4f, by + 8, c, 1.4f);
+            break;
+        }
+        case 1: {  // 扫描与频率：圆环 + 扫线
             r.ring(bx + 8, by + 8, 5.5f, c, 1.2f);
             r.line(bx + 8, by + 8, bx + 11.5f, by + 4.5f, c, 1.3f);
             break;
         }
-        case 1: {  // 名单管理：三横线
-            for (int i = 0; i < 3; i++) r.line(bx + 2, by + 4.5f + i * 4.0f, bx + 14, by + 4.5f + i * 4.0f, c, 1.2f);
+        case 2: {  // 名单管理：三横线
+            for (int i = 0; i < 3; i++)
+                r.line(bx + 2, by + 4.5f + i * 4.0f, bx + 14, by + 4.5f + i * 4.0f, c, 1.2f);
             break;
         }
-        case 2: {  // 判定与复核：盾牌 + 勾
+        case 3: {  // 判定与复核：盾牌 + 勾
             std::vector<SkPoint> p = {SkPoint::Make(bx + 8, by + 1.5f),
                                       SkPoint::Make(bx + 13.5f, by + 3.8f),
                                       SkPoint::Make(bx + 13.5f, by + 7.5f),
@@ -146,20 +159,20 @@ static void drawSetGlyph(Renderer& r, int idx, float bx, float by, SkColor c) {
             r.polyline(p, c, 1.2f);
             break;
         }
-        case 3: {  // 哈希与索引：井号
+        case 4: {  // 哈希与索引：井号
             r.line(bx + 5.5f, by + 2.5f, bx + 4.0f, by + 13.5f, c, 1.2f);
             r.line(bx + 11.0f, by + 2.5f, bx + 9.5f, by + 13.5f, c, 1.2f);
             r.line(bx + 2.5f, by + 6.0f, bx + 13.5f, by + 6.0f, c, 1.2f);
             r.line(bx + 2.0f, by + 10.0f, bx + 13.0f, by + 10.0f, c, 1.2f);
             break;
         }
-        case 4: {  // 占用与清理：条形图
+        case 5: {  // 占用与清理：条形图
             r.fill(bx + 2.5f, by + 8.0f, 2.6f, 5.5f, c, 0.6f);
             r.fill(bx + 6.7f, by + 4.5f, 2.6f, 9.0f, c, 0.6f);
             r.fill(bx + 10.9f, by + 6.5f, 2.6f, 7.0f, c, 0.6f);
             break;
         }
-        case 5: {  // 主题与界面：半明半暗圆
+        case 6: {  // 主题与界面：半明半暗圆
             r.ring(bx + 8, by + 8, 5.5f, c, 1.2f);
             r.line(bx + 8, by + 2.5f, bx + 8, by + 13.5f, c, 1.2f);
             break;
@@ -242,12 +255,8 @@ void drawSettings(App& a) {
     r.text("设 置", nx + 12, 78, 11.5f, t.Faint, FW::Bold, Align::Left, 0.15f * 11.5f);
 
     float ny = 92;
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         bool on = (a.st.setGroup == kGroups[i]);
-        // 该组项数
-        int cnt = 0;
-        for (auto& g : a.settings.groups)
-            if (g.uiGroup == kGroups[i]) cnt = (int)g.items.size();
 
         if (on) {
             r.fill(nx + 8, ny, nw - 16, 29, t.Card, 6);
@@ -260,9 +269,8 @@ void drawSettings(App& a) {
             r.text(i18n::translate(kGroups[i]).c_str(), nx + 34, ny + 19, 11.5f,
                    on ? t.Ink : t.Ink3, on ? FW::Medium : FW::Regular, Align::Left, 0,
                    /*raw=*/true);
-        char c[8];
-        snprintf(c, sizeof c, "%d", cnt);
-        r.text(c, nx + nw - 22, ny + 19, 10, on ? t.LimeInk : t.Faint, FW::Regular, Align::Right);
+        // 项数不显示（2026-12-07 用户要求）：导航里每个分组右边的数字是冗余的 ——
+        // 点进去就知道有几项，那个数字只是噪声，还占导航宽度。
 
         a.hit("set-group", nx + 8, ny, nw - 16, 29, Act::SetGroup, i, kGroups[i]);
         ny += 31;
@@ -291,9 +299,6 @@ void drawSettings(App& a) {
     r.fill(mx, 58, mw, 44, t.Bg);
     r.hline(mx, 101.5f, mw, t.Line2);
     r.text(a.st.setGroup.c_str(), mx + 18, 78, 13, t.Ink, FW::Medium);
-    r.text("修改后立即生效，无需重启", mx + 18 + r.textWidth(a.st.setGroup.c_str(), 13, FW::Medium) + 10,
-           78, 10.5f, t.Faint, FW::Regular);
-
     // 导出 / 重置
     float bx = mx + mw - 18;
     bx -= 64;
@@ -333,12 +338,8 @@ void drawSettings(App& a) {
         if (cy + 36 > 102 && cy < layout::StatusY) {
             r.fill(mx, cy, mw, 36, t.Sunken);
             r.text(i18n::translate(g.uiGroup).c_str(), innerX, cy + 23, 11, t.Ink2, FW::Medium, Align::Left, 0, /*raw=*/true);
-            char c[8];
-            snprintf(c, sizeof c, "%d", (int)shown.size());
-            float cwid = r.textWidth(c, 10, FW::Regular) + 10;
-            r.fill(mx + mw - 18 - cwid, cy + 11, cwid, 15, t.Card, 3);
-            r.stroke(mx + mw - 18 - cwid, cy + 11, cwid, 15, t.Line, 3, 1);
-            r.text(c, mx + mw - 18 - cwid * 0.5f, cy + 22, 10, t.Muted, FW::Regular, Align::Center);
+            // 项数框不显示（2026-12-07 用户要求）：分组标题右边那个带框的数字
+            // 与实际行数重复 —— 往下看就是那几行，标数字只是噪声。
         }
         cy += 36;
 
@@ -435,38 +436,52 @@ void drawSettings(App& a) {
                     a.st.langMenuX = bx;
                     a.st.langMenuY = cy + 44;
                 } else if (it.type == "bool") {
+                } else if (it.type == "bool") {
                     bool on = (it.value == "true");
                     drawSwitch(r, cxRight - 34, cy + 19, on, disabled);
-                    a.hit("sw", cxRight - 34, cy + 16, 34, 25, Act::SetBool, 0, it.key);
                 } else if (it.type == "enum") {
                     int n = (int)it.options.size();
-                    if (n <= 3 && n > 0) {
+                    // 最多 5 段：ui.theme 现在有 5 个选项
+                    // （明亮 / 暗黑 / 深蓝 / 暖沙 / 跟随系统）。原来上限是 3 ——
+                    // 超过就退化成纯文字，加了两款皮肤后主题行会只剩一行字。
+                    if (n <= 5 && n > 0) {
                         // 选项**显示名**用中文，存的仍然是英文值（off/changed/full…）。
                         // 值参与 Rust 侧逻辑和配置导出，不能改；中文只影响界面。
                         std::vector<std::string> lbl;
                         lbl.reserve((size_t)n);
                         for (int i = 0; i < n; i++)
                             lbl.push_back(enumLabel(it.key, it.options[(size_t)i]));
-                        const char* labels[4] = {"", "", "", ""};
-                        for (int i = 0; i < n && i < 4; i++) labels[i] = lbl[(size_t)i].c_str();
+                        const char* labels[5] = {"", "", "", "", ""};
+                        for (int i = 0; i < n && i < 5; i++) labels[i] = lbl[(size_t)i].c_str();
 
-                        // 宽度按最长的中文标签算：写死 132 时「仅变化文件」会被挤爆
-                        float maxLblW = 0;
-                        for (int i = 0; i < n; i++)
-                            maxLblW = std::max(maxLblW, r.textWidth(labels[i], 11, FW::Bold));
-                        float sw = std::max(132.0f, maxLblW * (float)n + 16.0f);
-                        sw = std::min(sw, innerW * 0.55f);
+                        // 宽度按**文字实际宽度**算：drawSeg3 内部按文字长短分配各段，
+                        // 所以这里给它"文字总宽 + 内边距"就够，不再用 innerW*0.55 硬压
+                        // —— 那样 5 段时「跟随系统」会被压到贴边。
+                        float sw = measureSegWidth(r, labels, n, 132.0f);
+                        sw = std::min(sw, innerW);   // 别超出内容区
                         const float sh = 25;
 
                         int sel = 0;
                         for (int i = 0; i < n; i++)
                             if (it.options[(size_t)i] == it.value) sel = i;
-                        drawSeg3(r, cxRight - sw, cy + 16, sw, sh, labels, n, sel, disabled);
-                        // 每段单独登记命中，arg = 目标选项索引
-                        float segW = sw / (float)n;
+                        // 右端内收 6px：原来贴着内容区右缘（距卡片边 18px），
+                        // 「跟随系统」看起来像被切掉一角。
+                        const float segX = cxRight - 6 - sw;
+                        drawSeg3(r, segX, cy + 16, sw, sh, labels, n, sel, disabled);
+                        // 每段单独登记命中。段宽必须与 drawSeg3 内部一致（按文字比例），
+                        // 否则点击位置会和看到的按钮错位。
+                        float want[8] = {0};
+                        float wsum = 0;
+                        for (int i = 0; i < n && i < 8; i++) {
+                            want[i] = r.textWidth(labels[i], 11, FW::Bold) + 32.0f;
+                            wsum += want[i];
+                        }
+                        if (wsum <= 0.0f) wsum = 1.0f;
+                        float hx = segX;
                         for (int i = 0; i < n; i++) {
-                            a.hit("seg", cxRight - sw + segW * i, cy + 16, segW, sh, Act::SetEnum, i,
-                                  it.key);
+                            const float segW2 = want[i] * (sw / wsum);
+                            a.hit("seg", hx, cy + 16, segW2, sh, Act::SetEnum, i, it.key);
+                            hx += segW2;
                         }
                     } else {
                         const std::string disp = enumLabel(it.key, it.value);

@@ -264,8 +264,8 @@ winget install --id JRSoftware.InnoSetup -e
 
 ```powershell
 # 方式一：打标签推送（推荐，Release 标题/附件名都用这个版本号）
-git tag v0.1.16
-git push origin v0.1.16
+git tag v0.2.3
+git push origin v0.2.3
 
 # 方式二：Actions 页手动 Run workflow，勾选 make_release
 ```

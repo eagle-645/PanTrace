@@ -424,7 +424,7 @@ struct AppState {
     /// 页面切换动画起始时间（GetTickCount64，0 = 没有正在进行的动画）
     int64_t navAnimStart = 0;
 
-    std::string setGroup = "扫描与频率";
+    std::string setGroup = "基础设置";
     float setScroll = 0;
 
     // 交互反馈

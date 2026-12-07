@@ -240,7 +240,11 @@ struct Hit {
 void drawSwitch(Renderer& r, float x, float y, bool on, bool disabled = false);
 // 三段控件（每段宽 w/3）
 void drawSeg3(Renderer& r, float x, float y, float w, float h, const char* const* labels, int n,
-              int sel, bool disabled = false);
+              int sel, bool disabled);
+
+/// 按各段文字宽度算出分段控件应占的总宽（不再用 w/n 平均分）。
+/// minW: 最小宽度托底，避免段数少时控件太窄。
+float measureSegWidth(Renderer& r, const char* const* labels, int n, float minW);
 // 主按钮 / 次按钮 / 文字按钮
 void drawBtnPrimary(Renderer& r, float x, float y, float w, float h, const char* label,
                     bool hover);

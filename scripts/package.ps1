@@ -34,7 +34,7 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     # Version comes from Cargo.toml so there is a single source of truth
-    $ver = "0.1.16"
+    $ver = "0.2.3"
     $cargo = Join-Path $root "rust\Cargo.toml"
     if (Test-Path $cargo) {
         $m = Select-String -Path $cargo -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1

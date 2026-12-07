@@ -1176,6 +1176,35 @@ void drawSwitch(Renderer& r, float x, float y, bool on, bool disabled) {
                                                   : (SkColor)0xFFF7F8FA);
 }
 
+// 分段控件的**按文字宽度分配**：
+//
+// 以前是 w / n 平均分 —— 5 段时每段等宽，但「明亮」2 字、「跟随系统」4 字，
+// 结果短词两侧留白过多、长词几乎贴满边框，字距看着杂乱。
+//
+// 现在每段的宽度 = 该段文字宽 + 两侧等量内边距，文字居中。
+// 这样无论各段长短，视觉留白都一样。
+static void segWidths(Renderer& r, const char* const* labels, int n, float pad, float* ws) {
+    // 中文宽字（≥3 字）额外给一点余量：4 字的「跟随系统」和 2 字的「明亮」
+    // 用同一套 pad 时，长词看起来还是偏挤（字形本身占满）。
+    // 按字数补 4px/字，超出 2 字的部分累加。
+    for (int i = 0; i < n; i++) {
+        const float tw = r.textWidth(labels[i], 11, FW::Bold);
+        // 用文字宽度估字数：单字约 11px
+        const float chars = tw / 11.0f;
+        const float extra = chars > 2.0f ? (chars - 2.0f) * 4.0f : 0.0f;
+        ws[i] = tw + pad * 2.0f + extra;
+    }
+}
+
+/// 按各段文字算出控件应占的总宽（调用方用它决定控件宽，而不是写死百分比）。
+float measureSegWidth(Renderer& r, const char* const* labels, int n, float minW) {
+    float ws[8] = {0};
+    segWidths(r, labels, n, 16.0f, ws);   // 13 是每段单侧内边距
+    float sum = 0;
+    for (int i = 0; i < n && i < 8; i++) sum += ws[i];
+    return std::max(sum, minW);
+}
+
 void drawSeg3(Renderer& r, float x, float y, float w, float h, const char* const* labels, int n,
               int sel, bool disabled) {
     const Theme& t = r.t();
@@ -1183,18 +1212,32 @@ void drawSeg3(Renderer& r, float x, float y, float w, float h, const char* const
     r.fill(x, y, w, h, dim(t.Sunken, k), 5);
     r.stroke(x, y, w, h, dim(t.Line, k), 5, 1);
 
-    float segW = w / (float)n;
+    // 先按文字宽算出各段"期望宽度"，再按比例摊到实际总宽 w 上。
+    // 这样即使调用方给了比期望更窄的宽度，也还是按文字长短比例缩，
+    // 而不是把长词压到贴边。
+    float want[8] = {0};
+    segWidths(r, labels, n, 16.0f, want);
+    float sum = 0;
+    for (int i = 0; i < n && i < 8; i++) sum += want[i];
+    if (sum <= 0.0f) sum = 1.0f;
+    const float scale = w / sum;
+
+    float sx = x;
     for (int i = 0; i < n; i++) {
-        float sx = x + segW * i;
+        const float segW = want[i] * scale;
         if (i == sel) {
             r.fill(sx + 1, y + 1, segW - 2, h - 2, dim(t.Card3, k), 4);
-            r.text(labels[i], sx + segW * 0.5f, y + h * 0.5f + 4, 11, dim(t.LimeInk, k), FW::Bold,
-                   Align::Center);
+            // 选中段**不用 Bold** —— 4 字的「跟随系统」加粗后会明显比
+            // 2 字的其它段更挤，5 段字重不一致看起来像排版坏了。
+            // 改成 Medium + 更实的底色来区分选中态。
+            r.text(labels[i], sx + segW * 0.5f, y + h * 0.5f + 3.8f, 11, dim(t.LimeInk, k),
+                   FW::Medium, Align::Center);
         } else {
-            r.text(labels[i], sx + segW * 0.5f, y + h * 0.5f + 4, 11, dim(t.Ink3, k), FW::Regular,
+            r.text(labels[i], sx + segW * 0.5f, y + h * 0.5f + 3.8f, 11, dim(t.Ink3, k), FW::Regular,
                    Align::Center);
         }
         if (i > 0) r.vline(sx, y + 4, h - 8, dim(t.Line, k));
+        sx += segW;
     }
 }
 

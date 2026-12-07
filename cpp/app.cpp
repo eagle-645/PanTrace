@@ -2816,7 +2816,7 @@ void App::onClick(float x, float y) {
                 refreshSettings();
                 // 从侧栏「扫描范围」块点进来的：直接定位到扫描根所在分组
                 if (it->sarg == "scan") {
-                    st.setGroup = "扫描与频率";
+                    st.setGroup = "扫描与频率";   // 从「扫描范围」块进来 → 定位到扫描组
                     st.setScroll = 0;
                 }
                 break;
@@ -3750,6 +3750,7 @@ void App::refreshSettings() {
     if (js.empty()) return;
     Json j = Json::parse(js);
 
+
     settings.groups.clear();
     const Json& gs = j["groups"];
     for (size_t i = 0; i < gs.size(); i++) {
@@ -4456,8 +4457,9 @@ int App::importSettingsFrom(const std::string& path, std::string& report) {
     refreshSummary();
     for (auto& g : settings.groups) {
         for (auto& s : g.items) {
-            if (s.key == "ui.theme" && s.value == "dark") applySkin(Skin::Dark);
-            if (s.key == "ui.theme" && s.value == "light") applySkin(Skin::Light);
+                // 5 个值都要认（原来只处理 dark/light，导致导入配置时
+                // 深蓝/暖沙/跟随系统被静默忽略）
+                if (s.key == "ui.theme") applySkin(skinFromKey(s.value.c_str()));
         }
     }
 
@@ -4676,8 +4678,9 @@ void App::setSetting(const std::string& key, const std::string& value, SettingIt
             item->errorMsg.clear();
         }
         if (key == "ui.theme") {
-            if (value == "dark") applySkin(Skin::Dark);
-            else if (value == "light") applySkin(Skin::Light);
+        // 5 个值全认：skinFromKey 覆盖 light/dark/navy/sand/system，
+        // 原来只处理 dark/light，选深蓝/暖沙/跟随系统等于点了没反应。
+        applySkin(skinFromKey(value.c_str()));
         }
         refreshSettings();
         // 分组折叠相关的两项会改变列表的默认折叠 / 预览行数：改完立刻按新值

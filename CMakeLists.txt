@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-# 项目版本与 rust/Cargo.toml 保持一致（当前 0.1.16）。
-project(PanTrace VERSION 0.1.16 LANGUAGES CXX)
+# 项目版本与 rust/Cargo.toml 保持一致（当前 0.2.3）。
+project(PanTrace VERSION 0.2.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
