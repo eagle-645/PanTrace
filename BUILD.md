@@ -219,12 +219,16 @@ cd "<ROOT>"
 | 产物 | 类型 | 说明 |
 |---|---|---|
 | `PanTrace-<ver>-setup.exe` | **单文件安装程序** | Inno Setup 6 编译；装到 `%LOCALAPPDATA%\Programs\PanTrace`，免 UAC；进开始菜单 + 可卸载 |
-| `PanTrace-<ver>-portable.zip` | **解压即用（多文件）** | 扁平目录：exe / config / README / LICENSE + 空 `data\`、`log\`；解压就能跑，不写注册表 |
+| `PanTrace-<ver>-portable.zip` | **解压即用（多文件）** | 单一顶层目录 `PanTrace\`：exe / config / README / LICENSE + 空 `data\`、`log\`；解压就能跑，不写注册表 |
 
 **注意**：
 - 版本号从 `rust/Cargo.toml` 读，改版本只需改那一处
+- **便携版 zip 内只有一层 `PanTrace\`**（0.2.4 起）：解压后是 `PanTrace\PanTrace.exe`，
+  不是散落的裸文件。实现用 .NET `ZipFile.CreateFromDirectory` 压 `dist-portable\`
+  （里面只有 `PanTrace\` 一个子目录）。**不要用 `Compress-Archive -Path <文件夹>`**，
+  它会把目录压成空壳条目（每个文件带尾部 `/`，解压出来是空目录）
 - `fonts\` **默认不打进解压包**（48 MB 子集字体）——界面已默认系统字体，需要像素级对齐时才 `-IncludeFonts`
-- 解压包里 `data\.keep` / `log\.keep` 是占位文件：`Compress-Archive` 会丢弃空目录，
+- 解压包里 `data\.keep` / `log\.keep` 是占位文件：压缩会丢弃空目录，
   没有它们的话解压出来看不到 `data\`、`log\`
 - 安装包的卸载**保留 `data\index.db`**（用户资产），只清 `log\`
 
@@ -264,8 +268,8 @@ winget install --id JRSoftware.InnoSetup -e
 
 ```powershell
 # 方式一：打标签推送（推荐，Release 标题/附件名都用这个版本号）
-git tag v0.2.3
-git push origin v0.2.3
+git tag v0.2.4
+git push origin v0.2.4
 
 # 方式二：Actions 页手动 Run workflow，勾选 make_release
 ```
@@ -276,6 +280,9 @@ CI 里的实现（`.github/workflows/build.yml`）：
 - 用 runner 自带的 `gh` CLI，不引第三方 action
 - **已存在 Release 时不再 create**，改成 `gh release upload --clobber`（可重复跑）
 - 附件名与本地 `package.ps1` 完全一致：`PanTrace-<ver>-setup.exe` / `-portable.zip`
+- **Actions 产物拆成两个独立 artifact**（0.2.4 起）：`PanTrace-setup` 和
+  `PanTrace-portable`。以前是单个 `PanTrace-packages`，下载后要再解一次；
+  现在点哪个下哪个，都是独立文件
 - 顶部 `permissions: contents: write` 是必须的，否则 gh 403
 > `installer/ChineseSimplified.isl` 是从 Inno 官方仓库取的简体中文语言包
 > （Inno 自带包里没有中文）。如果想换成英文向导，删掉 `.iss` 里的 `[Languages]` 段即可。

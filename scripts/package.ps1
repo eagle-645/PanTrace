@@ -34,7 +34,7 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     # Version comes from Cargo.toml so there is a single source of truth
-    $ver = "0.2.3"
+    $ver = "0.2.4"
     $cargo = Join-Path $root "rust\Cargo.toml"
     if (Test-Path $cargo) {
         $m = Select-String -Path $cargo -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -48,24 +48,27 @@ try {
 
     # Stage tree for the portable build.
     #
-    # Layout is deliberately flat (exe / config / README side by side, plus empty
-    # data\ and log\) because the program treats "directory containing the exe"
-    # as the app root when resolving config.json and data\log.
+    # The zip contains ONE top-level folder named PanTrace\ that holds
+    # exe / config / README side by side, plus empty data\ and log\. The program
+    # treats "directory containing the exe" as the app root, so one extra level
+    # is safe as long as config.json and data\ stay next to the exe.
+    # This keeps unzip tidy: no loose files scattered into the target folder.
     $stage = Join-Path $root "dist-portable"
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    $appDir = Join-Path $stage "PanTrace"
+    New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 
-    Copy-Item "PanTrace.exe" $stage
-    Copy-Item "config.json" $stage
-    Copy-Item "README.md" $stage
-    if (Test-Path "LICENSE") { Copy-Item "LICENSE" $stage }
+    Copy-Item "PanTrace.exe" $appDir
+    Copy-Item "config.json" $appDir
+    Copy-Item "README.md" $appDir
+    if (Test-Path "LICENSE") { Copy-Item "LICENSE" $appDir }
     # fonts\ is NOT bundled by default. The UI now defaults to the system font
     # (Microsoft YaHei UI), and those subset fonts are ~48 MB -- including them
     # would turn a 2.7 MB portable package into a 43 MB one for no benefit.
     # Pass -IncludeFonts only if you specifically want the design font shipped.
     if ($IncludeFonts -and (Test-Path "fonts")) {
-        Copy-Item "fonts" (Join-Path $stage "fonts") -Recurse
-        $fb = [math]::Round((Get-ChildItem (Join-Path $stage "fonts") -Recurse -File |
+        Copy-Item "fonts" (Join-Path $appDir "fonts") -Recurse
+        $fb = [math]::Round((Get-ChildItem (Join-Path $appDir "fonts") -Recurse -File |
                              Measure-Object Length -Sum).Sum / 1MB, 1)
         Write-Host "    bundled fonts: $fb MB"
     }
@@ -73,16 +76,22 @@ try {
     # in each one. Without it the portable zip would ship with no data\ or log\,
     # and the program would have to create them on first run (it can, but users
     # would wonder why the folder listing looks different from the installer).
-    New-Item -ItemType Directory -Force -Path (Join-Path $stage "data") | Out-Null
-    New-Item -ItemType Directory -Force -Path (Join-Path $stage "log") | Out-Null
-    Set-Content -Path (Join-Path $stage "data\.keep") -Value "database lives here" -Encoding ascii
-    Set-Content -Path (Join-Path $stage "log\.keep") -Value "logs rotate here" -Encoding ascii
+    New-Item -ItemType Directory -Force -Path (Join-Path $appDir "data") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $appDir "log") | Out-Null
+    Set-Content -Path (Join-Path $appDir "data\.keep") -Value "database lives here" -Encoding ascii
+    Set-Content -Path (Join-Path $appDir "log\.keep") -Value "logs rotate here" -Encoding ascii
 
-    # Portable zip: multi-file archive, NOT a self-extracting single exe
+    # Portable zip: multi-file archive, NOT a self-extracting single exe.
+    # Use .NET ZipFile.CreateFromDirectory on the STAGE dir (which contains only
+    # the PanTrace\ subfolder). This yields a single top-level PanTrace\ folder
+    # with real files inside. Compress-Archive -Path <folder> was tried first but
+    # it stored the folder itself as empty directory entries -- broken archive.
     if ($Only -eq "both" -or $Only -eq "portable") {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = Join-Path $root "PanTrace-$ver-portable.zip"
         if (Test-Path $zip) { Remove-Item $zip -Force }
-        Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stage, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
         $mb = [math]::Round((Get-Item $zip).Length / 1MB, 2)
         Write-Host "==> portable: PanTrace-$ver-portable.zip  ($mb MB)"
     }

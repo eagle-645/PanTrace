@@ -292,7 +292,7 @@ jobs:
             ./scripts/package.ps1
           }
 
-          $ver = "0.2.3"
+          $ver = "0.2.4"
           $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
                Select-Object -First 1
           if ($m) { $ver = $m.Matches[0].Groups[1].Value }
@@ -307,21 +307,30 @@ jobs:
             Write-Warning "本次没有安装包（ISCC 不可用），只有解压即用"
           }
 
-      - name: 上传产物（安装包 + 解压即用）
+      # ── 上传产物：安装包与解压即用版分成两个独立 artifact ──
+      # 以前两者合成一个 PanTrace-packages，下载时会在外面套一层 zip，
+      # 用户要再解一次才能拿到安装程序。拆开后 Actions 页面显示两个独立
+      # 下载项：点安装包就直接得到 .exe，点便携版就得到 .zip。
+      - name: 上传安装包（单独一项）
         uses: actions/upload-artifact@v4
         with:
-          name: PanTrace-packages
-          # 两个文件一起传；setup.exe 缺失时通配会自然忽略，不会让整个步骤失败
-          path: |
-            PanTrace-*-setup.exe
-            PanTrace-*-portable.zip
+          name: PanTrace-setup
+          path: PanTrace-*-setup.exe
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: 上传解压即用版（单独一项）
+        uses: actions/upload-artifact@v4
+        with:
+          name: PanTrace-portable
+          path: PanTrace-*-portable.zip
           retention-days: 30
           if-no-files-found: warn
 
       # ── GitHub Release：把两个安装包挂到「发布」页，用户点一下就能单独下载
       #
       # 触发（二选一）：
-      #   · 推 v* 标签：git tag v0.2.3 && git push origin v0.2.3
+      #   · 推 v* 标签：git tag v0.2.4 && git push origin v0.2.4
       #   · 手动触发时勾选 make_release
       #
       # 用 runner 自带的 gh CLI，不引第三方 action（少一个供应链依赖）。
@@ -332,12 +341,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ver = "0.2.3"
+          $ver = "0.2.4"
           $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
                Select-Object -First 1
           if ($m) { $ver = $m.Matches[0].Groups[1].Value }
 
-          # 标签名优先（refs/tags/v0.2.3 → v0.2.3）；手动触发就用 v<版本>
+          # 标签名优先（refs/tags/v0.2.4 → v0.2.4）；手动触发就用 v<版本>
           $tag = "${{ github.ref_name }}"
           if (!($tag -like 'v*')) { $tag = "v$ver" }
 
@@ -384,7 +393,7 @@ jobs:
         shell: pwsh
         run: |
           $hit = '${{ steps.skia-cache.outputs.cache-hit }}'
-          $ver = "0.2.3"
+          $ver = "0.2.4"
           $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
                Select-Object -First 1
           if ($m) { $ver = $m.Matches[0].Groups[1].Value }
@@ -409,9 +418,13 @@ jobs:
           | 产物 | 说明 | 大小 |
           |---|---|---|
           | `PanTrace-$ver-setup.exe` | **单文件安装程序**：双击安装，进开始菜单 + 可卸载 | $setupMb |
-          | `PanTrace-$ver-portable.zip` | **解压即用**：解压到任意目录（U 盘也行）直接跑 | $zipMb |
+          | `PanTrace-$ver-portable.zip` | **解压即用**：解压出一个 `PanTrace\` 文件夹，进去双击 exe 即用 | $zipMb |
 
           > 两者内容一致，按使用习惯二选一。安装版会写注册表（卸载用），便携版不会。
+          > 便携版 zip 内只有一层 `PanTrace\`，不会把文件散一地。
           > 索引数据库在程序目录的 `data\` 下，卸载时**保留**（属于用户数据）。
-
-          "@ >> $env:GITHUB_STEP_SUMMARY
+          >
+          > **下载方式**：Actions 页面左侧 Artifacts 里现在有两个独立项
+          > （`PanTrace-setup` 和 `PanTrace-portable`），点哪个下哪个，不再套一层 zip；
+          > 仓库 Releases 页面也是两个独立附件。
+"@ >> $env:GITHUB_STEP_SUMMARY

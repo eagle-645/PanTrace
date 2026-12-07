@@ -1,4 +1,4 @@
-# 盘迹 PanTrace · v0.2.3
+# 盘迹 PanTrace · v0.2.4
 
 > Windows 文件变更监控工具 · 单进程 · C++ Skia 软件光栅 + Rust 后端 · 零网络请求
 > **完全开源（MIT）**，欢迎贡献。
@@ -81,17 +81,18 @@ Actions 每次构建会产出**两种发布物**，内容一致，按使用习�
 | 产物 | 类型 | 适合谁 | 行为 |
 |---|---|---|---|
 | `PanTrace-<版本>-setup.exe` | **单文件安装程序** | 想正常"安装"的用户 | 双击运行 → 选目录 → 开始菜单/桌面快捷方式；卸载走系统「应用和功能」 |
-| `PanTrace-<版本>-portable.zip` | **解压即用（多文件）** | 想放 U 盘、不想动系统的用户 | 解压到任意目录 → 双击 `PanTrace.exe` 即用；不写注册表 |
+| `PanTrace-<版本>-portable.zip` | **解压即用（多文件）** | 想放 U 盘、不想动系统的用户 | 解压出一个 `PanTrace\` 文件夹 → 进去双击 `PanTrace.exe`；不写注册表 |
 
-两者的目录结构一样：
+两者解压/安装后的目录结构一样（**便携版 zip 内只有一层 `PanTrace\` 目录**，不会把文件散一地）：
 
 ```
-PanTrace.exe
-config.json
-README.md
-LICENSE
-data\      ← 索引库（首次启动自动创建）
-log\       ← 运行日志
+PanTrace\
+├── PanTrace.exe
+├── config.json
+├── README.md
+├── LICENSE
+├── data\      ← 索引库（首次启动自动创建）
+└── log\       ← 运行日志
 ```
 
 > 安装版默认装到 `%LOCALAPPDATA%\Programs\PanTrace`（免 UAC，普通用户可装）。
@@ -211,8 +212,8 @@ GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大�
    → 打标签推送即自动发布：
 
    ```powershell
-   git tag v0.2.3            # 版本号与 rust/Cargo.toml 保持一致
-   git push origin v0.2.3
+   git tag v0.2.4            # 版本号与 rust/Cargo.toml 保持一致
+   git push origin v0.2.4
    ```
 
    也可在 Actions 里手动触发并勾选 `make_release`。
@@ -220,10 +221,15 @@ GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大�
    | 附件 | 类型 | 用法 |
    |---|---|---|
    | `PanTrace-<版本>-setup.exe` | 单文件安装程序 | 双击安装 → 开始菜单 + 桌面快捷方式；卸载走「应用和功能」 |
-   | `PanTrace-<版本>-portable.zip` | 解压即用（多文件） | 解压到任意目录，双击 `PanTrace.exe` 即用；不写注册表 |
+   | `PanTrace-<版本>-portable.zip` | 解压即用（多文件） | 解压出一个 `PanTrace\` 文件夹，进去双击 `PanTrace.exe`；不写注册表 |
 
-2. **Actions → 对应 run → Artifacts → `PanTrace-packages`**（每次构建都有，含同样的两个文件；
-   Artifacts 下载下来仍是 zip，需要解开）
+2. **Actions → 对应 run → 页面底部 Artifacts**，这里有**两个独立下载项**：
+
+   - `PanTrace-setup` → 下载直接得到 `.exe`（不再套一层 zip）
+   - `PanTrace-portable` → 下载直接得到便携版 `.zip`
+
+   > 旧版是单个 `PanTrace-packages`（里面装着两个文件，下载后要再解一次）。
+   > 0.2.4 起拆成两个独立 artifact，点哪个下哪个。
 
 CI 装 Inno Setup 6 有三档降级：**已装好** → **winget 装** → **直接下载官方安装包静默装**。
 三档都失败也不致命 —— 那次只出解压包，步骤里会有 Warning，Release 少一个附件但 CI 不会红。
