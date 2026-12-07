@@ -427,4 +427,4 @@ jobs:
           > **下载方式**：Actions 页面左侧 Artifacts 里现在有两个独立项
           > （`PanTrace-setup` 和 `PanTrace-portable`），点哪个下哪个，不再套一层 zip；
           > 仓库 Releases 页面也是两个独立附件。
-"@ >> $env:GITHUB_STEP_SUMMARY
+          "@ >> $env:GITHUB_STEP_SUMMARY
