@@ -64,6 +64,24 @@ impl Ctx {
 
 static CTX: OnceLock<Mutex<Ctx>> = OnceLock::new();
 
+/// 读一个数值型设置（供内部模块用，不作为 FFI 导出）。
+///
+/// 为什么要这个：scan.rs 在扫描过程中要知道"快照总量上限"，但它拿不到
+/// C++ 传进来的值，只能从全局 ctx 读。
+pub fn setting_u64(key: &str, default: u64) -> u64 {
+    let Ok(c) = ctx().lock() else { return default };
+    c.values
+        .get(key)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+/// 读一个布尔型设置（同上）。
+pub fn setting_bool(key: &str, default: bool) -> bool {
+    let Ok(c) = ctx().lock() else { return default };
+    c.values.get(key).map(|v| v == "true").unwrap_or(default)
+}
+
 fn ctx() -> &'static Mutex<Ctx> {
     CTX.get_or_init(|| Mutex::new(Ctx::new()))
 }
@@ -1586,6 +1604,199 @@ pub extern "C" fn pt_get_report_size() -> i32 {
     })
 }
 
+/// 内容差异（分页前先问大小）。
+///
+/// 参数 `change_id` 是 changes 表主键 —— 差异是"某一次变更"的属性，
+/// 不是文件的属性（同一文件可能有好几条变更，各自的旧版本不同）。
+///
+/// 返回 JSON：`{"status":"...","added":N,"removed":N,"truncated":bool,"lines":[...]}`
+#[no_mangle]
+pub extern "C" fn pt_get_diff_size(change_id: i64) -> i32 {
+    guard(|| build_diff_json(change_id).map(|x| x.len() as i32).unwrap_or(0))
+}
+
+#[no_mangle]
+pub extern "C" fn pt_get_diff(change_id: i64, buf: *mut c_char, cap: i32) -> i32 {
+    guard(|| {
+        let Ok(x) = build_diff_json(change_id) else {
+            return -3;
+        };
+        let bytes = x.as_bytes();
+        let n = (cap.max(0) as usize).min(bytes.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
+        }
+        n as i32
+    })
+}
+
+fn build_diff_json(change_id: i64) -> Result<String, String> {
+    let Ok(c) = ctx().lock() else {
+        return Err("锁失败".into());
+    };
+    let Some(db) = c.db.as_ref() else {
+        return Err("库未就绪".into());
+    };
+
+    let (path, kind, prev_hash) = db
+        .conn
+        .query_row(
+            "SELECT new_path, kind, COALESCE(prev_hash,'') FROM changes WHERE id=?1",
+            [change_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .map_err(|e| format!("变更不存在：{}", e))?;
+
+    if !crate::snapshot::is_text(&path) {
+        return Ok(r#"{"status":"binary","added":0,"removed":0,"truncated":false,"lines":[]}"#
+            .to_string());
+    }
+
+    // 旧内容：从快照读
+    let old_text = if prev_hash.is_empty() {
+        None
+    } else {
+        crate::snapshot::read(db, &prev_hash).and_then(|b| String::from_utf8(b).ok())
+    };
+    // 新内容：删除类文件磁盘上已经没了
+    let kind_deleted = kind == 3;
+    let new_text = if kind_deleted {
+        None
+    } else {
+        std::fs::read(&path).ok().and_then(|b| String::from_utf8(b).ok())
+    };
+
+    let status = match (&old_text, &new_text) {
+        (Some(_), Some(_)) => "ok",
+        (None, Some(_)) if kind_deleted => "deleted",
+        (None, Some(_)) => "noold",
+        (Some(_), None) if kind_deleted => "ok",
+        _ => "noold",
+    };
+
+    let (o, n) = match (old_text.as_deref(), new_text.as_deref()) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => (a, ""),
+        (None, Some(b)) => ("", b),
+        (None, None) => {
+            return Ok(format!(
+                r#"{{"status":"{}","added":0,"removed":0,"truncated":false,"lines":[]}}"#,
+                status
+            ))
+        }
+    };
+
+    let d = crate::diffline::diff_text(o, n);
+    let real = if status == "ok" && d.added == 0 && d.removed == 0 {
+        "empty"
+    } else {
+        status
+    };
+
+    let mut x = String::with_capacity(4096 + d.lines.len() * 80);
+    x.push_str(&format!(
+        r#"{{"status":"{}","added":{},"removed":{},"truncated":{},"lines":["#,
+        real, d.added, d.removed, d.truncated
+    ));
+    for (i, l) in d.lines.iter().enumerate() {
+        if i > 0 {
+            x.push(',');
+        }
+        x.push_str(&format!(
+            r#"{{"k":{},"o":{},"n":{},"t":"{}"}}"#,
+            l.kind,
+            l.old_no,
+            l.new_no,
+            crate::json_out::esc(&l.text)
+        ));
+    }
+    x.push_str("]}");
+    Ok(x)
+}
+
+/// 规则测试器：给一个路径，返回命中哪些规则、最终判定成什么。
+///
+/// 返回 JSON：`{verdict, rule_id, blacklist, high_ext, catalog, hits:[{id,pattern,verdict}]}`
+/// `hits` 是**所有**命中的规则（不只最终生效那条），用户能看出覆盖关系。
+#[no_mangle]
+pub extern "C" fn pt_test_rule(path: *const c_char, buf: *mut c_char, cap: i32) -> i32 {
+    guard(|| {
+        let p = cstr_to_string(path);
+        if p.trim().is_empty() {
+            set_err("路径为空");
+            return -5;
+        }
+        let Ok(c) = ctx().lock() else { return -99 };
+        let Some(db) = c.db.as_ref() else { return -2 };
+
+        let rules = match crate::rules::load_rules(&db.conn) {
+            Ok(r) => r,
+            Err(e) => {
+                set_err(format!("读规则失败：{}", e));
+                return -3;
+            }
+        };
+
+        let mut hits: Vec<&crate::rules::Rule> = rules
+            .iter()
+            .filter(|r| crate::rules::wildcard_match(&r.pattern, &p))
+            .collect();
+        hits.sort_by_key(|r| std::cmp::Reverse(rank_of(&r.verdict)));
+
+        let (verdict, rule_id) = crate::rules::judge(&p, &rules);
+
+        let bl = crate::rules::BlackList::from_values(&c.values);
+        let jc = crate::rules::JudgeCfg::from_values(&c.values);
+        let blacklist = bl.matches(&p);
+        let high_ext = jc.is_high_risk_ext(&p);
+        let catalog = crate::rules::JudgeCfg::is_catalog_path(&p);
+
+        let mut x = String::with_capacity(512);
+        x.push_str(&format!(
+            r#"{{"verdict":"{}","rule_id":{},"blacklist":{},"high_ext":{},"catalog":{},"hits":["#,
+            crate::json_out::esc(&verdict),
+            rule_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            blacklist,
+            high_ext,
+            catalog
+        ));
+        for (i, r) in hits.iter().enumerate() {
+            if i > 0 {
+                x.push(',');
+            }
+            x.push_str(&format!(
+                r#"{{"id":{},"pattern":"{}","verdict":"{}"}}"#,
+                r.id,
+                crate::json_out::esc(&r.pattern),
+                crate::json_out::esc(&r.verdict)
+            ));
+        }
+        x.push_str("]}");
+
+        let bytes = x.as_bytes();
+        let n = (cap.max(0) as usize).min(bytes.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
+        }
+        n as i32
+    })
+}
+
+fn rank_of(v: &str) -> i32 {
+    match v {
+        "high" => 3,
+        "mid" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
 /// 取文件详情。
 ///
 /// 按 `file_id` 查，但**可能命中多行** —— 目录联接（`Program Files (x86)`
@@ -2044,10 +2255,52 @@ pub extern "C" fn pt_export_report(path: *const c_char, kind: i32) -> i32 {
         };
 
         let result = (|| -> std::io::Result<i64> {
-            if kind == 1 {
-                write!(w, "{{\"rows\":[")?;
-            } else {
-                write!(w, "时间,类型,路径,大小,判定\r\n")?;
+            // kind: 0=CSV 1=JSON 2=HTML 3=Markdown
+            match kind {
+                1 => {
+                    write!(w, "{{\"rows\":[")?;
+                }
+                2 => {
+                    write!(
+                        w,
+                        "<!DOCTYPE html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+                         <title>盘迹 PanTrace 变更报告</title>\n<style>\
+                         body{{font-family:\"Microsoft YaHei UI\",sans-serif;margin:32px;\
+                         color:#12171E}}\n\
+                         h1{{font-size:20px;margin:0 0 4px}}\n\
+                         .meta{{color:#7A8694;font-size:12px;margin-bottom:20px}}\n\
+                         table{{border-collapse:collapse;width:100%;font-size:13px}}\n\
+                         th{{background:#F0F2F5;text-align:left;padding:8px 10px;\
+                         border-bottom:2px solid #DDE3EA}}\n\
+                         td{{padding:7px 10px;border-bottom:1px solid #E9EDF2}}\n\
+                         tr:hover td{{background:#F9FAFA}}\n\
+                         .high{{color:#D93A2B;font-weight:600}}\n\
+                         .mid{{color:#B87914;font-weight:600}}\n\
+                         .low{{color:#2E6BD6}}\n\
+                         </style></head><body>\n"
+                    )?;
+                    writeln!(w, "<h1>盘迹 PanTrace · 变更报告</h1>")?;
+                    writeln!(
+                        w,
+                        "<div class=\"meta\">共 {} 条 · 导出于 {}</div>",
+                        total,
+                        chrono_stamp()
+                    )?;
+                    writeln!(
+                        w,
+                        "<table><thead><tr><th>时间</th><th>类型</th><th>路径</th>\
+                         <th>大小</th><th>判定</th></tr></thead><tbody>"
+                    )?;
+                }
+                3 => {
+                    writeln!(w, "# 盘迹 PanTrace · 变更报告\n")?;
+                    writeln!(w, "共 {} 条，导出于 {}。\n", total, chrono_stamp())?;
+                    writeln!(w, "| 时间 | 类型 | 路径 | 大小 | 判定 |")?;
+                    writeln!(w, "|---|---|---|---|---|")?;
+                }
+                _ => {
+                    write!(w, "时间,类型,路径,大小,判定\r\n")?;
+                }
             }
             let mut written: i64 = 0;
             let mut offset: i32 = 0;
@@ -2072,6 +2325,35 @@ pub extern "C" fn pt_export_report(path: *const c_char, kind: i32) -> i32 {
                             r.size,
                             json_out::esc(&r.verdict)
                         )?;
+                    } else if kind == 2 {
+                        // HTML：判定等级映射到 CSS class，颜色在报告里也有意义
+                        let cls = match r.verdict.as_str() {
+                            "high" => "high",
+                            "mid" => "mid",
+                            _ => "low",
+                        };
+                        writeln!(
+                            w,
+                            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+                             <td class=\"{}\">{}</td></tr>",
+                            fmt_ts(r.ts),
+                            html_esc(r.kind.tag()),
+                            html_esc(&r.path),
+                            fmt_size(r.size),
+                            cls,
+                            html_esc(&r.verdict)
+                        )?;
+                    } else if kind == 3 {
+                        // Markdown：管道符必须转义，否则表格会被路径里的 | 撑破
+                        writeln!(
+                            w,
+                            "| {} | {} | {} | {} | {} |",
+                            fmt_ts(r.ts),
+                            r.kind.tag(),
+                            md_esc(&r.path),
+                            fmt_size(r.size),
+                            r.verdict
+                        )?;
                     } else {
                         write!(
                             w,
@@ -2087,8 +2369,14 @@ pub extern "C" fn pt_export_report(path: *const c_char, kind: i32) -> i32 {
                 }
                 offset = offset.saturating_add(PAGE);
             }
-            if kind == 1 {
-                write!(w, "]}}")?;
+            match kind {
+                1 => {
+                    write!(w, "]}}")?;
+                }
+                2 => {
+                    writeln!(w, "</tbody></table>\n</body></html>")?;
+                }
+                _ => {}
             }
             w.flush()?;
             Ok(written)
@@ -2109,6 +2397,72 @@ pub extern "C" fn pt_export_report(path: *const c_char, kind: i32) -> i32 {
             }
         }
     })
+}
+
+/// 毫秒时间戳 → "YYYY-MM-DD HH:MM"（报告用，省掉秒）
+fn fmt_ts(ms: i64) -> String {
+    let secs = ms / 1000;
+    let days = secs / 86400;
+    let tod = secs % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        y,
+        m,
+        d,
+        tod / 3600,
+        (tod % 3600) / 60
+    )
+}
+
+/// 字节数 → 人类可读大小
+fn fmt_size(n: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if n >= GB {
+        format!("{:.2} GB", n as f64 / GB as f64)
+    } else if n >= MB {
+        format!("{:.2} MB", n as f64 / MB as f64)
+    } else if n >= KB {
+        format!("{:.1} KB", n as f64 / KB as f64)
+    } else {
+        format!("{} B", n)
+    }
+}
+
+fn chrono_stamp() -> String {
+    fmt_ts(crate::repo::chrono_now_ms())
+}
+
+/// HTML 转义。路径里的 < & 等字符不转义会破坏文档结构。
+fn html_esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '&' => o.push_str("&amp;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+/// Markdown 表格单元格转义：管道符会把表格撑破
+fn md_esc(s: &str) -> String {
+    s.replace('|', "\\|").replace('\n', " ")
 }
 
 fn csv_cell(s: &str) -> String {

@@ -52,6 +52,17 @@ int32_t pt_get_changes_page_size_ex(int32_t kind, const char* verdict, int64_t s
                                     const char* query);
 int32_t pt_get_file_detail(int64_t file_id, char* buf, int32_t cap);
 
+// 内容差异（0.3.0）。change_id 是 changes 表主键，不是 file_id ——
+// 同一文件可以有多条变更，各自的旧版本内容不同。
+// 返回 JSON：{status, added, removed, truncated, lines:[{k,o,n,t}]}
+// status: ok / noold / deleted / binary / toolarge / empty
+int32_t pt_get_diff(int64_t change_id, char* buf, int32_t cap);
+int32_t pt_get_diff_size(int64_t change_id);
+
+// 规则测试器：给一个路径，返回命中哪些规则、最终判定成什么。
+// 返回 JSON：{verdict, rule_id, blacklist, high_ext, catalog, hits:[{id,pattern,verdict}]}
+int32_t pt_test_rule(const char* path, char* buf, int32_t cap);
+
 // ── 列表页（名单 / 规则 / 归档 / 索引统计）
 // kind: 0=白名单 1=判定规则 2=归档 3=索引库统计
 int32_t pt_get_list_page(int32_t kind, int32_t offset, int32_t limit, char* buf, int32_t cap);

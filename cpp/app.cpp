@@ -995,6 +995,17 @@ void App::loadDemo() {
             settings.groups.back().items.push_back(std::move(it));
         };
 
+        // 「基础设置」组：0.1.17 起新增，主题/语言从「主题与界面」挪进来，
+        // 并新增开机自启。demo 必须同构，否则 README 设置页截图会显示空白
+        // 内容区（左栏有这一组、右栏没内容）。
+        mkG("基础设置");
+        mkI("ui.theme", "主题", "明亮 / 暗黑 / 深蓝 / 暖沙 / 跟随系统", "enum", "light",
+            {"light", "dark", "navy", "sand", "system"});
+        mkI("ui.language", "语言", "跟随系统 / 简体中文 / 繁體中文 / English（后两者待译）",
+            "enum", "zh-CN", {"system", "zh-CN", "zh-TW", "en"});
+        mkI("app.autostart", "开机自启", "登录 Windows 后自动启动并在后台静默监控", "bool",
+            "false");
+
         mkG("扫描与频率");
         // 和真实 catalog 的「扫描与频率」组保持同构（7 项、同标题同顺序），
         // 否则 README 里的设置页截图会显示成"只有 5 项配置"，与实际的 56 项不符。
@@ -1030,9 +1041,9 @@ void App::loadDemo() {
             "20");
         mkI("log.size_unit", "log.size_unit", "", "enum", "MB", {"KB", "MB", "GB"});
 
+        // 「主题与界面」剩 5 项：主题/语言已迁到「基础设置」组，
+        // 与真实 catalog 的 UI_UI 组保持同构（否则 demo 截图项数对不上）。
         mkG("主题与界面");
-        mkI("ui.theme", "配色", "明亮 / 暗黑 / 跟随系统。", "enum", "明亮",
-            {"明亮", "暗黑", "系统"});
         mkI("ui.font_scale", "界面缩放", "整体缩放（文字与控件同比例），100 为原始大小", "int",
             "100");
         mkI("ui.hidpi", "高 DPI 支持",
@@ -1532,11 +1543,34 @@ static Skin skinFromKey(const char* k) {
 void App::persistUiState() {
     FILE* f = _wfopen(uiStatePath(rootDir).c_str(), L"wb");
     if (!f) return;
-    char buf[224];
-    snprintf(buf, sizeof buf,
-             "{\n  \"sideWidth\": %.1f,\n  \"inspWidth\": %.1f,\n  \"skin\": \"%s\"\n}\n",
-             layout::SideW, layout::InspW, skinKey(st.skin));
-    fwrite(buf, 1, strlen(buf), f);
+    std::string out;
+    {
+        char head[224];
+        snprintf(head, sizeof head,
+                 "{\n  \"sideWidth\": %.1f,\n  \"inspWidth\": %.1f,\n  \"skin\": \"%s\",\n",
+                 layout::SideW, layout::InspW, skinKey(st.skin));
+        out = head;
+    }
+    // 搜索历史：数组，最新的在前。只转义引号和反斜杠 —— 搜索内容通常是
+    // 路径片段，这两类字符才是真正会破坏 JSON 的。
+    out += "  \"searchHistory\": [";
+    for (size_t i = 0; i < st.searchHistory.size(); i++) {
+        if (i > 0) out += ", ";
+        const std::string& v = st.searchHistory[i];
+        std::string esc;
+        for (char c : v) {
+            if (c == '"' || c == '\\') {
+                esc += '\\';
+            } else if (c == '\n') {
+                esc += ' ';
+            } else {
+                esc += c;
+            }
+        }
+        out += "\"" + esc + "\"";
+    }
+    out += "]\n}\n";
+    fwrite(out.data(), 1, out.size(), f);
     fclose(f);
 }
 
@@ -1626,6 +1660,35 @@ void App::loadPaneWidths() {
                 if (!p) return 0;
                 return (float)atof(p + 1);
             };
+            // 搜索历史：手工扫数组（启动路径，为一个字符串数组拉 JSON 库不值当）
+            {
+                const char* hp = strstr(buf, "\"searchHistory\"");
+                if (hp) {
+                    const char* lb = strchr(hp, '[');
+                    const char* rb = lb ? strchr(lb, ']') : nullptr;
+                    if (lb && rb) {
+                        const char* p2 = lb + 1;
+                        while (p2 < rb && st.searchHistory.size() < 10) {
+                            const char* q1 = strchr(p2, '"');
+                            if (!q1 || q1 >= rb) break;
+                            const char* q2 = q1 + 1;
+                            std::string val;
+                            while (q2 < rb && *q2 != '"') {
+                                if (*q2 == '\\' && q2 + 1 < rb) {
+                                    q2++;
+                                    val += *q2;
+                                } else {
+                                    val += *q2;
+                                }
+                                q2++;
+                            }
+                            if (!val.empty()) st.searchHistory.push_back(val);
+                            p2 = (q2 < rb) ? q2 + 1 : rb;
+                        }
+                    }
+                }
+            }
+
             float sw = num("sideWidth");
             float iw = num("inspWidth");
             if (sw > 0) layout::SideW = sw;
@@ -2113,6 +2176,9 @@ void App::onKey(int vk, bool ctrl) {
             return;
         }
         if (vk == VK_RETURN) {
+            // 回车 = 明确提交搜索，这是记录历史的天然时机。
+            // 搜索是即时生效的，输入过程中不能记 —— 否则每敲一个字都进历史。
+            if (!st.searchText.empty()) rememberSearch(st.searchText);
             if (st.screen == Screen::Overview) refreshChanges();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
@@ -3310,7 +3376,15 @@ void App::onClick(float x, float y) {
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 break;
             case Act::AddSubmit:
-                addDlgSubmit();
+                // 测试模式下「确定」= 执行测试，不提交表单
+                if (st.addDlgKind == 2)
+                    runRuleTest();
+                else
+                    addDlgSubmit();
+                break;
+            case Act::AddTest:
+                // 「测试」按钮：开 kind=2 弹层（需要用户先填路径）
+                addDlgOpenFor(2);
                 break;
             case Act::AddCancel:
                 addDlgClose();
@@ -3652,6 +3726,109 @@ void App::refreshChanges() {
     }
 }
 
+void App::loadDiffFor(int64_t changeId) {
+    // 先问大小再分配：5000 行差异的 JSON 约 400 KB，写死缓冲区会截断。
+    const int32_t need = pt_get_diff_size(changeId);
+    detail.diffLines.clear();
+    detail.diffAdded = 0;
+    detail.diffRemoved = 0;
+    detail.diffTruncated = false;
+
+    if (need <= 0) {
+        detail.diffStatus = "noold";
+        return;
+    }
+    std::string buf((size_t)need + 64, '\0');
+    const int32_t got = pt_get_diff(changeId, &buf[0], (int32_t)buf.size());
+    if (got <= 0) {
+        detail.diffStatus = "noold";
+        return;
+    }
+    buf.resize((size_t)got);
+
+    Json j = Json::parse(buf);
+    detail.diffStatus = j["status"].asStr();
+    detail.diffAdded = (int)j["added"].asInt();
+    detail.diffRemoved = (int)j["removed"].asInt();
+    detail.diffTruncated = j["truncated"].asBool();
+
+    const Json& ls = j["lines"];
+    detail.diffLines.reserve(ls.size());
+    for (size_t i = 0; i < ls.size(); i++) {
+        const Json& e = ls.at(i);
+        FileDetail::DiffLine d;
+        d.type = (int)e["k"].asInt();
+        d.oldNo = (int)e["o"].asInt();
+        d.newNo = (int)e["n"].asInt();
+        d.text = e["t"].asStr();
+        detail.diffLines.push_back(std::move(d));
+    }
+}
+
+void App::rememberSearch(const std::string& q) {
+    // 去首尾空白；少于 2 字符不记（单字符搜索没有复用价值）
+    std::string v = q;
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+    if (v.size() < 2) return;
+
+    // 已存在就提到最前（重复搜同一项说明它常用）
+    for (auto it = st.searchHistory.begin(); it != st.searchHistory.end(); ++it) {
+        if (*it == v) {
+            st.searchHistory.erase(it);
+            break;
+        }
+    }
+    st.searchHistory.insert(st.searchHistory.begin(), v);
+    if (st.searchHistory.size() > 10) st.searchHistory.resize(10);
+    persistUiState();
+}
+
+void App::runRuleTest() {
+    std::string v = st.addDlgBuf;
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+
+    st.testHasResult = false;
+    st.testHits.clear();
+    if (v.empty()) {
+        st.addDlgErr = "请填一个路径，例如 C:\\Windows\\Temp\\a.exe";
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    std::string buf(4096, '\0');
+    const int32_t got = pt_test_rule(v.c_str(), &buf[0], (int32_t)buf.size());
+    if (got <= 0) {
+        std::string e(256, '\0');
+        const int32_t n = pt_last_error(&e[0], (int32_t)e.size());
+        st.addDlgErr = (n > 0) ? std::string(e.data(), (size_t)n) : "测试失败";
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    buf.resize((size_t)got);
+    Json j = Json::parse(buf);
+
+    st.addDlgErr.clear();
+    st.testVerdict = j["verdict"].asStr();
+    st.testRuleId = j["rule_id"].asInt();
+    st.testBlacklist = j["blacklist"].asBool();
+    st.testHighExt = j["high_ext"].asBool();
+    st.testCatalog = j["catalog"].asBool();
+
+    const Json& hits = j["hits"];
+    for (size_t i = 0; i < hits.size(); i++) {
+        const Json& h = hits.at(i);
+        AppState::TestHit th;
+        th.id = h["id"].asInt();
+        th.pattern = h["pattern"].asStr();
+        th.verdict = h["verdict"].asStr();
+        st.testHits.push_back(std::move(th));
+    }
+    st.testHasResult = true;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void App::refreshBoard() {
     // 搜索关键词与 chips 筛选**下推给 SQL**（pt_get_review_board_ex）。
     //
@@ -3973,6 +4150,13 @@ void App::refreshDetail(int64_t fileId) {
     detail.verdict = j["verdict"]["value"].asStr();
     detail.reason = j["verdict"]["reason"].asStr();
 
+    // ── 内容差异（0.3.0）──
+    // 差异是"某一次变更"的属性，不是文件的属性：同一文件可能有多条变更，
+    // 每条对应的旧版本内容都不同。所以用 selChangeId 而不是 fileId。
+    if (st.selChangeId != 0) {
+        loadDiffFor(st.selChangeId);
+    }
+
     // 签名校验（P1-2）：WinVerifyTrust 同步验签，几十毫秒，
     // 只在换文件时做一次（path 相同直接复用），不放到列表/扫描循环里。
     if (detail.signPath != detail.path) {
@@ -4152,7 +4336,7 @@ void App::exportReport() {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof ofn;
     ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter = L"CSV 文件\0*.csv\0JSON 文件\0*.json\0";
+    ofn.lpstrFilter = L"CSV 文件\0*.csv\0JSON 文件\0*.json\0HTML 报告\0*.html\0Markdown 报告\0*.md\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"csv";
@@ -4165,7 +4349,10 @@ void App::exportReport() {
     WideCharToMultiByte(CP_UTF8, 0, file, -1, &u8[0], n, nullptr, nullptr);
     if (!u8.empty() && u8.back() == '\0') u8.pop_back();
 
-    int kind = (ofn.nFilterIndex == 2) ? 1 : 0;
+    // nFilterIndex 从 1 开始：1=CSV 2=JSON 3=HTML 4=Markdown
+    // 与后端 pt_export_report 的 kind 对应：kind = index - 1
+    int kind = (int)ofn.nFilterIndex - 1;
+    if (kind < 0 || kind > 3) kind = 0;
     if (pt_export_report(u8.c_str(), kind) == 0) {
         setToast("已导出到 " + u8);
     } else {

@@ -364,8 +364,8 @@ pub fn insert_changes_batch(conn: &Connection, cs: &[Change]) -> rusqlite::Resul
     conn.execute_batch("BEGIN")?;
     let r = (|| -> rusqlite::Result<()> {
         let mut st = conn.prepare_cached(
-            "INSERT INTO changes (ts,kind,entry_type,file_id,old_path,new_path,size,dir_key,verdict,hash_ok,rule_id,source)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            "INSERT INTO changes (ts,kind,entry_type,file_id,old_path,new_path,size,dir_key,verdict,hash_ok,rule_id,source,prev_hash)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
         )?;
         // 目录不能靠 path 尾部的反斜杠判断（扫描出来的路径不带尾斜杠），
         // 必须回查 baseline.entry_type；删除的路径在墓碑里仍能查到。
@@ -385,6 +385,7 @@ pub fn insert_changes_batch(conn: &Connection, cs: &[Change]) -> rusqlite::Resul
                 c.hash_ok.map(|b| if b { 1i32 } else { 0i32 }),
                 c.rule_id,
                 c.source,
+                c.prev_hash,
             ])?;
         }
         Ok(())
@@ -441,6 +442,7 @@ pub fn changes_page(
             hash_ok: r.get::<_, Option<i32>>(9)?.map(|v| v != 0),
             rule_id: r.get(10)?,
             white_hit: false,
+        prev_hash: None,
             source: r.get(11)?,
         })
     })?;
@@ -467,6 +469,7 @@ pub fn find_change(conn: &Connection, id: i64) -> Option<Change> {
                 hash_ok: r.get::<_, Option<i32>>(9)?.map(|v| v != 0),
                 rule_id: r.get(10)?,
                 white_hit: false,
+        prev_hash: None,
                 source: r.get(11)?,
             })
         },
@@ -1113,6 +1116,7 @@ pub fn changes_page_filtered(
             hash_ok: r.get::<_, Option<i32>>(9)?.map(|v| v != 0),
             rule_id: r.get(10)?,
             white_hit: false,
+        prev_hash: None,
             source: r.get(11)?,
         })
     })?;
@@ -1202,6 +1206,44 @@ pub fn rule_page(conn: &Connection, offset: i32, limit: i32) -> rusqlite::Result
 pub fn rule_total(conn: &Connection) -> i64 {
     conn.query_row("SELECT COUNT(*) FROM rules", [], |r| r.get(0))
         .unwrap_or(0)
+}
+
+/// 读 baseline 里某路径的内容 hash（基线校验算出来的那个）。
+///
+/// 与 `baseline_snapshot_hash` 的区别：这个可能为空（哈希策略没算到），
+/// 但它在**首轮**就有值，而 snapshot_hash 要等到第一次存快照后才写。
+/// 差异预览优先用 snapshot_hash，回退用它。
+pub fn baseline_hash_value(conn: &Connection, path: &str) -> Option<String> {
+    conn.query_row("SELECT hash FROM baseline WHERE path=?1", [path], |r| {
+        r.get::<_, Option<String>>(0)
+    })
+    .ok()
+    .flatten()
+    .filter(|s| !s.is_empty())
+}
+
+/// 读某路径上一次存快照时的内容 hash（差异预览的"变更前"）。
+pub fn baseline_snapshot_hash(conn: &Connection, path: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT snapshot_hash FROM baseline WHERE path=?1",
+        [path],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .filter(|s| !s.is_empty())
+}
+
+/// 写回 baseline 的 snapshot_hash（本轮已存快照）。
+pub fn set_baseline_snapshot_hash(
+    conn: &Connection,
+    path: &str,
+    hash: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE baseline SET snapshot_hash=?2 WHERE path=?1",
+        rusqlite::params![path, hash],
+    )
 }
 
 pub fn set_rule_enabled(conn: &Connection, id: i64, on: bool) -> rusqlite::Result<usize> {
@@ -1469,7 +1511,8 @@ mod tests {
     fn mem() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "CREATE TABLE baseline(path TEXT PRIMARY KEY, file_id INTEGER, entry_type INTEGER);
+            "CREATE TABLE baseline(path TEXT PRIMARY KEY, file_id INTEGER, entry_type INTEGER,
+                                   hash TEXT, snapshot_hash TEXT);
              CREATE TABLE changes(
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                ts INTEGER NOT NULL, kind INTEGER NOT NULL,
@@ -1477,7 +1520,7 @@ mod tests {
                file_id INTEGER NOT NULL, old_path TEXT, new_path TEXT NOT NULL,
                size INTEGER NOT NULL DEFAULT 0, dir_key INTEGER NOT NULL DEFAULT 0,
                verdict TEXT NOT NULL DEFAULT '', hash_ok INTEGER, rule_id INTEGER,
-               source TEXT NOT NULL DEFAULT '');",
+               source TEXT NOT NULL DEFAULT '', prev_hash TEXT);",
         )
         .unwrap();
         c
@@ -1498,6 +1541,7 @@ mod tests {
             hash_ok: None,
             rule_id: None,
             white_hit: false,
+        prev_hash: None,
             source: "test".into(),
         }
     }
@@ -1506,10 +1550,16 @@ mod tests {
     /// （扫描出来的目录路径不带 `\`，旧实现会把目录全记成文件）。
     #[test]
     fn changes_entry_type_comes_from_baseline() {        let mut c = mem();
-        c.execute("INSERT INTO baseline VALUES('C:\\dir', 1, 1)", [])
-            .unwrap();
-        c.execute("INSERT INTO baseline VALUES('C:\\dir\\a.txt', 2, 0)", [])
-            .unwrap();
+        c.execute(
+            "INSERT INTO baseline(path,file_id,entry_type) VALUES('C:\\dir', 1, 1)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO baseline(path,file_id,entry_type) VALUES('C:\\dir\\a.txt', 2, 0)",
+            [],
+        )
+        .unwrap();
 
         insert_changes_batch(&mut c, &[ch("C:\\dir"), ch("C:\\dir\\a.txt")]).unwrap();
 

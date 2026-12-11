@@ -40,7 +40,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia
 
 ```powershell
 cd rust
-cargo test --lib --release    # 当前 75 passed / 0 failed
+cargo test --lib --release    # 当前 85 passed / 0 failed
 cargo clippy --release -- -D warnings   # 必须零警告
 cd ..
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipSkia   # BUILD OK
@@ -64,7 +64,9 @@ foreach ($l in 'zh-CN','zh-TW','en') {
 
 ## 代码约定
 
-- Rust 侧 FFI 导出（`rust/src/ffi.rs`）与 C++ 声明（`cpp/ffi.h`）**必须同步**，改完核对两侧 `pt_` 名单
+- Rust 侧 FFI 导出（`rust/src/ffi.rs`）与 C++ 声明（`cpp/ffi.h`）**必须同步**，改完核对三处相等：
+  `ffi.h` 声明数 = `ffi.rs` 中 `pub extern "C" fn pt_` 数量 = `#[no_mangle]` 属性数量
+  （0.3.0 曾因插入新函数时吃掉前一个函数的 `#[no_mangle]` 导致链接期找不到符号）
 - 落盘路径走 `app_paths.rs`，不写 C 盘用户目录（扫描根等用户显式配置除外）
 - 新功能要有对应单测；改动要更新 `README.md` / `BUILD.md` / 交接文档
 - `scripts/package.ps1`、`scripts/wrap_i18n.ps1` **必须保持纯 ASCII**：

@@ -17,7 +17,7 @@ use crate::log_warn;
 /// 6：分组折叠默认值改用「收起 + 预览 6 行」，配合「显示更多」按钮
 /// 7：分组收起改为**完全收起**（preview=0）：收起只看组头 + 「显示更多」，
 ///    点开才显示文件行（用户两次截图确认要这个形态）
-pub const SCHEMA_VERSION: i32 = 7;
+pub const SCHEMA_VERSION: i32 = 8;
 
 /// 稳态 / 扫描期两档页缓存（单位 KB，负值表示 KB）
 ///
@@ -223,6 +223,42 @@ impl Db {
             log_warn!("db", "scan_log 补列 complete（老库迁移）");
         }
 
+        // changes.prev_hash：差异预览需要"变更前"的内容 hash。
+        // 老库没有这一列，补一个可空列（NULL = 这条变更没存旧快照）。
+        let has_prev_hash: bool = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('changes') WHERE name='prev_hash'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if !has_prev_hash {
+            let _ = self
+                .conn
+                .execute_batch("ALTER TABLE changes ADD COLUMN prev_hash TEXT");
+            log_warn!("db", "changes 补列 prev_hash（老库迁移）");
+        }
+
+        // baseline.snapshot_hash：记上一次存快照的内容 hash，
+        // 用于下一轮修改时找回"变更前"的内容。
+        let has_snap_hash: bool = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('baseline') WHERE name='snapshot_hash'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if !has_snap_hash {
+            let _ = self
+                .conn
+                .execute_batch("ALTER TABLE baseline ADD COLUMN snapshot_hash TEXT");
+            log_warn!("db", "baseline 补列 snapshot_hash（老库迁移）");
+        }
+
         if cur < SCHEMA_VERSION {
             self.conn
                 .execute(
@@ -262,7 +298,11 @@ CREATE TABLE IF NOT EXISTS baseline (
   last_seen   INTEGER NOT NULL DEFAULT 0,
   hash        TEXT,
   hash_size   INTEGER NOT NULL DEFAULT 0,
-  hash_mtime  INTEGER NOT NULL DEFAULT 0
+  hash_mtime  INTEGER NOT NULL DEFAULT 0,
+  -- 该路径**上一次存快照时**的内容 hash。用途：下一轮发现它被修改时，
+  -- 靠这个值找回"变更前"的内容做差异对比。与 hash 列的区别：
+  -- hash 是基线校验用的（可能因策略没算），snapshot_hash 只在真存了快照时写。
+  snapshot_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_baseline_file_id ON baseline(file_id);
 CREATE INDEX IF NOT EXISTS ix_baseline_parent ON baseline(parent_id);
@@ -287,7 +327,9 @@ CREATE TABLE IF NOT EXISTS changes (
   verdict     TEXT    NOT NULL DEFAULT '',
   hash_ok     INTEGER,
   rule_id     INTEGER,
-  source      TEXT    NOT NULL DEFAULT ''
+  source      TEXT    NOT NULL DEFAULT '',
+  -- 变更**前**的内容 hash。差异预览靠它找回旧快照；为空表示没存。
+  prev_hash   TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_changes_ts  ON changes(ts DESC);
 CREATE INDEX IF NOT EXISTS ix_changes_dir ON changes(dir_key, ts DESC);
@@ -347,6 +389,18 @@ CREATE TABLE IF NOT EXISTS sync_state (
   entity_id   TEXT    NOT NULL,
   PRIMARY KEY(entity_kind, entity_id)
 );
+
+-- 文件内容快照索引（差异预览 / 撤销恢复的数据基础）。
+-- 内容本体存在磁盘上（<data>\snapshots\<hash前2位>\<hash>），
+-- 库里只放索引：BLOB 塞库会让库文件膨胀、VACUUM 变慢、读大字段要整行加载。
+-- hash 是内容 SHA-256：同一内容只存一份，天然去重。
+CREATE TABLE IF NOT EXISTS snapshots (
+  hash       TEXT    PRIMARY KEY,
+  path       TEXT    NOT NULL,
+  size       INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_snapshots_created ON snapshots(created_at ASC);
 
 CREATE TABLE IF NOT EXISTS scan_log (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,

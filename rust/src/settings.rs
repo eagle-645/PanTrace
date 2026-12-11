@@ -156,7 +156,7 @@ pub fn catalog() -> &'static [SettingDefinition] {
     &CATALOG
 }
 
-static CATALOG: [SettingDefinition; 58] = [
+static CATALOG: [SettingDefinition; 61] = [
     // ══════════ 扫描（11 项，UI 暴露 7）══════════
     dr!("scan.interval_sec", G_SCAN, Some(UI_SCAN), 1, "扫描间隔", "两次全量扫描之间的等待时间（秒）", "300", 60, 3600),
     d!("scan.tiered", G_SCAN, Some(UI_SCAN), 2, "分级扫描", "常用目录高频扫描，其余低频", SettingKind::Bool, "false", Immediate),
@@ -181,8 +181,11 @@ static CATALOG: [SettingDefinition; 58] = [
     //
     // 用换行分隔多路径（见 `SettingKind::Dir` 的多行校验）。
     d!("scan.root", G_SCAN, Some(UI_SCAN), 7, "扫描根",
-      "默认只扫常用目录（可多行）；填 C:\\ 可整盘扫描",
-      SettingKind::Dir, DEFAULT_SCAN_ROOTS, NextScan),
+       "默认只扫常用目录（可多行）；填 C:\\ 可整盘扫描",
+       SettingKind::Dir, DEFAULT_SCAN_ROOTS, NextScan),
+    d!("scan.exclude", G_SCAN, Some(UI_SCAN), 8, "排除路径",
+       "这些路径不扫描（逗号或换行分隔）。常用于排除 node_modules、编译中间产物等噪音目录",
+       SettingKind::Str, "", NextScan),
     d!("scan.unstable_skip", G_SCAN, None, 0, "跳过易变条目", "本轮被修改的条目不参与上报", SettingKind::Bool, "true", Immediate),
     // 默认 8000（原 40000）：直接影响扫描期那个 Vec<Entry> 缓冲的大小
     // （约 300 B/条，4 万条约 12 MB，8000 条约 2.4 MB）。
@@ -289,6 +292,11 @@ static CATALOG: [SettingDefinition; 58] = [
     d!("app.autostart", G_STORE, Some(UI_BASE), 3, "开机自启",
        "登录 Windows 后自动启动并在后台静默监控", SettingKind::Bool, "false",
        Immediate),
+    d!("snapshot.enabled", G_STORE, Some(UI_STORE), 3, "内容快照",
+       "保留文本文件的历史内容，用于差异对比与撤销；关闭可省磁盘", SettingKind::Bool,
+       "true", Immediate),
+    dr!("snapshot.max_mb", G_STORE, Some(UI_STORE), 4, "快照总量上限",
+        "所有快照加起来的上限，超出后从最旧的开始删", "50", 10, 2000),
     d!("data.vacuum_auto", G_STORE, None, 0, "自动整理", "定期 VACUUM 压缩索引库", SettingKind::Bool, "true", Immediate),
 
     // ══════════ 日志（4 项，UI 全部暴露 → 通知组）══════════
@@ -507,8 +515,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn total_is_58() {
-        assert_eq!(CATALOG.len(), 58, "配置项总数必须是 58");
+    fn total_is_61() {
+        assert_eq!(CATALOG.len(), 61, "配置项总数必须是 61");
     }
 
     /// 锁定项必须真的被 validate() 拒绝，而不是"能改但没效果"。
@@ -550,37 +558,37 @@ mod tests {
     }
 
     #[test]
-    fn logical_groups_sum_to_58() {
+    fn logical_groups_sum_to_61() {
         let mut m: HashMap<&str, i32> = HashMap::new();
         for d in CATALOG.iter() {
             *m.entry(d.group).or_insert(0) += 1;
         }
         let total: i32 = m.values().sum();
-        assert_eq!(total, 58);
-        assert_eq!(m[G_SCAN], 11);
+        assert_eq!(total, 61);
+        assert_eq!(m[G_SCAN], 12);
         assert_eq!(m[G_HASH], 12);
         assert_eq!(m[G_BL], 7);
         assert_eq!(m[G_RULE], 8);
-        assert_eq!(m[G_STORE], 14);
+        assert_eq!(m[G_STORE], 16);
         assert_eq!(m[G_LOG], 4);
         assert_eq!(m[G_SYNC], 2);
     }
 
     #[test]
-    fn ui_groups_sum_to_35() {
+    fn ui_groups_sum_to_36() {
         let mut m: HashMap<&str, i32> = HashMap::new();
         for d in CATALOG.iter() {
             if let Some(u) = d.ui_group {
                 *m.entry(u).or_insert(0) += 1;
             }
         }
-        assert_eq!(m.values().sum::<i32>(), 33, "屏 03 渲染 33 项");
+        assert_eq!(m.values().sum::<i32>(), 36, "屏 03 渲染 33 项");
         assert_eq!(m[UI_BASE], 3);
-        assert_eq!(m[UI_SCAN], 7);
+        assert_eq!(m[UI_SCAN], 8);
         assert_eq!(m[UI_WATCH], 3);
         assert_eq!(m[UI_RULE], 5);
         assert_eq!(m[UI_HASH], 4);
-        assert_eq!(m[UI_STORE], 2);
+        assert_eq!(m[UI_STORE], 4);
         assert_eq!(m[UI_UI], 5);   // 主题、语言已挪到「基础设置」
         assert_eq!(m[UI_LOG], 4);
     }

@@ -158,6 +158,7 @@ pub fn make_change(
         hash_ok: None,
         rule_id: None,
         white_hit: false,
+        prev_hash: None,
         source: "扫描比对".into(),
     }
 }
@@ -531,6 +532,7 @@ mod tests {
             hash_ok: None,
             rule_id: None,
             white_hit: false,
+        prev_hash: None,
             source: String::new(),
         }
     }

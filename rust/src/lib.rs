@@ -51,6 +51,8 @@
 
 pub mod win32;
 pub mod autostart;
+pub mod snapshot;
+pub mod diffline;
 pub mod app_paths;
 pub mod config_json;
 pub mod logger;

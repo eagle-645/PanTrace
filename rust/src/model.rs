@@ -111,6 +111,11 @@ pub struct Change {
     /// 时必须整体关掉折叠。现在把 `hide_white=0` 拉全量时带上这个标记，
     /// 前端就能只放行用户点过的那些路径，其余照旧折叠。
     pub white_hit: bool,
+    /// 变更**前**的内容 SHA-256（十六进制）。
+    ///
+    /// 差异预览靠它找回旧快照；为 None 表示没存（二进制文件、超大文件、
+    /// 或快照功能关闭）。新增文件的 prev_hash 恒为 None。
+    pub prev_hash: Option<String>,
 }
 
 /// 风险级别

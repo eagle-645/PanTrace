@@ -153,6 +153,24 @@ struct FileDetail {
     std::string signPath;      // 已验签的路径，避免同一文件重复验签
     struct TL { int64_t ts; std::string kind, text; };
     std::vector<TL> timeline;
+
+    // ── 内容差异（0.3.0 新增，快照层支撑）────────────────────
+    ///
+    /// `status` 说明这份差异能不能看：
+    ///   ok        → lines 有内容，正常渲染
+    ///   noold     → 没有旧版本快照（新文件 / 快照功能没开 / 二进制）
+    ///   deleted   → 文件已删除，只能显示旧内容，没有新内容
+    ///   binary    → 不是文本文件
+    ///   toolarge  → 超过单文件快照上限
+    ///   empty     → 内容相同（只有元数据变了）
+    std::string diffStatus;
+    int diffAdded = 0;   // 新增行数
+    int diffRemoved = 0; // 删除行数
+    /// 每一行：type = 0 上下文 / 1 新增 / 2 删除；
+    /// oldNo / newNo 为 0 表示该侧没有行号。
+    struct DiffLine { int type; int oldNo; int newNo; std::string text; };
+    std::vector<DiffLine> diffLines;
+    bool diffTruncated = false; // 行数过多被截断
 };
 
 struct NavCounts {
@@ -233,6 +251,17 @@ struct AppState {
     int  addDlgCaret = 0;       // 光标位置（UTF-8 字节）
     int  addDlgLevel = 1;       // 规则等级：0=high 1=mid 2=low（名单不用）
     std::string addDlgErr;      // 校验失败提示
+    /// 规则测试结果（kind == 2 时有效）。
+    /// verdict/ruleId 是最终生效的判定；hits 是所有命中的规则，
+    /// 用户能看出"哪几条规则都命中了、最后是高的那条赢"。
+    std::string testVerdict;
+    int64_t testRuleId = 0;
+    bool testBlacklist = false;
+    bool testHighExt = false;
+    bool testCatalog = false;
+    bool testHasResult = false;
+    struct TestHit { int64_t id; std::string pattern, verdict; };
+    std::vector<TestHit> testHits;
 
     // ── 当前文本输入光标（IME 定位用） ──────────────────────────
     //
@@ -251,6 +280,16 @@ struct AppState {
     float dragScrollVal = 0;
     bool scrollbarHot = false;
     std::string searchText;
+    /// 搜索历史（最近 10 条，最新的在前）。
+    ///
+    /// 持久化到 ui-state.json —— 这是"使用习惯"不是"业务数据"，
+    /// 跟窗口宽度、皮肤放在一起比塞进数据库更合适（库属于用户资产，
+    /// UI 偏好属于本机状态，迁移时不该带走）。
+    std::vector<std::string> searchHistory;
+    /// 历史下拉是否展开
+    bool searchHistOpen = false;
+    /// 下拉里当前高亮项（-1 = 无）
+    int searchHistSel = -1;
 
     // ── 搜索与筛选（真实可用：输入 + 关键词过滤 + 判定/时间下拉）
     std::string searchBox;      // 当前获得焦点的搜索框："top" / "review" / "settings"；空 = 无焦点
@@ -475,7 +514,7 @@ enum class Act {
     // 列表页（名单 / 规则 / 归档 / 索引库）
     ListAction, ListPage, ReclaimNow,
     // 「添加」弹层：打开 / 切换等级 / 提交 / 取消
-    AddOpen, AddLevel, AddSubmit, AddCancel,
+    AddOpen, AddLevel, AddSubmit, AddCancel, AddTest,
     // 判定
     Verdict, Whitelist, Watch, Locate, Export, CopyPath,
     // 设置
@@ -605,6 +644,8 @@ public:
     void addDlgSubmit();
     bool addDlgKey(int vk, bool ctrl);      // 返回 true = 已消费
     bool addDlgChar(wchar_t ch);            // 返回 true = 已消费
+    /// 执行规则测试（调用 pt_test_rule 并填充 test* 字段）
+    void runRuleTest();
     float searchCaretScreenX() const;
     /// 把 IME 组合窗口与候选框定位到当前输入光标处。
     /// 没有输入焦点（caretValid=false）时什么都不做 —— 宁可不动，
@@ -615,6 +656,10 @@ public:
     void loadPaneWidths();
     void refreshLogs();
     void refreshDetail(int64_t fileId);
+    /// 加载某条变更的内容差异（changeId 是 changes 表主键）
+    void loadDiffFor(int64_t changeId);
+    /// 记录一条搜索历史（去重、提前、截到 10 条、落盘）
+    void rememberSearch(const std::string& q);
     void refreshList();
     void refreshReport();
     void openList(int kind);

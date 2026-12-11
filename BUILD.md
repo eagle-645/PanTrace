@@ -62,7 +62,7 @@ cargo build --release
 顺带跑单测（确认逻辑对）：
 ```powershell
 cargo test --lib --release
-# 预期：75 passed; 0 failed（截至 2026-11-27）
+# 预期：85 passed; 0 failed（截至 2026-12-11）
 ```
 
 ---
@@ -268,8 +268,8 @@ winget install --id JRSoftware.InnoSetup -e
 
 ```powershell
 # 方式一：打标签推送（推荐，Release 标题/附件名都用这个版本号）
-git tag v0.2.4
-git push origin v0.2.4
+git tag v0.3.0
+git push origin v0.3.0
 
 # 方式二：Actions 页手动 Run workflow，勾选 make_release
 ```
@@ -432,7 +432,7 @@ Remove-Item third_party -Recurse -Force -ErrorAction SilentlyContinue
 # 换算成更多设备像素 —— 所以 100% 与 200% 下看到的信息量是一样的，
 # 只有物理尺寸不同。这也是判断"高 DPI 适配是否做对"的方法。
 
-# 配置导出 / 导入（全 57 项；跨版本、跨系统兼容）
+# 配置导出 / 导入（全 61 项；跨版本、跨系统兼容）
 .\PanTrace.exe --export-settings D:\Temp\pt\settings.json
 .\PanTrace.exe --import-settings D:\Temp\pt\settings.json   # 跳过明细见 log\settings-import.log
 
@@ -584,7 +584,7 @@ C:\Program Files (x86)\Internet Explorer\zh-CN\iexplore.exe.mui file_id=0x000100
 
 ### schema 版本
 
-`SCHEMA_VERSION = 7`（历史：v4 改 baseline 主键为 path；v5/v6/v7 调分组折叠默认值，v7 起收起 = 完全收起，点开才显示文件行）。
+`SCHEMA_VERSION = 8`（历史：v4 改 baseline 主键为 path；v5/v6/v7 调分组折叠默认值；v8 加快照层：`snapshots` 表 + `changes.prev_hash` + `baseline.snapshot_hash`，老库启动时自动 ALTER 补列。点开才显示文件行）。
 从 v3 升级时会自动 `DROP` baseline/changes/scan_log
 重建（纯缓存表，代价只是重扫一次）。`settings` / `rules` / `watch_list`
 是用户配置，**任何时候都不动**。

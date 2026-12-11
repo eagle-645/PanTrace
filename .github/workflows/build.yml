@@ -292,7 +292,7 @@ jobs:
             ./scripts/package.ps1
           }
 
-          $ver = "0.2.4"
+          $ver = "0.3.0"
           $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
                Select-Object -First 1
           if ($m) { $ver = $m.Matches[0].Groups[1].Value }
@@ -330,7 +330,7 @@ jobs:
       # ── GitHub Release：把两个安装包挂到「发布」页，用户点一下就能单独下载
       #
       # 触发（二选一）：
-      #   · 推 v* 标签：git tag v0.2.4 && git push origin v0.2.4
+      #   · 推 v* 标签：git tag v0.3.0 && git push origin v0.3.0
       #   · 手动触发时勾选 make_release
       #
       # 用 runner 自带的 gh CLI，不引第三方 action（少一个供应链依赖）。
@@ -341,12 +341,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ver = "0.2.4"
+          $ver = "0.3.0"
           $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
                Select-Object -First 1
           if ($m) { $ver = $m.Matches[0].Groups[1].Value }
 
-          # 标签名优先（refs/tags/v0.2.4 → v0.2.4）；手动触发就用 v<版本>
+          # 标签名优先（refs/tags/v0.3.0 → v0.3.0）；手动触发就用 v<版本>
           $tag = "${{ github.ref_name }}"
           if (!($tag -like 'v*')) { $tag = "v$ver" }
 
@@ -393,7 +393,7 @@ jobs:
         shell: pwsh
         run: |
           $hit = '${{ steps.skia-cache.outputs.cache-hit }}'
-          $ver = "0.2.4"
+          $ver = "0.3.0"
           $m = Select-String -Path rust/Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' |
                Select-Object -First 1
           if ($m) { $ver = $m.Matches[0].Groups[1].Value }

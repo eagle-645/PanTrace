@@ -667,7 +667,7 @@ mod tests {
     fn all_settings_export_covers_whole_catalog() {
         let v = with_defaults(&Values::new());
         let js = all_settings_json(&v);
-        assert!(js.starts_with("{\"count\":58,"), "导出条数应为 58: {}", &js[..40.min(js.len())]);
+        assert!(js.starts_with("{\"count\":61,"), "导出条数应为 61: {}", &js[..40.min(js.len())]);
         // 抽查：UI 不暴露的高级项也必须出现
         for k in [
             "\"scan.root\"",

@@ -23,6 +23,7 @@ use crate::db::{Db, CACHE_SCAN_KB, CACHE_STEADY_KB};
 use crate::diff;
 use crate::model::{ChangeKind, Entry, EntryState};
 use crate::repo;
+use crate::snapshot;
 use crate::win32::{self, *};
 use crate::{log_info, log_warn};
 
@@ -231,7 +232,15 @@ pub fn scan_dir_opts(
                     // 【防自激】应用自身目录（data / log / 临时）直接跳过：
                     // 不收进基线、不入栈。否则写库会变成"自己的变更"，
                     // 每轮 diff 都报一批 `.db-wal` 变化，永远静不下去。
-                    if !opts.self_dirs.is_empty() && path_in_dirs(&full, &opts.self_dirs) {
+                    // 【防自激 + 用户排除】两类目录都跳过：
+                    //   self_dirs = 程序自身（data/log/临时），不加会自我激振
+                    //   exclude   = 用户手填（node_modules / 编译中间产物等）
+                    // 语义一致（小写 + 带分隔符前缀），合并成一个条件
+                    let skip_self =
+                        !opts.self_dirs.is_empty() && path_in_dirs(&full, &opts.self_dirs);
+                    let skip_user =
+                        !opts.exclude.is_empty() && path_in_dirs(&full, &opts.exclude);
+                    if skip_self || skip_user {
                         if next == 0 {
                             break;
                         }
@@ -347,6 +356,12 @@ pub struct ScanOptions {
     /// 分级扫描（`scan.tiered`）：为 true 时常用目录（用户目录 / Temp）
     /// 优先遍历，冷目录后置 —— 让"最近有变化的地方"更早被看到。
     pub tiered: bool,
+    /// 用户显式排除的路径（`scan.exclude`，逗号 / 换行 / 分号分隔）。
+    ///
+    /// 与 `self_dirs` 分开：那个是程序自身目录（自动），这个是用户手填的。
+    /// 常见用途：排除 node_modules、编译中间产物、游戏存档等噪音目录。
+    /// 命中判定复用 `path_in_dirs`，语义与自身目录一致。
+    pub exclude: Vec<String>,
     /// 黑名单（`bl.*` 七项）。参与判定：命中即至少 mid，新增可抬 high。
     pub blacklist: crate::rules::BlackList,
     /// 完整的设置值表。判定链路（`rule.unknown_action` 等）需要读它。
@@ -369,6 +384,7 @@ impl Default for ScanOptions {
             unstable_skip: true,
             skip_reparse: true,
             tiered: false,
+            exclude: Vec::new(),
             blacklist: crate::rules::BlackList::default(),
             values: crate::settings::Values::new(),
             self_dirs: Vec::new(),
@@ -388,6 +404,7 @@ impl ScanOptions {
             unstable_skip: g("scan.unstable_skip") != "false",
             skip_reparse: g("scan.skip_reparse_points") != "false",
             tiered: g("scan.tiered") == "true",
+            exclude: parse_exclude(&g("scan.exclude")),
             blacklist: crate::rules::BlackList::from_values(v),
             values: v.clone(),
             self_dirs: Vec::new(),
@@ -399,6 +416,28 @@ impl ScanOptions {
         self.self_dirs = dirs;
         self
     }
+}
+
+/// 解析 `scan.exclude`：逗号 / 换行 / 分号分隔，去空、去重、统一小写反斜杠。
+///
+/// 为什么要规范化：用户可能写 `C:/Temp`，也可能写 `C:\Temp\`，而扫描出来的
+/// 路径是 `C:\Temp\xxx`。先统一成小写 + 反斜杠 + 无尾斜杠，`path_in_dirs`
+/// 才能可靠前缀匹配。
+fn parse_exclude(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split([',', '\n', ';']) {
+        let mut x = part.trim().replace('/', "\\").to_lowercase();
+        while x.len() > 3 && x.ends_with('\\') {
+            x.pop();
+        }
+        if x.is_empty() {
+            continue;
+        }
+        if !out.contains(&x) {
+            out.push(x);
+        }
+    }
+    out
 }
 
 /// 路径是否落在任一"自身目录"下（扫描侧剔除用）。///
@@ -885,6 +924,37 @@ pub fn run_scan_with(
                         }
                     }
                 }
+                // ── 存文件内容快照（F1，支撑差异预览与撤销）──
+                //
+                // 只对文本文件存。规则：
+                //   · 修改：prev_hash ← baseline.snapshot_hash（上一轮存的那份）
+                //           然后存当前内容并回写 snapshot_hash
+                //   · 新增：无 prev_hash，存当前内容当基线
+                //   · 删除：磁盘上已没了，靠 prev_hash 指向上轮快照
+                //
+                // 失败一律忽略：快照是增强功能，存不下就当没存（界面显示"无历史版本"），
+                // 绝不能让快照问题阻断扫描主流程。
+                {
+                    let limit_mb = snapshot_limit_mb();
+                    for c in cs.iter_mut() {
+                        if !snapshot::is_text(&c.path) {
+                            continue;
+                        }
+                        if c.kind == ChangeKind::Deleted {
+                            if c.prev_hash.is_none() {
+                                c.prev_hash = repo::baseline_snapshot_hash(conn, &c.path);
+                            }
+                            continue;
+                        }
+                        if c.kind == ChangeKind::Modified && c.prev_hash.is_none() {
+                            c.prev_hash = repo::baseline_snapshot_hash(conn, &c.path);
+                        }
+                        if let Ok(h) = snapshot::store(db, &c.path, limit_mb) {
+                            let _ = repo::set_baseline_snapshot_hash(conn, &c.path, &h);
+                        }
+                    }
+                }
+
                 if let Err(e) = repo::insert_changes_batch(conn, cs) {
                     fatal = Some(format!("写变更失败：{}", e));
                     return Err(rusqlite::Error::InvalidQuery);
@@ -1437,6 +1507,11 @@ pub fn parent_dir(p: &str) -> String {
         .parent()
         .map(|x| x.to_string_lossy().to_string())
         .unwrap_or_default()
+}
+
+/// 读快照总量上限（MB）。读不到就用默认 50。
+fn snapshot_limit_mb() -> u64 {
+    crate::ffi::setting_u64("snapshot.max_mb", 50)
 }
 
 #[cfg(test)]

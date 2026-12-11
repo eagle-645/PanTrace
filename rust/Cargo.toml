@@ -1,6 +1,6 @@
 [package]
 name = "pantrace_core"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.75"
 description = "盘迹 PanTrace 后端核心（编译为 staticlib 供 C++ 链接）"

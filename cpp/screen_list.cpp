@@ -101,6 +101,15 @@ void drawList(App& a) {
         r.text("添加", rx + bw * 0.5f, 86, 11, r.dark() ? t.HiCard : (SkColor)0xFFFFFFFF,
                FW::Medium, Align::Center);
         a.hit("list-add", rx, 66, bw, 28, Act::AddOpen, a.st.listKind);
+        // 「测试」：只对判定规则页显示 —— 写规则时最需要"试试看会判成什么"
+        if (a.st.listKind == 1) {
+            const float tw2 = r.textWidth("测试", 11, FW::Regular) + 26;
+            rx -= tw2;
+            const bool thov = (a.st.mouseX >= rx && a.st.mouseX < rx + tw2 &&
+                              a.st.mouseY >= 66 && a.st.mouseY < 94);
+            drawBtnSecondary(r, rx, 66, tw2, 28, "测试", thov);
+            a.hit("list-test", rx, 66, tw2, 28, Act::AddTest);
+        }
         rx -= 10;
     }
     if (a.st.listKind == 3) {
@@ -276,7 +285,11 @@ void drawAddDialog(App& a) {
     // 半透明遮罩：压暗底层，明确"现在只能操作这个弹层"
     r.fill(0, 0, layout::W, layout::H, SkColorSetA(t.dark ? 0xFF000000u : 0xFF0E1A12u, 96));
 
-    const float dw = 520, dh = a.st.addDlgKind == 1 ? 250.0f : 196.0f;
+    // 高度：测试模式要显示命中列表，给到 400
+    const float dw = 520;
+    const float dh = (a.st.addDlgKind == 2) ? 400.0f
+                     : (a.st.addDlgKind == 1) ? 250.0f
+                                              : 196.0f;
     const float dx = (layout::W - dw) * 0.5f;
     const float dy = (layout::H - dh) * 0.45f;
 
@@ -287,13 +300,18 @@ void drawAddDialog(App& a) {
     const float pw = dw - 48;
     float cy = dy + 24;
 
-    // 标题
-    const char* title = (a.st.addDlgKind == 0) ? "添加到监控名单" : "添加判定规则";
+    // 标题与说明：三种模式（0 名单 / 1 规则 / 2 测试）
+    const char* title = (a.st.addDlgKind == 0)   ? "添加到监控名单"
+                        : (a.st.addDlgKind == 2) ? "测试判定规则"
+                                                 : "添加判定规则";
     r.text(title, px, cy, 15, t.Ink, FW::Bold);
     cy += 26;
-    const char* hint = (a.st.addDlgKind == 0)
-                           ? "填一个文件或目录路径，命中的变更会被标记为重点。"
-                           : "填一个匹配模式（支持 * 通配），命中后按所选等级判定。";
+    const char* hint =
+        (a.st.addDlgKind == 0)
+            ? "填一个文件或目录路径，命中的变更会被标记为重点。"
+            : (a.st.addDlgKind == 2)
+                  ? "填一个完整路径，看它会命中哪些规则、最终判定成什么等级。"
+                  : "填一个匹配模式（支持 * 通配），命中后按所选等级判定。";
     r.text(hint, px, cy, 11, t.Muted, FW::Regular);
     cy += 24;
 
@@ -334,7 +352,77 @@ void drawAddDialog(App& a) {
     }
     cy += fh + 16;
 
-    // 等级选择（只有规则需要）
+    // 等级选择（只有「添加规则」需要；测试模式显示结果）
+    if (a.st.addDlgKind == 2 && a.st.testHasResult) {
+        // ── 测试结果 ──
+        // 先给结论（大字 + 颜色），再列命中明细，最后列辅助判定。
+        // 用户最想知道的是"判成什么"，所以结论放最上面。
+        const char* vtxt = a.st.testVerdict == "high"   ? "高危"
+                           : a.st.testVerdict == "mid"  ? "提醒"
+                           : a.st.testVerdict == "low"  ? "轻微"
+                                                       : "未知";
+        SkColor vc = a.st.testVerdict == "high"   ? t.CoralText
+                     : a.st.testVerdict == "mid"  ? t.AmberText
+                                                  : t.BlueText;
+        SkColor vbg = a.st.testVerdict == "high"   ? t.CoralBg
+                      : a.st.testVerdict == "mid"  ? t.AmberBg
+                                                   : t.BlueBg;
+
+        r.fill(px, cy, pw, 30, vbg, 6);
+        r.text("判定结果", px + 10, cy + 20, 10, t.Muted, FW::Regular);
+        r.text(vtxt, px + pw - 10, cy + 21, 13, vc, FW::Bold, Align::Right);
+        cy += 38;
+
+        // 命中规则明细
+        r.text("命中规则", px, cy + 10, 10, t.Faint, FW::Bold, Align::Left, 1.4f);
+        cy += 20;
+        if (a.st.testHits.empty()) {
+            r.text("没有命中任何规则（按默认 low 处理）", px + 4, cy + 11, 10.5f, t.Faint,
+                   FW::Regular);
+            cy += 20;
+        } else {
+            const int nshow = std::min<int>((int)a.st.testHits.size(), 6);
+            for (int i = 0; i < nshow; i++) {
+                const auto& h = a.st.testHits[(size_t)i];
+                // 生效的那条高亮，其余淡化 —— 一眼看出"最后是谁赢了"
+                const bool win = (h.id == a.st.testRuleId);
+                r.fill(px, cy, pw, 20, win ? t.LimeBg : t.Sunken, 4);
+                char idtxt[24];
+                snprintf(idtxt, sizeof idtxt, "#%lld", (long long)h.id);
+                r.text(idtxt, px + 8, cy + 14, 9.5f, t.Faint, FW::Regular);
+                r.textEllipsis(h.pattern.c_str(), px + 48, cy + 14, pw - 130, 10.5f,
+                               win ? t.Ink : t.Ink3, win ? FW::Medium : FW::Regular);
+                const char* lv = h.verdict == "high"   ? "高危"
+                                 : h.verdict == "mid"  ? "提醒"
+                                                       : "轻微";
+                r.text(lv, px + pw - 8, cy + 14, 10, win ? t.LimeInk : t.Muted,
+                       win ? FW::Bold : FW::Regular, Align::Right);
+                cy += 22;
+            }
+            if ((int)a.st.testHits.size() > nshow) {
+                char more[48];
+                snprintf(more, sizeof more, "…还有 %d 条",
+                         (int)a.st.testHits.size() - nshow);
+                r.text(more, px + 48, cy + 12, 9.5f, t.Faint, FW::Regular);
+                cy += 16;
+            }
+        }
+
+        // 辅助判定：这三项会额外抬等级，用户常常忽略
+        cy += 6;
+        r.text("辅助判定", px, cy + 10, 10, t.Faint, FW::Bold, Align::Left, 1.4f);
+        cy += 18;
+        {
+            char line[160];
+            snprintf(line, sizeof line, "黑名单 %s   高危扩展名 %s   系统目录 %s",
+                     a.st.testBlacklist ? "命中" : "未命中",
+                     a.st.testHighExt ? "命中" : "未命中",
+                     a.st.testCatalog ? "是" : "否");
+            r.text(line, px + 4, cy + 11, 10.5f, t.Ink3, FW::Regular);
+            cy += 18;
+        }
+    }
+
     if (a.st.addDlgKind == 1) {
         r.text("风险等级", px, cy + 4, 11, t.Muted, FW::Regular);
         const float lx0 = px + 70;

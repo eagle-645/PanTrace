@@ -2107,6 +2107,98 @@ void drawInspector(App& a) {
     r.hline(x, by, w, t.Line2);
     by += 12;
 
+    // ── 02.5 内容差异（0.3.0，快照层支撑）
+    //
+    // 这一块是"文件变更追踪"最核心的展示：前面几段都在讲元数据（多大、什么时候、
+    // hash 对不对），只有这里回答"到底改了什么"。
+    //
+    // 六种状态各有明确文案，**绝不显示空白**——空白会让人以为是 bug：
+    //   ok       → 逐行渲染，绿增红删
+    //   empty    → 内容没变，只有元数据变化
+    //   noold    → 没有旧版本快照（说清为什么）
+    //   deleted  → 文件已删除，只显示旧内容
+    //   binary   → 非文本文件
+    //   toolarge → 超过单文件上限
+    {
+        section("内容差异");
+        const std::string& stt = a.detail.diffStatus;
+
+        // 顶部统计条：+N −M，或状态说明
+        const float barH = 22;
+        r.fill(x, by, w, barH, t.Sunken, 5);
+
+        auto stateText = [&]() -> std::pair<std::string, SkColor> {
+            if (stt == "ok")
+                return {a.detail.diffTruncated ? "差异过长已截断" : "逐行对比", t.Muted};
+            if (stt == "empty") return {"内容未变化（仅元数据）", t.Muted};
+            if (stt == "deleted") return {"文件已删除 · 显示删除前内容", t.CoralText};
+            if (stt == "binary") return {"二进制文件 · 不存快照", t.Faint};
+            if (stt == "toolarge") return {"文件过大 · 未存快照", t.AmberText};
+            return {"无历史版本快照", t.Faint};
+        };
+        auto [label, color] = stateText();
+        r.text(label.c_str(), x + 10, by + 15, 10, color, FW::Regular);
+
+        if (stt == "ok" || stt == "deleted") {
+            char cnt[64];
+            snprintf(cnt, sizeof cnt, "+%d  −%d", a.detail.diffAdded, a.detail.diffRemoved);
+            // 绿色加号 / 红色减号用各自颜色分开画，整串同色会弱化对比
+            float rx = x + w - 10;
+            const std::string minus = "\u2212" + std::to_string(a.detail.diffRemoved);
+            const std::string plus = "+" + std::to_string(a.detail.diffAdded);
+            float mw2 = r.textWidth(minus.c_str(), 10.5f, FW::Bold);
+            r.text(minus.c_str(), rx, by + 15, 10.5f, t.CoralText, FW::Bold, Align::Right);
+            rx -= mw2 + 8;
+            r.text(plus.c_str(), rx, by + 15, 10.5f, t.LimeInk, FW::Bold, Align::Right);
+            (void)cnt;
+        }
+        by += barH + 8;
+
+        // 逐行内容（最多显示 N 行，剩余给计数；检查器高度有限）
+        const int kMaxShow = 26;
+        int shown = 0;
+        for (const auto& ln : a.detail.diffLines) {
+            if (shown >= kMaxShow) break;
+            const float lh = 15.0f;
+
+            // 行底色：新增淡绿、删除淡红、省略提示无底色
+            SkColor bg = 0;
+            if (ln.type == 1) bg = t.LimeBg;
+            else if (ln.type == 2) bg = t.CoralBg;
+            if (bg) r.fill(x, by, w, lh, bg, 3);
+
+            // 行号（只有一侧有值时另一侧留空，视觉上能看出是增还是删）
+            char no[16];
+            if (ln.oldNo > 0 && ln.newNo > 0) snprintf(no, sizeof no, "%4d", ln.newNo);
+            else if (ln.newNo > 0) snprintf(no, sizeof no, "%4d", ln.newNo);
+            else if (ln.oldNo > 0) snprintf(no, sizeof no, "%4d", ln.oldNo);
+            else no[0] = '\0';
+            r.text(no, x + 6, by + 11, 9, t.Faint, FW::Regular);
+
+            // 增删标记
+            const char* mark = ln.type == 1 ? "+" : (ln.type == 2 ? "\u2212" : " ");
+            SkColor mc = ln.type == 1 ? t.LimeInk : (ln.type == 2 ? t.CoralText : t.Line3);
+            r.text(mark, x + 40, by + 11, 10, mc, FW::Bold);
+
+            // 正文：等宽感靠字号统一，长行截断
+            r.textEllipsis(ln.text.c_str(), x + 54, by + 11, w - 66, 10,
+                           ln.type == 2 ? t.CoralText : t.Ink2, FW::Regular);
+            by += lh;
+            shown++;
+        }
+
+        // 还有更多行没显示
+        if (shown < (int)a.detail.diffLines.size()) {
+            char more[64];
+            snprintf(more, sizeof more, "还有 %d 行",
+                     (int)a.detail.diffLines.size() - shown);
+            r.text(more, x + 54, by + 11, 9.5f, t.Faint, FW::Regular);
+            by += 16;
+        }
+    }
+    r.hline(x, by, w, t.Line2);
+    by += 12;
+
     // ── 03 变更时间线（圆点 + 主文案 + 灰色副行，竖线连接）
     section("变更时间线");
     {
