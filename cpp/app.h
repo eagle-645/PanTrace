@@ -263,6 +263,16 @@ struct AppState {
     struct TestHit { int64_t id; std::string pattern, verdict; };
     std::vector<TestHit> testHits;
 
+    // ── 多路径列表（0.4.0）：扫描根 / 排除路径）─────────────
+    /// 已展开的列表设置 key（空 = 全部折叠，只显示前 3 条）
+    std::string listExpandedKey;
+    /// 列表展开进度（0 = 收起，1 = 展开）。用动画插值，让高度平滑变化，
+    /// 而不是从 3 条直接跳到 5 条导致下方内容瞬移。
+    float listFoldT = 0.0f;
+    /// 待删除确认：列表 key + 条目索引（-1 = 无待确认）
+    std::string delConfirmKey;
+    int delConfirmIdx = -1;
+
     // ── 当前文本输入光标（IME 定位用） ──────────────────────────
     //
     // 由 drawSearchBox / drawAddDialog 每帧按**实际绘制位置**写入。
@@ -464,6 +474,14 @@ struct AppState {
     int64_t navAnimStart = 0;
 
     std::string setGroup = "基础设置";
+    /// 日志实际使用目录（启动时从 pt_get_log_dir 取一次）。
+    ///
+    /// 为什么不每帧调 FFI：绘制是每帧都跑的，跨 FFI 边界 + 锁 ctx 开销没意义；
+    /// 这个值只在启动和用户改 log.directory 时才会变。
+    std::string logActualDir;
+    /// 设置页内容总高（绘制时写入）。用于给滚轮算上限 ——
+    /// 以前只有 setScroll 没有上限，滚过头内容会被推出可视区，只剩一片空白。
+    float setContentH = 0;
     float setScroll = 0;
 
     // 交互反馈
@@ -515,6 +533,8 @@ enum class Act {
     ListAction, ListPage, ReclaimNow,
     // 「添加」弹层：打开 / 切换等级 / 提交 / 取消
     AddOpen, AddLevel, AddSubmit, AddCancel, AddTest,
+    // 多路径列表（0.4.0）：添加 / 浏览选择 / 删除 / 折叠 / 删除确认
+    ListAdd, ListBrowse, ListDel, ListFold, ListDelConfirm, ListDelCancel,
     // 判定
     Verdict, Whitelist, Watch, Locate, Export, CopyPath,
     // 设置
@@ -646,6 +666,10 @@ public:
     bool addDlgChar(wchar_t ch);            // 返回 true = 已消费
     /// 执行规则测试（调用 pt_test_rule 并填充 test* 字段）
     void runRuleTest();
+    /// 往多路径列表里追加一条（先校验绝对路径）
+    void listAppend(const std::string& key, const std::string& path);
+    /// 从多路径列表里删除第 idx 条并立即提交
+    void listRemoveAt(const std::string& key, int idx);
     float searchCaretScreenX() const;
     /// 把 IME 组合窗口与候选框定位到当前输入光标处。
     /// 没有输入焦点（caretValid=false）时什么都不做 —— 宁可不动，

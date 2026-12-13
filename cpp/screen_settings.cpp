@@ -2,6 +2,7 @@
 #include "app.h"
 #include "i18n.h"
 #include "diag.h"
+#include "anim.h"
 
 #include <algorithm>
 #include <cctype>
@@ -9,6 +10,11 @@
 #include <cstdio>
 
 namespace pt {
+
+// 前置声明：drawSettings 里要调它，定义在文件末尾
+void drawListDeleteConfirm(App& a);
+// 设置页也要画「添加」弹层（多路径列表的 + 添加 会打开它）
+void drawAddDialog(App& a);
 
 // 局部调暗（与 ui.cpp 里的同名静态函数各自独立）
 static SkColor dim(SkColor c, float k) {
@@ -346,7 +352,44 @@ void drawSettings(App& a) {
         for (size_t k = 0; k < shown.size(); k++) {
             SettingItem& it = *shown[k];
 
-            bool visible = (cy + rowH > 102) && (cy < layout::StatusY);
+            // list 类型行的实际高度由内容决定（条目数 × 26 + 按钮区），
+            // 其它类型统一用 layout::SRowH。这里先按"可能是 list"算一次。
+            float curRowH = rowH;
+            // list 分支用：绘制后把真实底边写这里，循环末尾据此步进
+            bool listConsumed = false;
+            float listBottomY = 0;
+            int listCount = 0;
+            if (it.type == "list") {
+                // 数条目（按 \n 拆，忽略空行）
+                int n2 = 0;
+                bool has = false;
+                for (char ch : it.value) {
+                    if (ch == '\n') {
+                        if (has) n2++;
+                        has = false;
+                    } else if (ch != '\r' && ch != ' ' && ch != '\t') {
+                        has = true;
+                    }
+                }
+                if (has) n2++;
+                listCount = n2;
+                const bool exp2 = (a.st.listExpandedKey == it.key);
+                // 展开进度（0..1）。静止时是 0 或 1；动画中是中间值。
+                a.st.listFoldT = anim::value(0x4C494654u, exp2 ? 1.0f : 0.0f);
+                const int collapsedN = std::min(n2, 3);
+                // 用浮点插值算"当前应显示多少条"，向上取整，
+                // 这样动画过程中条目是一个个出现的，而不是整块跳
+                const float shownF =
+                    (float)collapsedN + (float)(n2 - collapsedN) * a.st.listFoldT;
+                const int shown2 = (int)std::ceil(shownF - 0.001f);
+                const int foldExtra = (n2 > 3) ? 22 : 0;
+                // 公式只用于"这一行是否在视口内"的粗判，实际步进由
+                // list 分支末尾的 `cy = ...` 精确控制（见下）。
+                curRowH = 34 + shown2 * 26 + foldExtra + 46;
+                if (curRowH < rowH) curRowH = rowH;
+            }
+
+            bool visible = (cy + curRowH > 102) && (cy < layout::StatusY);
             if (visible) {
                 bool disabled = false;
                 // log.enabled = false 时，目录与上限两行降透明度
@@ -355,7 +398,7 @@ void drawSettings(App& a) {
                         if (s.key == "log.enabled" && s.value == "false") disabled = true;
                 }
 
-                r.hline(mx, cy + rowH - 0.5f, mw, t.Divider45);
+                r.hline(mx, cy + curRowH - 0.5f, mw, t.Divider45);
 
                 // 左侧信息
                 //
@@ -435,7 +478,6 @@ void drawSettings(App& a) {
                     a.hit("lang-row", bx, cy + 16, bw, bh, Act::LangMenu);
                     a.st.langMenuX = bx;
                     a.st.langMenuY = cy + 44;
-                } else if (it.type == "bool") {
                 } else if (it.type == "bool") {
                     bool on = (it.value == "true");
                     drawSwitch(r, cxRight - 34, cy + 19, on, disabled);
@@ -554,11 +596,179 @@ void drawSettings(App& a) {
                                hex(0xC77B00), FW::Regular, Align::Right);
                     } else {
                     }
+                } else if (it.type == "list") {
+                    // ── 多路径列表（0.4.0）──
+                    //
+                    // 扫描根 / 排除路径本质是"多个值"，单行文本框体验很差：
+                    // 看不见有哪几条、删一条要手动找行、加一条要靠 Ctrl+Enter。
+                    // 这里渲染成逐条列表：每条一行（路径 + 删除按钮），
+                    // 底部「+ 添加」「浏览…」「盘符…」，超 3 条可折叠。
+                    //
+                    // 存储仍是"多行文本"——按 \n 拆分、改完再拼回去。
+                    const bool isScanRoot = (it.key == "scan.root");
+                    const bool expanded = (a.st.listExpandedKey == it.key);
+
+                    std::vector<std::string> items;
+                    {
+                        std::string cur;
+                        for (char ch : it.value) {
+                            if (ch == '\n') {
+                                std::string x = cur;
+                                size_t b = x.find_first_not_of(" \t\r");
+                                if (b != std::string::npos) {
+                                    size_t e = x.find_last_not_of(" \t\r");
+                                    items.push_back(x.substr(b, e - b + 1));
+                                }
+                                cur.clear();
+                            } else {
+                                cur += ch;
+                            }
+                        }
+                        size_t b = cur.find_first_not_of(" \t\r");
+                        if (b != std::string::npos) {
+                            size_t e = cur.find_last_not_of(" \t\r");
+                            items.push_back(cur.substr(b, e - b + 1));
+                        }
+                    }
+
+                    const int total = (int)items.size();
+                    const int kCollapsed = 3;
+                    // 与上面的高度估算用同一套插值，保证"画了几条"与"占多高"一致
+                    const int collapsedN2 = std::min(total, kCollapsed);
+                    const float shownF2 =
+                        (float)collapsedN2 + (float)(total - collapsedN2) * a.st.listFoldT;
+                    const int shownN = (int)std::ceil(shownF2 - 0.001f);
+
+                    // 起点要避开本行标题（标题基线 cy+24、字高约 12，占 cy+14..cy+26）
+                    float ly = cy + 34;
+                    // 空态提示
+                    if (total == 0) {
+                        r.text("（未添加任何路径）", cxRight - 356, ly + 14, 10.5f, t.Faint,
+                               FW::Regular);
+                        ly += 26;   // 占一行高度，否则按钮会压上来
+                    }
+                    for (int i = 0; i < shownN; i++) {
+                        const std::string& pth = items[(size_t)i];
+                        r.fill(cxRight - 360, ly, 360, 24, t.Sunken, 5);
+                        // 文件夹图标：14×12 轮廓（矢量，不依赖 emoji 字体）
+                        {
+                            const float ix = cxRight - 354;
+                            const float it = ly + 6;
+                            const float iw = 14, ih = 12;
+                            // 主体：左 / 右 / 底 三条边
+                            r.line(ix, it + 3, ix, it + ih, t.Ink3, 1.5f);
+                            r.line(ix + iw, it + 3, ix + iw, it + ih, t.Ink3, 1.5f);
+                            r.line(ix, it + ih, ix + iw, it + ih, t.Ink3, 1.5f);
+                            // 顶边（右侧段）+ 左侧标签折角
+                            r.line(ix + 5, it, ix + iw, it, t.Ink3, 1.5f);
+                            r.line(ix, it + 3, ix + 2.5f, it + 1.5f, t.Ink3, 1.5f);
+                            r.line(ix + 2.5f, it + 1.5f, ix + 5, it + 1.5f, t.Ink3, 1.5f);
+                            r.line(ix + 5, it + 1.5f, ix + 5, it, t.Ink3, 1.5f);
+                        }
+                        r.textEllipsis(pth.c_str(), cxRight - 330, ly + 16, 258, 10.5f, t.Ink2,
+                                       FW::Regular);
+                        // 删除按钮
+                        const float dbx = cxRight - 64;
+                        const bool dh = (a.st.mouseX >= dbx && a.st.mouseX < dbx + 56 &&
+                                         a.st.mouseY >= ly && a.st.mouseY < ly + 24);
+                        r.fill(dbx, ly + 2, 56, 20, dh ? t.CoralBg : t.Card, 4);
+                        r.stroke(dbx, ly + 2, 56, 20, dh ? t.Coral : t.Line2, 4, 1);
+                        r.text("删除", dbx + 28, ly + 16, 10, dh ? t.CoralText : t.Muted,
+                               FW::Regular, Align::Center);
+                        a.hit("list-del", dbx, ly + 2, 56, 20, Act::ListDel, i, it.key);
+                        ly += 26;
+                    }
+
+                    // 折叠 / 展开（total > 3 时恒显示，动画中也在，避免按钮闪烁消失）
+                    if (total > kCollapsed) {
+                        char more[48];
+                        if (expanded) {
+                            snprintf(more, sizeof more, "收起");
+                        } else {
+                            snprintf(more, sizeof more, "还有 %d 条", total - kCollapsed);
+                        }
+                        const float mx2 = cxRight - 360;
+                        const bool mh = (a.st.mouseX >= mx2 && a.st.mouseX < mx2 + 96 &&
+                                         a.st.mouseY >= ly && a.st.mouseY < ly + 20);
+                        SkColor fc = mh ? t.LimeInk : t.Blue;
+                        r.text(more, mx2, ly + 14, 10, fc, FW::Regular);
+                        // 箭头用矢量画（字符 ▾/▴ 在等宽字体里常缺字形，显示成方框）
+                        {
+                            const float tw3 = r.textWidth(more, 10, FW::Regular);
+                            const float ax4 = mx2 + tw3 + 7;
+                            const float ay4 = ly + 11;
+                            std::vector<SkPoint> tri = {
+                                expanded ? SkPoint::Make(ax4 - 3.5f, ay4 + 2.0f)
+                                         : SkPoint::Make(ax4 - 3.5f, ay4 - 1.5f),
+                                SkPoint::Make(ax4, expanded ? ay4 - 1.5f : ay4 + 2.0f),
+                                expanded ? SkPoint::Make(ax4 + 3.5f, ay4 + 2.0f)
+                                         : SkPoint::Make(ax4 + 3.5f, ay4 - 1.5f)};
+                            r.polyline(tri, fc, 1.3f);
+                        }
+                        a.hit("list-fold", mx2, ly, 120, 20, Act::ListFold, 0, it.key);
+                        ly += 22;
+                    }
+
+                    // 按钮行
+                    {
+                        const float ax2 = cxRight - 360;
+                        const float by2 = ly + 6;
+
+                        const bool ah2 = (a.st.mouseX >= ax2 && a.st.mouseX < ax2 + 62 &&
+                                          a.st.mouseY >= by2 && a.st.mouseY < by2 + 24);
+                        r.fill(ax2, by2, 62, 24, ah2 ? t.Lime2 : t.Lime, 5);
+                        r.text("+ 添加", ax2 + 31, by2 + 16, 10.5f,
+                               r.dark() ? t.HiCard : (SkColor)0xFFFFFFFF, FW::Medium,
+                               Align::Center);
+                        a.hit("list-add-item", ax2, by2, 62, 24, Act::ListAdd, 0, it.key);
+
+                        const float bx3 = ax2 + 68;
+                        const bool bh3 = (a.st.mouseX >= bx3 && a.st.mouseX < bx3 + 62 &&
+                                          a.st.mouseY >= by2 && a.st.mouseY < by2 + 24);
+                        r.fill(bx3, by2, 62, 24, bh3 ? t.Hover : t.Card, 5);
+                        r.stroke(bx3, by2, 62, 24, t.Line, 5, 1);
+                        r.text("浏览…", bx3 + 31, by2 + 16, 10, t.Ink3, FW::Regular,
+                               Align::Center);
+                        a.hit("list-browse", bx3, by2, 62, 24, Act::ListBrowse, 0, it.key);
+
+                        if (isScanRoot) {
+                            const float vx = bx3 + 68;
+                            const bool vh = (a.st.mouseX >= vx && a.st.mouseX < vx + 60 &&
+                                             a.st.mouseY >= by2 && a.st.mouseY < by2 + 24);
+                            r.fill(vx, by2, 60, 24, vh ? t.Hover : t.Card, 5);
+                            r.stroke(vx, by2, 60, 24, t.Line, 5, 1);
+                            r.text("盘符…", vx + 30, by2 + 16, 10, t.Ink3, FW::Regular,
+                                   Align::Center);
+                            a.hit("vol-btn", vx, by2, 60, 24, Act::VolMenu);
+                            a.st.volMenuX = vx;
+                            a.st.volMenuY = by2 + 28;
+                        }
+
+                        // 【精确步进】绘制到这儿才知道真实占用高度。
+                        // 直接改 cy 并标记"已处理"，让循环末尾不再加 curRowH ——
+                        // 公式估算和实际绘制一旦有偏差就会重叠，这里以绘制为准。
+                        const float bottom = by2 + 24 + 10;
+                        listConsumed = true;
+                        listBottomY = bottom;
+                    }
                 } else if (it.type == "path" || it.type == "dir" || it.type == "string") {
                     float pw2 = 268;
-                    const char* ph = (it.type == "path") ? "<软件根>\\…"
-                                     : (it.type == "dir") ? "点「浏览…」选择目录（多行用 Ctrl+Enter）"
-                                                          : "";
+                    // 日志目录为空 = "跟随软件根"。此时占位符直接显示**实际路径**，
+                    // 而不是含糊的「<软件根>\…」—— 用户需要知道日志到底写在哪儿。
+                    std::string logPh;
+                    if (it.key == "log.directory" && it.value.empty()) {
+                        if (a.st.logActualDir.empty()) {
+                            logPh = "<软件根>\\log";
+                        } else {
+                            logPh = a.st.logActualDir;
+                        }
+                    }
+                    const char* ph = (it.type == "path")
+                                         ? (it.key == "log.directory" ? logPh.c_str()
+                                                                      : "<软件根>\\…")
+                                     : (it.type == "dir")
+                                         ? "点「浏览…」选择目录（多行用 Ctrl+Enter）"
+                                         : "";
                     // 扫描根额外挂一个「盘符▾」：数据来自 pt_list_volumes（P1-4 的真实消费点）
                     const bool isRoot = (it.key == "scan.root");
                     float fieldW = pw2 - (isRoot ? 62 : 0);
@@ -594,9 +804,20 @@ void drawSettings(App& a) {
                     r.fill(innerX - 8, cy + 4, 3, rowH - 12, t.Coral, 2);
                 }
             }
-            cy += rowH;
+            cy = listConsumed ? listBottomY : (cy + curRowH);
         }
     }
+
+    // 记录内容总高（相对于滚动原点 102）。滚轮用它算上限，
+    // 内容不足一屏时上限为 0 —— 页面就完全不能滚，不再出现"滑出一片空白"。
+    a.st.setContentH = std::max(0.0f, cy - 102.0f);
+
+    // ── 删除确认弹窗（0.4.0）：必须画在所有内容之上
+    drawListDeleteConfirm(a);
+
+    // 「添加」弹层（多路径列表用）：设置页也需要画，
+    // 它原本只在列表页的 drawList 末尾调用。
+    drawAddDialog(a);
 
     // 搜索无匹配：给明确提示，别让右边一整片空白
     if (!a.st.searchText.empty()) {
@@ -740,6 +961,101 @@ void drawSettings(App& a) {
                        fmx + fmw * 0.5f, fmy + fmh - 6, 9, t.Faint, FW::Regular, Align::Center);
             }
         }
+    }
+}
+
+
+// ════════════════════════════════════════════════
+// 删除确认弹窗（多路径列表专用）
+// ════════════════════════════════════════════════
+//
+// 为什么不复用 addDlg：那是"输入型"弹层（有输入框、校验、光标），
+// 确认框只需要"看清要删什么 + 是/否"。混在一起会让 addDlg 的类型判断
+// 越来越复杂，不如单独一个轻量的。
+void drawListDeleteConfirm(App& a) {
+    if (a.st.delConfirmKey.empty() || a.st.delConfirmIdx < 0) return;
+
+    Renderer& r = a.r;
+    const Theme& t = r.t();
+
+    // 取要删的那一条
+    std::string target;
+    {
+        std::string cur;
+        for (auto& g : a.settings.groups) {
+            for (auto& it : g.items) {
+                if (it.key == a.st.delConfirmKey) { cur = it.value; break; }
+            }
+        }
+        std::vector<std::string> items;
+        std::string line;
+        for (char ch : cur) {
+            if (ch == '\n') {
+                size_t b = line.find_first_not_of(" \t\r");
+                if (b != std::string::npos) {
+                    size_t e = line.find_last_not_of(" \t\r");
+                    items.push_back(line.substr(b, e - b + 1));
+                }
+                line.clear();
+            } else {
+                line += ch;
+            }
+        }
+        size_t b = line.find_first_not_of(" \t\r");
+        if (b != std::string::npos) {
+            size_t e = line.find_last_not_of(" \t\r");
+            items.push_back(line.substr(b, e - b + 1));
+        }
+        const int idx = a.st.delConfirmIdx;
+        if (idx >= 0 && idx < (int)items.size()) target = items[(size_t)idx];
+    }
+
+    // 遮罩
+    r.fill(0, 0, layout::W, layout::H, SkColorSetA(t.dark ? 0xFF000000u : 0xFF0E1A12u, 110));
+
+    const float dw = 460, dh = 190;
+    const float dx = (layout::W - dw) * 0.5f;
+    const float dy = (layout::H - dh) * 0.42f;
+    r.fill(dx, dy, dw, dh, t.Card, 12);
+    r.stroke(dx, dy, dw, dh, t.Line3, 12, 1);
+
+    const float px = dx + 24;
+    const float pw = dw - 48;
+    float cy = dy + 26;
+
+    r.text("确认删除", px, cy, 15, t.Ink, FW::Bold);
+    cy += 26;
+    r.text("删除后该路径不再生效，可以重新添加。", px, cy, 11, t.Muted, FW::Regular);
+    cy += 24;
+
+    // 要删的路径（红框内，方便确认）
+    r.fill(px, cy, pw, 44, t.CoralBg, 6);
+    r.textEllipsis(target.empty() ? "(空)" : target.c_str(), px + 12, cy + 27, pw - 24, 11.5f,
+                   t.CoralText, FW::Medium);
+    cy += 56;
+
+    // 按钮：取消（左）/ 删除（右）
+    const float byy = dy + dh - 22 - 32;
+    float bx = dx + dw - 24;
+    {
+        const float bw = r.textWidth("删除", 11.5f, FW::Medium) + 34;
+        bx -= bw;
+        const bool hov = (a.st.mouseX >= bx && a.st.mouseX < bx + bw && a.st.mouseY >= byy &&
+                          a.st.mouseY < byy + 32);
+        r.fill(bx, byy, bw, 32, hov ? t.Coral : t.CoralText, 6);
+        r.text("删除", bx + bw * 0.5f, byy + 21, 11.5f, t.OnCoral, FW::Medium, Align::Center);
+        a.hit("del-confirm-ok", bx, byy, bw, 32, Act::ListDelConfirm);
+        bx -= 10;
+    }
+    {
+        const float bw = r.textWidth("取消", 11.5f, FW::Regular) + 34;
+        bx -= bw;
+        const bool hov = (a.st.mouseX >= bx && a.st.mouseX < bx + bw && a.st.mouseY >= byy &&
+                          a.st.mouseY < byy + 32);
+        r.fill(bx, byy, bw, 32, hov ? t.Hover : t.Sunken, 6);
+        r.stroke(bx, byy, bw, 32, t.Line2, 6, 1);
+        r.text("取消", bx + bw * 0.5f, byy + 21, 11.5f, t.Ink2, FW::Regular, Align::Center);
+        a.hit("del-confirm-cancel", bx, byy, bw, 32, Act::ListDelCancel);
     }
 }
 

@@ -910,14 +910,24 @@ static void drawMetrics(App& a) {
                 anim::addDirty(cx + 8, cy + 26, 140, 34);
             }
         }
+        // 副文字：限定在数字下方、左侧区域内，**不向右侵入** sparkline 区。
+        //
+        // 原来直接 r.text 无宽度限制：「−6.7% 对比昨日」约 96px，
+        // 从 cx+13 起会到 cx+109，而 sparkline 从 cx+112 开始 —— 只差 3px，
+        // 视觉上几乎贴在一起，看起来像"线穿过了文字"。
+        // 但 sparkline 上移后竖直已分开，副文字可用整卡宽度。
         SkColor subC = (i == 0) ? t.LimeInk : (i == 1 ? t.BlueText : t.Faint);
-        r.text(cards[i].sub, cx + 13, cy + 68, 12, subC, FW::Regular);
+        r.textEllipsis(cards[i].sub, cx + 13, cy + 68, cw - 26, 12, subC, FW::Regular);
 
         // sparkline / 双环
+        //
+        // 【竖直位置】原来 cy+30 起、高 29 → 95..124，而副文字占 121..135，
+        // 重叠 3px（线会画到字上）。现在改成 cy+26 起、高 22 → 91..113，
+        // 与副文字的顶部 121 之间留 8px 空隙，彻底分开。
         if (cards[i].series) {
-            drawSpark(r, cx + cw - 74 - 13, cy + 30, 74, 29, cards[i].series, cards[i].line);
+            drawSpark(r, cx + cw - 13 - 74, cy + 26, 74, 22, cards[i].series, cards[i].line);
         } else {
-            float ox = cx + cw - 13 - 22, oy = cy + 40;
+            float ox = cx + cw - 13 - 22, oy = cy + 38;
             r.ring(ox, oy, 22, t.LimeLine, 1);
             r.ring(ox, oy, 15, t.Lime, 1.5f);
             r.circle(ox, oy, 3.5f, t.Lime);

@@ -130,7 +130,11 @@ pub fn enabled() -> bool {
 /// 记录一条日志（非阻塞）
 pub fn log(level: Level, module: &'static str, msg: impl Into<String>) {
     let Some(l) = LOGGER.get() else { return };
-    if !enabled() {
+    // 关闭日志时**仍然放行 Error**：
+    // 用户关掉日志是为了减少无谓写入（正常运行时 INFO 量很大），
+    // 但真出故障了没有任何线索反而更难排查。所以"关"= 只记错误，
+    // 不是"完全静默"。Warn 及以下一律丢弃。
+    if !enabled() && level != Level::Error {
         return;
     }
     let rec = Record {

@@ -2660,8 +2660,13 @@ pub extern "C" fn pt_set_setting(key: *const c_char, value: *const c_char) -> i3
         );
     }
 
-        // 路径类：同步回写 config.json（否则下次启动 config 反过来盖掉界面改动）
-        if (k == "data.db_path" || k == "log.directory") && !v.is_empty() {
+        // 同步回写 config.json（否则下次启动 config 反过来盖掉界面改动）。
+        //
+        // 【为什么 log.enabled 也要回写】启动时 logger 是按 config.json 的
+        // `logEnabled` 初始化的（见 pt_init 里 logger::init 那一段），
+        // 而设置页改的是 settings 表。两个来源必须同步，否则会出现
+        // "界面显示关闭、实际仍在写日志"，用户下次启动才发现又被打开了。
+        if k == "log.enabled" || k == "log.directory" || (k == "data.db_path" && !v.is_empty()) {
             if let Some(p) = paths {
                 let mut raw = {
                     match ctx().lock() {
@@ -2671,6 +2676,8 @@ pub extern "C" fn pt_set_setting(key: *const c_char, value: *const c_char) -> i3
                 };
                 if k == "data.db_path" {
                     raw.database = v.clone();
+                } else if k == "log.enabled" {
+                    raw.log_enabled = v == "true";
                 } else {
                     raw.log_directory = v.clone();
                 }
@@ -2743,6 +2750,25 @@ pub extern "C" fn pt_set_setting(key: *const c_char, value: *const c_char) -> i3
 }
 
 // ───────────────────────── 日志 ─────────────────────────
+
+/// 日志当前**实际**使用的目录（已解析为绝对路径）。
+///
+/// 存在意义：设置项 `log.directory` 默认是空串，语义是"跟随软件根"。
+/// 界面上如果不显示解析后的真实路径，用户根本不知道自己写的日志在哪。
+/// 这里返回的就是 logger 里那份已解析的路径，保证"显示的和实际用的是同一个"。
+#[no_mangle]
+pub extern "C" fn pt_get_log_dir(buf: *mut c_char, cap: i32) -> i32 {
+    guard(|| {
+        let dir = logger::current_dir();
+        let s = dir.to_string_lossy().to_string();
+        let bytes = s.as_bytes();
+        let n = (cap.max(0) as usize).min(bytes.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
+        }
+        n as i32
+    })
+}
 
 #[no_mangle]
 pub extern "C" fn pt_get_log_tail(n: i32, buf: *mut c_char, cap: i32) -> i32 {

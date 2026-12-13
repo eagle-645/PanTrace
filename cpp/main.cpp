@@ -777,6 +777,11 @@ bool forceRipple = false;  // --ripple：直接触发一次 ripple（不走点�
                         (double)pt::layout::StatusY);
                 fprintf(f, "listScroll=%.1f listContentH=%.1f maxScroll=%.1f\n",
                         (double)app.st.listScroll, (double)app.st.listContentH, (double)maxScroll);
+                // 设置页滚动状态（0.3.4）：验证"滚轮是否有上限"
+                fprintf(f, "setScroll=%.1f setContentH=%.1f setMaxScroll=%.1f\n",
+                        (double)app.st.setScroll, (double)app.st.setContentH,
+                        (double)std::max(0.0f, app.st.setContentH -
+                                                std::max(80.0f, (float)pt::layout::StatusY - 102.0f)));
                 fprintf(f, "thumbH(未夹)=%.1f thumbH(夹后)=%.1f ratio=%.4f\n", (double)thumbH,
                         (double)std::clamp(thumbH, 48.0f, 96.0f),
                         (double)(maxScroll > 0 ? std::clamp(app.st.listScroll / maxScroll, 0.0f, 1.0f)

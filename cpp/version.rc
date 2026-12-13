@@ -1,11 +1,11 @@
 // 盘迹 PanTrace · Windows 版本资源
-// 版本号与 rust/Cargo.toml、CMakeLists.txt 保持一致：0.3.0
+// 版本号与 rust/Cargo.toml、CMakeLists.txt 保持一致：0.4.0
 // 这样在资源管理器里右键 exe → 属性 → 详细信息，能看到正确版本。
 
 #include <windows.h>
 
 #define PT_VERSION       0,1,10,0
-#define PT_VERSION_STR   "0.3.0"
+#define PT_VERSION_STR   "0.4.0"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION    PT_VERSION

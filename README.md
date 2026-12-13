@@ -1,4 +1,4 @@
-# 盘迹 PanTrace · v0.3.0
+# 盘迹 PanTrace · v0.4.0
 
 > Windows 文件变更监控工具 · 单进程 · C++ Skia 软件光栅 + Rust 后端 · 零网络请求
 > **完全开源（MIT）**，欢迎贡献。
@@ -223,8 +223,8 @@ GitHub Runner 解析不了 `gitee.com`，所以 CI 必须走上游；本地大�
    → 打标签推送即自动发布：
 
    ```powershell
-   git tag v0.3.0            # 版本号与 rust/Cargo.toml 保持一致
-   git push origin v0.3.0
+   git tag v0.4.0            # 版本号与 rust/Cargo.toml 保持一致
+   git push origin v0.4.0
    ```
 
    也可在 Actions 里手动触发并勾选 `make_release`。

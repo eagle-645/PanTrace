@@ -1,17 +1,7 @@
-// 盘迹 PanTrace 启动配置
-// 允许 // 注释与尾逗号；解析失败不阻断启动（用默认值继续）
 {
-  // 数据库路径。空 = <软件根>\data\index.db；相对路径以软件根为基准
   "database": "",
-
-  // 日志目录。空 = <软件根>\log
-  "logDirectory": "",
-
-  // 是否写日志。关闭后一条都不写（包括错误日志）
-  "logEnabled": true,
-
-  // 日志容量上限 = 数值 × 单位，1024 进制（1M = 1024K）
-  // 上限是目录总量；超限时按日期删最旧文件，当天文件永不删
+  "logDirectory": "D:\\新建文件夹\\临时文件存放点\\AI\\PanTrace\\log",
+  "logEnabled": false,
   "logMaxSize": 20,
-  "logSizeUnit": "MB",
+  "logSizeUnit": "MB"
 }

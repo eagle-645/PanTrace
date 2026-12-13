@@ -543,6 +543,7 @@ pub fn kind_name(k: SettingKind) -> &'static str {
         SettingKind::Path => "path",
         SettingKind::Dir => "dir",
         SettingKind::Str => "string",
+        SettingKind::List => "list",
     }
 }
 
@@ -624,6 +625,7 @@ pub fn settings_json(values: &Values, navsum: &[(&str, String)], progress: i32) 
                         SettingKind::Path => "path",
                         SettingKind::Dir => "dir",
                         SettingKind::Str => "string",
+        SettingKind::List => "list",
                     }),
                     q(&v),
                     q(d.default),

@@ -108,6 +108,10 @@ int32_t pt_import_setting(const char* key, const char* value);
 // ── 日志
 int32_t pt_get_log_tail(int32_t n, char* buf, int32_t cap);
 
+// 日志当前实际使用的目录（已解析为绝对路径）。
+// 设置项 log.directory 默认空串 = 跟随软件根，界面要显示解析后的真实路径。
+int32_t pt_get_log_dir(char* buf, int32_t cap);
+
 // ── 卷枚举（P1-4）：返回 {"drives":["C:\\","D:\\"],"default":"C:\\"}
 int32_t pt_list_volumes(char* buf, int32_t cap);
 // ── 重启监控（P1-3）：卷插拔后重新枚举并挂载监控

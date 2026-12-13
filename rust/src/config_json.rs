@@ -26,7 +26,11 @@ impl Default for RawConfig {
         RawConfig {
             database: String::new(),
             log_directory: String::new(),
-            log_enabled: true,
+            // 与设置项 `log.enabled` 默认值保持一致（false）。
+            // 这两处必须同改：启动时读 config.json 决定 logger 初始化，
+            // 而设置页改的是 settings 表并回写 config —— 一旦不一致，
+            // 用户会看到开关是关的但实际在写日志（或反之）。
+            log_enabled: false,
             log_max_size: 20,
             log_size_unit: "MB".to_string(),
             warnings: Vec::new(),

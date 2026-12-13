@@ -289,6 +289,7 @@ void drawAddDialog(App& a) {
     const float dw = 520;
     const float dh = (a.st.addDlgKind == 2) ? 400.0f
                      : (a.st.addDlgKind == 1) ? 250.0f
+                     : (a.st.addDlgKind >= 3) ? 210.0f
                                               : 196.0f;
     const float dx = (layout::W - dw) * 0.5f;
     const float dy = (layout::H - dh) * 0.45f;
@@ -302,16 +303,22 @@ void drawAddDialog(App& a) {
 
     // 标题与说明：三种模式（0 名单 / 1 规则 / 2 测试）
     const char* title = (a.st.addDlgKind == 0)   ? "添加到监控名单"
+                        : (a.st.addDlgKind == 1) ? "添加判定规则"
                         : (a.st.addDlgKind == 2) ? "测试判定规则"
-                                                 : "添加判定规则";
+                        : (a.st.addDlgKind == 3) ? "添加扫描根"
+                                                 : "添加排除路径";
     r.text(title, px, cy, 15, t.Ink, FW::Bold);
     cy += 26;
     const char* hint =
         (a.st.addDlgKind == 0)
             ? "填一个文件或目录路径，命中的变更会被标记为重点。"
-            : (a.st.addDlgKind == 2)
-                  ? "填一个完整路径，看它会命中哪些规则、最终判定成什么等级。"
-                  : "填一个匹配模式（支持 * 通配），命中后按所选等级判定。";
+            : (a.st.addDlgKind == 1)
+                  ? "填一个匹配模式（支持 * 通配），命中后按所选等级判定。"
+                  : (a.st.addDlgKind == 2)
+                        ? "填一个完整路径，看它会命中哪些规则、最终判定成什么等级。"
+                        : (a.st.addDlgKind == 3)
+                              ? "填要监控的目录绝对路径（如 D:\\Data），加进扫描根列表。"
+                              : "填要排除的目录绝对路径，加进排除列表后不再扫描。";
     r.text(hint, px, cy, 11, t.Muted, FW::Regular);
     cy += 24;
 

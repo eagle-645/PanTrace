@@ -16,6 +16,13 @@ pub enum SettingKind {
     /// 目录：必须是绝对路径，但允许根本身（`C:\`）与系统盘
     /// （`scan.root` 用；`Path` 那套"别写 C 盘"的提示对扫描根没意义）
     Dir,
+    /// **多路径列表**（0.4.0）：值仍是"多行文本"，但界面渲染成逐条列表，
+    /// 每条带「删除」按钮、底部有「添加」按钮。
+    ///
+    /// 为什么不改成 JSON 数组存储：老配置是换行分隔的纯文本，改了格式就要
+    /// 迁移；而"多行文本"本身就是天然的多值表示，没必要换。
+    /// 界面层负责"按行拆分 / 合并"，后端照旧当字符串校验。
+    List,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,11 +188,11 @@ static CATALOG: [SettingDefinition; 61] = [
     //
     // 用换行分隔多路径（见 `SettingKind::Dir` 的多行校验）。
     d!("scan.root", G_SCAN, Some(UI_SCAN), 7, "扫描根",
-       "默认只扫常用目录（可多行）；填 C:\\ 可整盘扫描",
-       SettingKind::Dir, DEFAULT_SCAN_ROOTS, NextScan),
+       "要监控的目录，可加多条；填 C:\\ 可整盘扫描",
+       SettingKind::List, DEFAULT_SCAN_ROOTS, NextScan),
     d!("scan.exclude", G_SCAN, Some(UI_SCAN), 8, "排除路径",
-       "这些路径不扫描（逗号或换行分隔）。常用于排除 node_modules、编译中间产物等噪音目录",
-       SettingKind::Str, "", NextScan),
+       "这些路径不扫描，可加多条；常用于排除 node_modules、编译中间产物等噪音目录",
+       SettingKind::List, "", NextScan),
     d!("scan.unstable_skip", G_SCAN, None, 0, "跳过易变条目", "本轮被修改的条目不参与上报", SettingKind::Bool, "true", Immediate),
     // 默认 8000（原 40000）：直接影响扫描期那个 Vec<Entry> 缓冲的大小
     // （约 300 B/条，4 万条约 12 MB，8000 条约 2.4 MB）。
@@ -300,7 +307,7 @@ static CATALOG: [SettingDefinition; 61] = [
     d!("data.vacuum_auto", G_STORE, None, 0, "自动整理", "定期 VACUUM 压缩索引库", SettingKind::Bool, "true", Immediate),
 
     // ══════════ 日志（4 项，UI 全部暴露 → 通知组）══════════
-    d!("log.enabled", G_LOG, Some(UI_LOG), 1, "启用日志", "记录运行日志，便于排查问题", SettingKind::Bool, "true", Immediate),
+    d!("log.enabled", G_LOG, Some(UI_LOG), 1, "启用日志", "默认关闭。关闭时仍会记录错误级日志，便于排查故障", SettingKind::Bool, "false", Immediate),
     d!("log.directory", G_LOG, Some(UI_LOG), 2, "日志目录", "留空则使用软件根下的 log 文件夹", SettingKind::Path, "", Immediate),
     dr!("log.max_size", G_LOG, Some(UI_LOG), 3, "容量上限", "超出后自动删除最旧的日志文件", "20", 1, 10240),
     de!("log.size_unit", G_LOG, Some(UI_LOG), 4, "容量单位", "1M = 1024K，1G = 1024M", "MB", &["KB", "MB", "GB"], Immediate),
@@ -463,6 +470,33 @@ pub fn validate(key: &str, value: &str, current: &Values) -> ValidateResult {
                         "扫描根必须是绝对路径（如 D:\\ 或 D:\\Data），当前「{}」不合法",
                         p
                     ));
+                }
+            }
+        }
+        // List 是"多行文本"的多值表示，校验规则与 Dir 完全一致：
+        // 每一行都必须是绝对路径，空行跳过。
+        SettingKind::List => {
+            let v = value.trim();
+            // 排除路径允许为空（不加任何排除）；扫描根不允许为空
+            if v.is_empty() {
+                if key == "scan.root" {
+                    return ValidateResult::Block("扫描根不能为空（默认 C:\\）".into());
+                }
+            } else {
+                for line in v.lines() {
+                    let p = line.trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    let is_abs = p.len() >= 3
+                        && p.as_bytes()[1] == b':'
+                        && (p.as_bytes()[2] == b'\\' || p.as_bytes()[2] == b'/');
+                    if !is_abs {
+                        return ValidateResult::Block(format!(
+                            "「{}」必须是绝对路径（如 D:\\ 或 D:\\Data），当前「{}」不合法",
+                            def.title, p
+                        ));
+                    }
                 }
             }
         }

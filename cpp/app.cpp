@@ -1928,7 +1928,12 @@ void App::onMouseWheel(float x, float y, int delta) {
             const float maxOff = std::max(0.0f, (float)(total - visible) * 28.0f);
             st.fontMenuScroll = std::clamp(st.fontMenuScroll + d, 0.0f, maxOff);
         } else {
-            st.setScroll = std::max(0.0f, st.setScroll + d);
+            // 上限 = 内容高 - 可视高。没上限时滚过头会把内容推出可视区，
+            // 用户看到的是一片空白，还以为"设置页能一直滑"。
+            // 可视高与绘制一致：从 102（内容顶）到状态栏。
+            const float visH = std::max(80.0f, (float)layout::StatusY - 102.0f);
+            const float maxScroll = std::max(0.0f, st.setContentH - visH);
+            st.setScroll = std::clamp(st.setScroll + d, 0.0f, maxScroll);
         }
     } else if (st.screen == Screen::Review) {
         // 待复核卡片列表可滚动（以前写死只画 4 张，多出来的看不到）
@@ -2196,8 +2201,10 @@ void App::onKey(int vk, bool ctrl) {
 
     if (vk == VK_ESCAPE) {
         bool dirty = false;
-        if (st.verdictMenuOpen || st.rangeMenuOpen || st.volMenuOpen) {
+        if (st.verdictMenuOpen || st.rangeMenuOpen || st.volMenuOpen || st.langMenuOpen ||
+            st.skinMenuOpen) {
             st.verdictMenuOpen = st.rangeMenuOpen = st.volMenuOpen = false;
+            st.langMenuOpen = st.skinMenuOpen = false;
             dirty = true;
         }
         if (dirty) InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2668,14 +2675,19 @@ void App::onClick(float x, float y) {
     const bool armedFresh = armedBefore != 0 && (int64_t)GetTickCount64() < st.batchArmUntil;
     st.batchArm = 0;
 
-    // 判定 / 时间 / 盘符 下拉：点菜单外关闭
-    if (st.verdictMenuOpen || st.rangeMenuOpen || st.volMenuOpen || st.fontMenuOpen) {
+    // 判定 / 时间 / 盘符 / 字体 / 语言 / 皮肤 下拉：点菜单外关闭
+    //
+    // 【曾经的 bug】这里的 if 只列了前四个，语言/皮肤菜单打开时整个块被跳过，
+    // 导致它们永远不自动收起，只能再点一次按钮。新增下拉时必须同步加进这个条件。
+    if (st.verdictMenuOpen || st.rangeMenuOpen || st.volMenuOpen || st.fontMenuOpen ||
+        st.langMenuOpen || st.skinMenuOpen) {
         bool inside = false;
         for (auto& it : hits) {
             if ((it.id == "vd-menu" || it.id == "rg-menu" || it.id == "vol-menu" ||
-                 it.id == "font-menu" || it.id == "font-item" ||
+                 it.id == "font-menu" || it.id == "font-item" || it.id == "lang-menu" ||
+                 it.id == "lang-pick" || it.id == "skin-menu" || it.id == "skin-pick" ||
                  it.id == "vd-btn" || it.id == "rg-btn" || it.id == "vol-btn" ||
-                 it.id == "font-btn") &&
+                 it.id == "font-btn" || it.id == "lang-row" || it.id == "skin-row") &&
                 it.contains(x, y)) {
                 inside = true;
                 break;
@@ -2683,6 +2695,7 @@ void App::onClick(float x, float y) {
         }
         if (!inside) {
             st.verdictMenuOpen = st.rangeMenuOpen = st.volMenuOpen = st.fontMenuOpen = false;
+            st.langMenuOpen = st.skinMenuOpen = false;
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
     }
@@ -3375,6 +3388,76 @@ void App::onClick(float x, float y) {
                 st.addDlgLevel = (int)it->arg;
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 break;
+            case Act::ListFold: {
+                // 折叠/展开：再点一次切换，并跑高度过渡动画。
+                //
+                // 为什么要动画：收起 3 条 / 展开 5 条，下面整块会瞬移 52px，
+                // 用户主观感受是"卡了一下"。插值让高度在 200ms 内平滑变化。
+                const bool willExpand = (st.listExpandedKey != it->sarg);
+                if (willExpand)
+                    st.listExpandedKey = it->sarg;
+                else
+                    st.listExpandedKey.clear();
+                anim::start(0x4C494654u, /*LISTFOLD*/ st.listFoldT,
+                            willExpand ? 1.0f : 0.0f, 200, anim::Curve::OutCubic);
+                // 【必须】启动 16ms 帧定时器，否则动画只画一帧就停住 ——
+                // anim::start 只登记插值，重绘要靠 beginNavAnim 起定时器。
+                beginNavAnim();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            }
+            case Act::ListAdd: {
+                // 「+ 添加」→ 打开弹层（kind=3 扫描根 / kind=4 排除路径），手动输入
+                addDlgOpenFor(it->sarg == "scan.root" ? 3 : 4);
+                break;
+            }
+            case Act::ListBrowse: {
+            // 「浏览…」→ 系统目录选择器，选完直接加入
+                {
+                    BROWSEINFOW bi{};
+                    bi.hwndOwner = hwnd_;
+                    bi.lpszTitle = L"选择要加入的目录";
+                    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+                    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+                    if (pidl) {
+                        wchar_t wp[MAX_PATH]{};
+                        if (SHGetPathFromIDListW(pidl, wp)) {
+                            std::string u8;
+                            int wn = WideCharToMultiByte(CP_UTF8, 0, wp, -1, nullptr, 0,
+                                                      nullptr, nullptr);
+                            u8.resize((size_t)wn);
+                            WideCharToMultiByte(CP_UTF8, 0, wp, -1, &u8[0], wn, nullptr,
+                                                nullptr);
+                            if (!u8.empty() && u8.back() == 0) u8.pop_back();
+                            listAppend(it->sarg, u8);
+                        }
+                        CoTaskMemFree(pidl);
+                    }
+                }
+                break;
+            }
+            case Act::ListDel: {
+                // 「删除」→ 记下待确认，弹确认框（不直接删）
+                st.delConfirmKey = it->sarg;
+                st.delConfirmIdx = (int)it->arg;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            }
+            case Act::ListDelConfirm: {
+                // 确认删除
+                if (!st.delConfirmKey.empty() && st.delConfirmIdx >= 0) {
+                    listRemoveAt(st.delConfirmKey, st.delConfirmIdx);
+                }
+                st.delConfirmKey.clear();
+                st.delConfirmIdx = -1;
+                break;
+            }
+            case Act::ListDelCancel: {
+                st.delConfirmKey.clear();
+                st.delConfirmIdx = -1;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            }
             case Act::AddSubmit:
                 // 测试模式下「确定」= 执行测试，不提交表单
                 if (st.addDlgKind == 2)
@@ -3784,6 +3867,89 @@ void App::rememberSearch(const std::string& q) {
     persistUiState();
 }
 
+std::vector<std::string> splitLines(const std::string& v) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char ch : v) {
+        if (ch == '\n') {
+            size_t b = cur.find_first_not_of(" \t\r");
+            if (b != std::string::npos) {
+                size_t e = cur.find_last_not_of(" \t\r");
+                out.push_back(cur.substr(b, e - b + 1));
+            }
+            cur.clear();
+        } else {
+            cur += ch;
+        }
+    }
+    size_t b = cur.find_first_not_of(" \t\r");
+    if (b != std::string::npos) {
+        size_t e = cur.find_last_not_of(" \t\r");
+        out.push_back(cur.substr(b, e - b + 1));
+    }
+    return out;
+}
+
+static std::string joinLines(const std::vector<std::string>& v) {
+    std::string out;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (i > 0) out += "\n";
+        out += v[i];
+    }
+    return out;
+}
+
+/// 找某个设置项的当前值（从 settings.groups 里查）
+static std::string findSettingValue(const Settings& st2, const std::string& key) {
+    for (const auto& g : st2.groups) {
+        for (const auto& it : g.items) {
+            if (it.key == key) return it.value;
+        }
+    }
+    return std::string();
+}
+
+void App::listAppend(const std::string& key, const std::string& path) {
+    std::string p = path;
+    // 去首尾空白与尾部反斜杠（除盘符根 C:\ 外）
+    size_t b = p.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return;
+    size_t e = p.find_last_not_of(" \t\r\n");
+    p = p.substr(b, e - b + 1);
+    while (p.size() > 3 && (p.back() == '\\' || p.back() == '/')) p.pop_back();
+    if (p.size() < 3 || p[1] != ':') {
+        setToast("必须是绝对路径（如 D:\\Data）");
+        return;
+    }
+
+    const std::string cur = findSettingValue(settings, key);
+    auto items = splitLines(cur);
+    // 去重（大小写不敏感）
+    std::string lp = p;
+    for (auto& c : lp) c = (char)tolower((unsigned char)c);
+    for (const auto& x : items) {
+        std::string lx = x;
+        for (auto& c : lx) c = (char)tolower((unsigned char)c);
+        if (lx == lp) {
+            setToast("该路径已在列表里");
+            return;
+        }
+    }
+    items.push_back(p);
+    setSetting(key, joinLines(items), nullptr);
+    setToast("已添加：" + p);
+}
+
+void App::listRemoveAt(const std::string& key, int idx) {
+    const std::string cur = findSettingValue(settings, key);
+    auto items = splitLines(cur);
+    if (idx < 0 || idx >= (int)items.size()) return;
+    const std::string gone = items[(size_t)idx];
+    items.erase(items.begin() + idx);
+    setSetting(key, joinLines(items), nullptr);
+    setToast("已删除：" + gone);
+}
+
 void App::runRuleTest() {
     std::string v = st.addDlgBuf;
     while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
@@ -3964,6 +4130,17 @@ void App::refreshSettings() {
         settings.navsum.push_back(std::move(r));
     }
     settings.progressPct = (int)j["navsum"]["progress_pct"].asInt();
+
+    // 日志实际目录：只在刷新设置时取一次（不是每帧）。
+    // 界面用它显示"日志到底写在哪儿"（当 log.directory 为空 = 跟随软件根时）。
+    {
+        std::string buf(1024, '\0');
+        const int32_t n = pt_get_log_dir(&buf[0], (int32_t)buf.size());
+        if (n > 0) {
+            buf.resize((size_t)n);
+            st.logActualDir = buf;
+        }
+    }
 
     applyUiSettings();
 }
@@ -4747,7 +4924,19 @@ void App::addDlgSubmit() {
     };
     trim(v);
     if (v.empty()) {
-        st.addDlgErr = (st.addDlgKind == 0) ? "路径不能为空" : "匹配模式不能为空";
+        st.addDlgErr = (st.addDlgKind == 0 || st.addDlgKind >= 3) ? "路径不能为空"
+                                                             : "匹配模式不能为空";
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    // kind 3 = 扫描根，kind 4 = 排除路径：都是"往多路径列表追加一条"，
+    // 不走后端 pt_add_*，直接改设置（setSetting 会触发校验 + 落库）。
+    if (st.addDlgKind == 3 || st.addDlgKind == 4) {
+        const char* key = (st.addDlgKind == 3) ? "scan.root" : "scan.exclude";
+        listAppend(key, v);
+        st.addDlgOpen = false;
+        st.addDlgErr.clear();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
